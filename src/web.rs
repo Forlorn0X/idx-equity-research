@@ -36,6 +36,7 @@ pub struct Q {
     pub market: Option<String>,
     pub lang: Option<String>,
     pub tickers: Option<String>,
+    pub range: Option<String>,
     pub saved: Option<String>,
     pub test: Option<String>,
     pub err: Option<String>,
@@ -72,7 +73,7 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
         r#"<!DOCTYPE html>
 <html lang="{lang_attr}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · IDX Equity Research</title>
+<title>IDX Equity Research — {title}</title>
 <style>{CSS}</style></head>
 <body>
 <div class="shell">
@@ -87,7 +88,11 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
     <a class="navlink{act_settings}" href="/settings?lang={lang_s}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2.2"/><circle cx="9" cy="16" r="2.2"/></svg><span>Settings</span></a>
   </nav>
   <div class="sidefoot">
-    <p class="side-note">Local app. Your files and keys stay on this computer.</p>
+    <div class="sidecard">
+      <div class="sidecard-title">Your keys stay here</div>
+      <p class="sidecard-text">API keys and filings never leave this computer.</p>
+      <a class="btn secondary sidebtn" href="/settings?lang={lang_s}">Open API settings</a>
+    </div>
     <button class="themebtn" id="themeBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13.8A8.2 8.2 0 1 1 10.2 4a6.8 6.8 0 0 0 9.8 9.8Z"/></svg><span>Theme</span></button>
   </div>
 </aside>
@@ -102,7 +107,7 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
     <select id="langsel" class="langsel" name="langsel" aria-label="Language">
       <option value="en">English</option><option value="id">Bahasa</option><option value="bilingual">EN + ID</option>
     </select>
-    <span class="statuschip">Local app, delayed data</span>
+    <span class="profilechip"><span class="avatar" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 19v-6M12 19V6M19 19v-9"/></svg></span><span class="profiletxt"><strong>Local workspace</strong><span>Data stays on this device</span></span></span>
   </div>
 </header>
 <main class="wrap">{body}
@@ -126,6 +131,10 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
 }
 
 fn sparkline(closes: &[f64], w: f64, h: f64) -> String {
+    sparkline_labeled(closes, w, h, None)
+}
+
+fn sparkline_labeled(closes: &[f64], w: f64, h: f64, price_label: Option<String>) -> String {
     if closes.len() < 2 {
         return String::new();
     }
@@ -152,8 +161,37 @@ fn sparkline(closes: &[f64], w: f64, h: f64) -> String {
     let last_y = h - ((last_val - min) / range) * (h - 4.0) - 2.0;
     let area_points = format!("{} {:.1},{:.1} 0,{:.1}", pts.join(" "), w, last_y, h);
     let end_x = (w - 3.0).max(0.0);
+    let grid = if h >= 80.0 {
+        let mut g = String::new();
+        for i in 1..=3 {
+            let gy = h * i as f64 / 4.0;
+            g.push_str(&format!(
+                r##"<line x1="0" y1="{gy:.1}" x2="{w}" y2="{gy:.1}" stroke="var(--line)" stroke-width="1" stroke-dasharray="3 4"/>"##
+            ));
+        }
+        g.push_str(&format!(
+            r##"<text x="2" y="11" fill="var(--faint)" font-size="9" style="font-family:var(--font-mono)">{max:.0}</text><text x="2" y="{:.1}" fill="var(--faint)" font-size="9" style="font-family:var(--font-mono)">{min:.0}</text>"##,
+            h - 8.0
+        ));
+        g
+    } else {
+        String::new()
+    };
+    let tag = match &price_label {
+        Some(label) if h >= 60.0 => {
+            let tx = (w - 58.0).max(0.0);
+            let ty = (last_y - 10.0).max(0.0);
+            format!(
+                r##"<rect x="{tx:.1}" y="{ty:.1}" width="58" height="20" rx="6" fill="var(--raised)" stroke="var(--line-strong)"/><text x="{:.1}" y="{:.1}" text-anchor="middle" fill="var(--ink)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
+                tx + 29.0,
+                ty + 14.0,
+                esc(label)
+            )
+        }
+        _ => String::new(),
+    };
     format!(
-        r##"<svg class="spark" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Price trend" preserveAspectRatio="none"><polygon points="{area_points}" fill="{color}" fill-opacity="0.10"/><polyline points="{}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><circle cx="{end_x:.1}" cy="{last_y:.1}" r="3" fill="{color}"/></svg>"##,
+        r##"<svg class="spark" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Price trend" preserveAspectRatio="none">{grid}<polygon points="{area_points}" fill="{color}" fill-opacity="0.10"/><polyline points="{}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><circle cx="{end_x:.1}" cy="{last_y:.1}" r="3" fill="{color}"/>{tag}</svg>"##,
         pts.join(" "),
     )
 }
@@ -212,9 +250,72 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
         ),
         Err(_) => "n/a".to_string(),
     };
+    let range_key = q.range.as_deref().unwrap_or("1y");
+    let take_n = match range_key {
+        "1w" => 5usize,
+        "1m" => 21usize,
+        "3m" => 63usize,
+        _ => usize::MAX,
+    };
     let idx_spark = match &ihsg {
-        Ok(v) => sparkline(&v.closes, 720.0, 130.0),
+        Ok(v) => {
+            let closes = &v.closes;
+            let sliced = if closes.len() > take_n {
+                &closes[closes.len() - take_n..]
+            } else {
+                closes
+            };
+            sparkline(sliced, 720.0, 150.0)
+        }
         Err(_) => String::new(),
+    };
+    let chart_caption = match range_key {
+        "1w" => "JKSE index, one-week daily closes",
+        "1m" => "JKSE index, one-month daily closes",
+        "3m" => "JKSE index, three-month daily closes",
+        _ => "JKSE index, one-year daily closes",
+    };
+    let range_pills = ["1w", "1m", "3m", "1y"]
+        .iter()
+        .map(|k| {
+            let label = k.to_uppercase();
+            let cls = if *k == range_key {
+                " class=\"active\""
+            } else {
+                ""
+            };
+            format!(
+                r##"<a href="/?range={k}&lang={}"{cls}>{label}</a>"##,
+                lang.as_str()
+            )
+        })
+        .collect::<String>();
+    let tiles_html = {
+        let mut idxs: Vec<usize> = (0..quotes.len()).filter(|&i| quotes[i].is_ok()).collect();
+        idxs.sort_by_key(|&i| {
+            std::cmp::Reverse(
+                quotes[i]
+                    .as_ref()
+                    .ok()
+                    .and_then(|q| q.volume)
+                    .unwrap_or(0.0) as i64,
+            )
+        });
+        let mut s = String::new();
+        for &i in idxs.iter().take(4) {
+            let t = &liquid_idx()[i];
+            if let Ok(qv) = &quotes[i] {
+                s.push_str(&format!(
+                    r##"<div class="tile"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><a class="ticker" href="/stock/{t}?market=IDX&lang={}">{t}</a>{}</div><div class="tprice stat-nums">{}</div><div class="tmeta"><span class="muted small">{}</span></div>{}</div>"##,
+                    lang.as_str(),
+                    pct_html(qv.change_pct),
+                    fmt_num(qv.price, 0),
+                    format!("Vol {}", fmt_money(qv.volume, "")),
+                    sparkline(&qv.closes, 180.0, 30.0)
+                ));
+            }
+        }
+        s
     };
     let sp_value = match &spx {
         Ok(v) => format!(
@@ -291,33 +392,39 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
         "Mulai dari ticker pilot:",
         lang,
     );
+    let tiles_title = pick("Most active", "Paling aktif", lang);
+    let see_all = pick("See all", "Lihat semua", lang);
     let body = format!(
         r##"<div class="pagehead"><h1>{heading}</h1><p class="sub">{sub}</p></div>
 <section class="home-grid" aria-label="Market overview">
   <article class="panel span7">
-    <div class="panel-head"><h2 class="panel-title">IHSG Composite</h2><span class="muted small">Yahoo Finance, delayed</span></div>
+    <div class="panel-head"><h2 class="panel-title">IHSG Composite</h2><span class="rangepills">{range_pills}</span></div>
     <div class="idx-value big">{idx_value}</div>
     {idx_spark}
-    <p class="muted small" style="margin-top:8px">JKSE index, one-year daily closes</p>
+    <p class="muted small" style="margin-top:8px">{chart_caption}</p>
   </article>
   <article class="panel span5">
     <div class="panel-head"><h2 class="panel-title">{watch_title}</h2><a href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}">{open_comps}</a></div>
     {watch_rows}
   </article>
-  <article class="panel span5">
+  <article class="panel span4">
     <div class="panel-head"><h2 class="panel-title">{bench_title}</h2></div>
     <div class="bench-row"><span>S&amp;P 500 (^GSPC)</span><strong class="stat-nums">{sp_value}</strong></div>
     <a class="linkrow" href="https://ihsg.midoriresearch.com/" target="_blank" rel="noopener"><span>Midori IHSG terminal</span><span class="muted">IDX market snapshot</span></a>
     <a class="linkrow" href="https://teknikal.id/stocks" target="_blank" rel="noopener"><span>Teknikal.id stocks</span><span class="muted">Technicals and screeners</span></a>
     <a class="linkrow" href="https://www.google.com/finance/quote/BBCA:IDX" target="_blank" rel="noopener"><span>Google Finance</span><span class="muted">Quotes and earnings</span></a>
   </article>
-  <article class="panel span7">
+  <article class="panel span4">
+    <div class="panel-head"><h2 class="panel-title">{tiles_title}</h2><a href="#movers">{see_all}</a></div>
+    <div class="tiles">{tiles_html}</div>
+  </article>
+  <article class="panel span4">
     <div class="panel-head"><h2 class="panel-title">{sum_title}</h2></div>
     <p class="small" style="color:var(--muted);max-width:62ch">{sum_text}</p>
     <p class="actions"><a class="btn" href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}">{open_comps}</a><a class="btn secondary" href="/settings?lang={lang_s}">{settings_link}</a></p>
   </article>
 </section>
-<section class="panel flush table-panel" style="margin-top:16px" aria-label="Liquid IDX stocks">
+<section class="panel flush table-panel" id="movers" style="margin-top:16px" aria-label="Liquid IDX stocks">
   <div class="panel-head pad"><h2 class="panel-title">{movers_title}</h2></div>
   <table><thead><tr><th>Ticker</th><th class="num">Price (IDR)</th><th class="num">Day %</th><th>Trend (1Y)</th></tr></thead><tbody>{movers_html}</tbody></table>
 </section>
@@ -631,7 +738,12 @@ async fn stock_page(
             .map(|q| esc(&q.fetched_at))
             .unwrap_or_default(),
         spark = match &quote {
-            Some(qv) => sparkline(&qv.closes, 560.0, 90.0),
+            Some(qv) => sparkline_labeled(
+                &qv.closes,
+                560.0,
+                110.0,
+                qv.price.map(|p| format!("{p:.0}")),
+            ),
             None => String::new(),
         },
         cons = cons_html,

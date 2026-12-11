@@ -164,6 +164,8 @@ pub struct PriceQuote {
     pub change_pct: Option<f64>,
     pub previous_close: Option<f64>,
     pub market_cap: Option<f64>,
+    #[serde(default)]
+    pub volume: Option<f64>,
     pub currency: String,
     pub fetched_at: String,
     pub closes: Vec<f64>, // daily closes, oldest first (for sparklines/technicals)

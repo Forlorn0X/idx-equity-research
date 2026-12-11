@@ -84,6 +84,7 @@ pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
         change_pct,
         previous_close: prev_close_day,
         market_cap: None,
+        volume: meta.get("regularMarketVolume").and_then(|x| x.as_f64()),
         currency: meta
             .get("currency")
             .and_then(|x| x.as_str())
