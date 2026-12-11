@@ -72,7 +72,7 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="{lang_attr}">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0">
 <title>IDX Equity Research — {title}</title>
 <style>{CSS}</style></head>
 <body>
@@ -90,7 +90,7 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
   <div class="sidefoot">
     <div class="sidecard">
       <div class="sidecard-title">Your keys stay here</div>
-      <p class="sidecard-text">API keys and filings never leave this computer.</p>
+      <p class="sidecard-text">API keys and filings never leave this computer.<br>UI build v2.1 framed canvas</p>
       <a class="btn secondary sidebtn" href="/settings?lang={lang_s}">Open API settings</a>
     </div>
     <button class="themebtn" id="themeBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13.8A8.2 8.2 0 1 1 10.2 4a6.8 6.8 0 0 0 9.8 9.8Z"/></svg><span>Theme</span></button>
