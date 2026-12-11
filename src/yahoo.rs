@@ -173,6 +173,202 @@ async fn yahoo_crumb_client() -> Option<(reqwest::Client, String)> {
     }
 }
 
+async fn yahoo_authed_json(url: &str) -> Result<Value> {
+    match yahoo_crumb_client().await {
+        Some((c, crumb)) => {
+            let full = format!("{}&crumb={}", url, crumb);
+            match c
+                .get(&full)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    Ok(resp.json().await.unwrap_or(Value::Null))
+                }
+                _ => get_json(url).await,
+            }
+        }
+        None => get_json(url).await,
+    }
+}
+
+fn rawf(v: &Value, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(x) = v.get(*k).and_then(raw) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+/// Annual financial statements from Yahoo quoteSummary (income / balance /
+/// cash-flow histories). This is the no-403 path for IDX auto-download:
+/// idx.co.id disclosure endpoints are Cloudflare-blocked from many IPs,
+/// while Yahoo serves .JK statements with the same crumb auth as multiples.
+pub async fn fetch_financials(
+    symbol: &str,
+    ticker: &str,
+    market: crate::models::Market,
+    is_bank: bool,
+    company_name: &str,
+) -> Result<Vec<crate::models::FinancialStatement>> {
+    use crate::models::FinancialStatement;
+    use std::collections::BTreeMap;
+    let url = format!(
+        "https://query2.finance.yahoo.com/v10/finance/quoteSummary/{}?modules=incomeStatementHistory,balanceSheetHistory,cashFlowStatementHistory",
+        symbol
+    );
+    let v = yahoo_authed_json(&url).await?;
+    let root = v
+        .get("quoteSummary")
+        .and_then(|q| q.get("result"))
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let hist = |module: &str, inner: &str| -> Vec<Value> {
+        root.get(module)
+            .and_then(|m| m.get(inner))
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut by_end: BTreeMap<i64, FinancialStatement> = BTreeMap::new();
+    macro_rules! entry {
+        ($k:expr) => {{
+            let end_raw_val: i64 = $k;
+            by_end.entry(end_raw_val).or_insert_with(|| {
+                let (period_end, fy) = chrono::DateTime::from_timestamp(end_raw_val, 0)
+                    .map(|dt| {
+                        (
+                            dt.format("%Y-%m-%d").to_string(),
+                            dt.format("%Y").to_string().parse::<i64>().unwrap_or(0),
+                        )
+                    })
+                    .unwrap_or_default();
+                FinancialStatement {
+                    ticker: ticker.to_uppercase(),
+                    company_name: company_name.to_string(),
+                    market,
+                    period_end,
+                    fiscal_year: fy,
+                    currency: market.currency().to_string(),
+                    is_bank,
+                    source: format!("Yahoo Finance quoteSummary ({})", symbol),
+                    ..Default::default()
+                }
+            })
+        }};
+    }
+    for item in hist("incomeStatementHistory", "incomeStatementHistory") {
+        let end_raw = item
+            .get("endDate")
+            .and_then(|e| e.get("raw"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        if end_raw == 0 {
+            continue;
+        }
+        let st = entry!(end_raw);
+        st.revenue = rawf(&item, &["totalRevenue", "revenue"]);
+        st.cogs = rawf(&item, &["costOfRevenue"]);
+        st.gross_profit = rawf(&item, &["grossProfit"]);
+        st.operating_income = rawf(&item, &["operatingIncome", "ebit"]);
+        st.interest_expense = rawf(&item, &["interestExpense"]);
+        st.interest_income = rawf(&item, &["interestIncome", "totalInterestIncome"]);
+        st.pretax_income = rawf(&item, &["incomeBeforeTax"]);
+        st.tax_expense = rawf(&item, &["incomeTaxExpense"]);
+        st.net_income = rawf(&item, &["netIncome", "netIncomeFromContinuingOperation"]);
+        st.other_income = rawf(
+            &item,
+            &["otherOperatingIncomeExpense", "otherIncomeExpenseNet"],
+        );
+    }
+    for item in hist("balanceSheetHistory", "balanceSheetStatements") {
+        let end_raw = item
+            .get("endDate")
+            .and_then(|e| e.get("raw"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        if end_raw == 0 {
+            continue;
+        }
+        let st = entry!(end_raw);
+        st.total_assets = rawf(&item, &["totalAssets"]);
+        st.total_liabilities = rawf(&item, &["totalLiab"]);
+        st.total_equity = rawf(
+            &item,
+            &["totalStockholderEquity", "totalEquityGrossMinorityInterest"],
+        );
+        st.cash = rawf(&item, &["cash", "cashAndCashEquivalents"]);
+        st.receivables = rawf(&item, &["netReceivables"]);
+        st.inventory = rawf(&item, &["inventory"]);
+        st.payables = rawf(&item, &["accountsPayable"]);
+        st.current_assets = rawf(&item, &["totalCurrentAssets"]);
+        st.current_liabilities = rawf(&item, &["totalCurrentLiabilities"]);
+        st.total_debt = rawf(
+            &item,
+            &["longTermDebtPlusShortTermDebt", "totalDebt", "longTermDebt"],
+        )
+        .map(|lt| {
+            lt + rawf(&item, &["shortLongTermDebt", "shortTermDebt"])
+                .unwrap_or(0.0)
+                .max(0.0)
+                * if rawf(&item, &["longTermDebtPlusShortTermDebt"]).is_some() {
+                    0.0
+                } else {
+                    1.0
+                }
+        });
+        st.loans = rawf(&item, &["loans", "netLoans"]);
+        st.deposits = rawf(&item, &["deposits"]);
+    }
+    for item in hist("cashFlowStatementHistory", "cashFlowStatements") {
+        let end_raw = item
+            .get("endDate")
+            .and_then(|e| e.get("raw"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        if end_raw == 0 {
+            continue;
+        }
+        let st = entry!(end_raw);
+        st.cfo = rawf(
+            &item,
+            &[
+                "totalCashFromOperatingActivities",
+                "netIncomeFromContinuingOps",
+            ],
+        );
+        // cashflow field for CFO is totalCashFromOperatingActivities; guard above fallback wrong field:
+        if st.cfo.is_none() {
+            st.cfo = rawf(&item, &["cashFlowFromContinuingOperatingActivities"]);
+        }
+        st.capex = rawf(&item, &["capitalExpenditures"]);
+        st.depreciation = rawf(&item, &["depreciation"]);
+        st.dividends_paid = rawf(&item, &["dividendsPaid"]);
+    }
+    let mut out: Vec<FinancialStatement> = by_end.into_values().collect();
+    out.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    // ebitda fallback: operating income + depreciation
+    for s in out.iter_mut() {
+        if s.ebitda.is_none() {
+            s.ebitda = match (s.operating_income, s.depreciation) {
+                (Some(o), Some(d)) => Some(o + d.abs()),
+                (Some(o), None) => Some(o),
+                _ => None,
+            };
+        }
+        if s.gross_profit.is_none() {
+            if let (Some(r), Some(c)) = (s.revenue, s.cogs) {
+                s.gross_profit = Some(r - c.abs());
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub async fn fetch_consensus(symbol: &str) -> Result<Consensus> {
     let modules =
         "price,defaultKeyStatistics,financialData,summaryDetail,earningsTrend,assetProfile";
