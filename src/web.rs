@@ -509,15 +509,15 @@ fn pct_html(v: Option<f64>) -> String {
 
 async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<String> {
     let lang = lang_of(&q);
-    let idx_fut = crate::yahoo::fetch_quote("^JKSE");
-    let sp_fut = crate::yahoo::fetch_quote("^GSPC");
+    let idx_fut = crate::yahoo::fetch_quote_cached("^JKSE");
+    let sp_fut = crate::yahoo::fetch_quote_cached("^GSPC");
     let (ihsg, spx) = tokio::join!(idx_fut, sp_fut);
     let mut movers_html = String::new();
     let mut futs = Vec::new();
     for t in liquid_idx() {
         futs.push(async move {
             let info = lookup(&t, Some(Market::Idx)).unwrap();
-            crate::yahoo::fetch_quote(&info.yahoo_symbol).await
+            crate::yahoo::fetch_quote_cached(&info.yahoo_symbol).await
         });
     }
     let quotes = futures_util::future::join_all(futs).await;
@@ -556,7 +556,7 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
             } else {
                 closes
             };
-            sparkline(sliced, 720.0, 150.0)
+            sparkline(sliced, 1100.0, 150.0)
         }
         Err(_) => String::new(),
     };
@@ -623,7 +623,7 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
                 futs.push(async move {
                     let info =
                         lookup(&t, Some(m)).unwrap_or_else(|| crate::tickers::generic(&t, m));
-                    let q = crate::yahoo::fetch_quote(&info.yahoo_symbol).await;
+                    let q = crate::yahoo::fetch_quote_cached(&info.yahoo_symbol).await;
                     (t, m, info.name, q)
                 });
             }
@@ -880,11 +880,11 @@ async fn stock_page(
 
     // parallel market fetches
     let (quote_r, cons_r, news_r, ihsg_r, spx_r) = tokio::join!(
-        crate::yahoo::fetch_quote(&info.yahoo_symbol),
-        crate::yahoo::fetch_consensus(&info.yahoo_symbol),
-        crate::yahoo::fetch_news(&info.yahoo_symbol),
-        crate::yahoo::fetch_quote("^JKSE"),
-        crate::yahoo::fetch_quote("^GSPC"),
+        crate::yahoo::fetch_quote_cached(&info.yahoo_symbol),
+        crate::yahoo::fetch_consensus_cached(&info.yahoo_symbol),
+        crate::yahoo::fetch_news_cached(&info.yahoo_symbol),
+        crate::yahoo::fetch_quote_cached("^JKSE"),
+        crate::yahoo::fetch_quote_cached("^GSPC"),
     );
     let quote = quote_r.ok();
     let consensus = cons_r.ok();
@@ -1015,7 +1015,7 @@ async fn stock_page(
     let watch_futs = watch_union.iter().map(|(t, m)| {
         let inf = lookup(t, Some(*m)).unwrap_or_else(|| crate::tickers::generic(t, *m));
         let sym = inf.yahoo_symbol.clone();
-        async move { crate::yahoo::fetch_quote(&sym).await }
+        async move { crate::yahoo::fetch_quote_light_cached(&sym).await }
     });
     let watch_quotes = futures_util::future::join_all(watch_futs).await;
     let mut watch_pills = String::new();
@@ -1049,7 +1049,7 @@ async fn stock_page(
                     .unwrap_or_else(|| "n/a".into()),
                 delta_class(qv.change_pct),
                 pct_html(qv.change_pct),
-                sparkline(&qv.closes, 112.0, 34.0),
+                sparkline(&qv.closes, 260.0, 44.0),
                 title = title,
                 meta = meta
             ),
@@ -1275,12 +1275,21 @@ async fn stock_page(
     ));
 
     // Layer 2 + 3 panels
-    let layer2_html = if claims.is_empty() {
+    let layer2_html = if claims.is_empty() && mda_text.trim().is_empty() {
         format!(
             r##"<div class="notice">{}</div>"##,
             pick(
                 "No annual-report MD&A text loaded yet. Upload the annual report (or use Auto-download) and quantified management claims will be checked against the statements here.",
                 "Teks MD&A laporan tahunan belum dimuat. Unggah laporan tahunan (atau gunakan Unduh otomatis) dan klaim manajemen kuantitatif akan diperiksa terhadap laporan keuangan di sini.",
+                lang
+            )
+        )
+    } else if claims.is_empty() {
+        format!(
+            r##"<div class="notice">{}</div>"##,
+            pick(
+                "Annual report MD&A text is loaded, but no quantified management claims with figures were detected in the extracted excerpt. Download the full report (.md) for the complete Layer 2 analysis.",
+                "Teks MD&A laporan tahunan termuat, tetapi tidak ada klaim manajemen kuantitatif terdeteksi dalam kutipan. Unduh laporan lengkap (.md) untuk analisis Lapis 2 penuh.",
                 lang
             )
         )
@@ -1514,6 +1523,48 @@ async fn stock_page(
         String::new()
     };
 
+    let doc_status_html = {
+        let row = |label: &str, done: bool, detail: &str| -> String {
+            format!(
+                r##"<div class="bench-row"><span>{}</span><span class="badge {}">{}</span></div><p class="small muted" style="margin-bottom:8px">{}</p>"##,
+                label,
+                if done { "green" } else { "amber" },
+                if done {
+                    pick("Done", "Selesai", lang)
+                } else {
+                    pick("Pending", "Menunggu", lang)
+                },
+                detail
+            )
+        };
+        format!(
+            "{}{}{}",
+            row(
+                "Financial statements",
+                l1_done,
+                &format!("{} years loaded", statements.len())
+            ),
+            row(
+                "Annual report",
+                l2_done,
+                if l2_done {
+                    "MD&A loaded"
+                } else {
+                    "Not downloaded yet"
+                }
+            ),
+            row(
+                "Sustainability report",
+                l3_done,
+                if l3_done {
+                    "ESG loaded"
+                } else {
+                    "Not downloaded yet"
+                }
+            )
+        )
+    };
+
     let body = format!(
         r##"{err_banner}{uploaded_banner}
 {bench_strip}
@@ -1591,6 +1642,7 @@ async fn stock_page(
     </section>
     <section class="panel" id="upload-panel">
       <div class="panel-head"><h2>Upload and analyze filing</h2></div>
+      <div style="margin-bottom:12px">{doc_status_html}</div>
       <form class="upload-form" method="post" action="/upload" enctype="multipart/form-data">
         <input type="hidden" name="ticker" value="{ticker}">
         <input type="hidden" name="market" value="{market}">
@@ -1687,8 +1739,54 @@ async fn stock_page(
         ),
         news = news_html,
         news_count = news_items.len(),
+        doc_status_html = doc_status_html,
     );
     Html(page(&info.ticker, lang, &body))
+}
+
+fn fill_missing(dst: &mut FinancialStatement, src: &FinancialStatement) {
+    macro_rules! fill {
+        ($f:ident) => {
+            if dst.$f.is_none() {
+                dst.$f = src.$f;
+            }
+        };
+    }
+    fill!(revenue);
+    fill!(cogs);
+    fill!(gross_profit);
+    fill!(operating_income);
+    fill!(ebitda);
+    fill!(depreciation);
+    fill!(interest_expense);
+    fill!(interest_income);
+    fill!(tax_expense);
+    fill!(pretax_income);
+    fill!(net_income);
+    fill!(other_income);
+    fill!(total_assets);
+    fill!(total_liabilities);
+    fill!(total_equity);
+    fill!(cash);
+    fill!(receivables);
+    fill!(inventory);
+    fill!(payables);
+    fill!(total_debt);
+    fill!(current_assets);
+    fill!(current_liabilities);
+    fill!(capex);
+    fill!(cfo);
+    fill!(dividends_paid);
+    fill!(shares_outstanding);
+    fill!(net_ppe);
+    fill!(loans);
+    fill!(deposits);
+    fill!(operating_expense);
+    fill!(car);
+    fill!(npl_gross);
+    if src.is_bank {
+        dst.is_bank = true;
+    }
 }
 
 async fn auto_download(
@@ -1741,7 +1839,10 @@ async fn auto_download(
             for s in &stmts {
                 let _ = state.db.upsert_statement(s);
             }
-            let _ = crate::sec::fetch_filing_sections(&cik).await;
+            if let Ok((mda, risk)) = crate::sec::fetch_filing_sections(&cik).await {
+                let _ = state.db.upsert_section(&ticker, Market::Us, "mda", &mda);
+                let _ = state.db.upsert_section(&ticker, Market::Us, "risk", &risk);
+            }
             Ok(())
         } else {
             let info = lookup(&ticker, Some(Market::Idx))
@@ -1759,7 +1860,25 @@ async fn auto_download(
             .await
             .unwrap_or_default();
             if !yahoo_stmts.is_empty() {
-                if let Ok(cons) = crate::yahoo::fetch_consensus(&info.yahoo_symbol).await {
+                // Merge StockAnalysis balance sheet + cash flow (Yahoo has
+                // neither for .JK tickers) by fiscal year.
+                if let Ok(sa_map) = crate::stockanalysis::fetch_balance_cashflow(&ticker).await {
+                    for s in yahoo_stmts.iter_mut() {
+                        if let Some(sa) = sa_map.get(&s.fiscal_year) {
+                            fill_missing(s, sa);
+                        }
+                    }
+                    for (fy, sa) in &sa_map {
+                        if !yahoo_stmts.iter().any(|s| s.fiscal_year == *fy) {
+                            let mut sa = sa.clone();
+                            sa.is_bank = info.is_bank;
+                            sa.company_name = info.name.clone();
+                            yahoo_stmts.push(sa);
+                        }
+                    }
+                    yahoo_stmts.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+                }
+                if let Ok(cons) = crate::yahoo::fetch_consensus_cached(&info.yahoo_symbol).await {
                     if let Some(sh) = cons.shares_outstanding {
                         for s in yahoo_stmts.iter_mut() {
                             if s.shares_outstanding.is_none() {
@@ -1770,6 +1889,24 @@ async fn auto_download(
                 }
                 for s in &yahoo_stmts {
                     let _ = state.db.upsert_statement(s);
+                }
+                // Bundle: audited PDFs from IDX disclosures via the Python
+                // worker (curl_cffi) — Layer 2/3 documents. Non-fatal.
+                let outdir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
+                if let Ok(bundle) = crate::pdf_worker::fetch_idx_bundle(&ticker, &outdir).await {
+                    if bundle.financial.is_some() || bundle.annual.is_some() || bundle.esg.is_some() {
+                        let req = crate::analysis::AnalysisRequest {
+                            ticker: ticker.clone(),
+                            market: Some(Market::Idx),
+                            lang: Lang::parse(&lang_s),
+                            pdf: bundle.financial.map(std::path::PathBuf::from),
+                            annual_pdf: bundle.annual.map(std::path::PathBuf::from),
+                            esg_pdf: bundle.esg.map(std::path::PathBuf::from),
+                            use_llm: false,
+                            ..Default::default()
+                        };
+                        let _ = crate::analysis::analyze(&state.db, &settings, &req).await;
+                    }
                 }
                 Ok(())
             } else {
@@ -1847,8 +1984,12 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         futs.push(async move {
             let info =
                 lookup(&t, Some(market)).unwrap_or_else(|| crate::tickers::generic(&t, market));
-            let quote = crate::yahoo::fetch_quote(&info.yahoo_symbol).await.ok();
-            let cons = crate::yahoo::fetch_consensus(&info.yahoo_symbol).await.ok();
+            let quote = crate::yahoo::fetch_quote_light_cached(&info.yahoo_symbol)
+                .await
+                .ok();
+            let cons = crate::yahoo::fetch_consensus_cached(&info.yahoo_symbol)
+                .await
+                .ok();
             let mut roe = None;
             let mut margin = None;
             let mut growth = None;
@@ -2312,6 +2453,7 @@ async fn model_dl(
                 &a.ratios,
                 Some(&a.valuation),
                 Some(&a.assumptions),
+                &a.peers,
             ) {
                 Ok(_) => match std::fs::read(&path) {
                     Ok(bytes) => {

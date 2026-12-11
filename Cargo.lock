@@ -1664,9 +1664,9 @@ dependencies = [
 
 [[package]]
 name = "rust_xlsxwriter"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a51f40da67245a2ac451944a4344a85c82ce1de92f66a7d2666f57adac358d8"
+checksum = "10e03dd02c0e21537ef2162dd4b099b4d13e008285d0207e127ff79a38a9564c"
 dependencies = [
  "chrono",
  "itertools",

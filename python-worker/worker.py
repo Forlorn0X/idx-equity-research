@@ -65,6 +65,8 @@ LABELS = {
     "simpanan dari nasabah": "deposits", "dana pihak ketiga": "deposits",
     "deposits": "deposits",
     "beban operasional": "operating_expense", "operating expenses": "operating_expense",
+    "aset tetap": "net_ppe", "aset tetap neto": "net_ppe", "fixed assets, net": "net_ppe",
+    "property and equipment, net": "net_ppe", "property, plant and equipment": "net_ppe",
     # Cash flow
     "kas bersih yang diperoleh dari aktivitas operasi": "cfo",
     "net cash provided by operating activities": "cfo",
@@ -75,8 +77,10 @@ LABELS = {
 }
 
 SECTION_KEYS = {
-    "mda": ["analisis dan pembahasan manajemen", "management's discussion",
-            "management discussion and analysis", "pembahasan manajemen"],
+    "mda": ["analisis dan pembahasan manajemen", "pembahasan dan analisis manajemen",
+            "management's discussion", "management discussion and analysis",
+            "diskusi dan analisis manajemen", "pembahasan manajemen",
+            "tinjauan keuangan", "kinerja keuangan"],
     "risk": ["faktor risiko", "risk factors", "risiko usaha", "risk management", "manajemen risiko"],
     "sustainability": ["keberlanjutan", "sustainability", "tanggung jawab sosial",
                        "environmental, social", "lingkungan, sosial"],
@@ -154,14 +158,24 @@ def extract_with_pymupdf(path):
     import fitz  # PyMuPDF
     doc = fitz.open(path)
     pages_text = []
-    tables_all = []
-    for pno, page in enumerate(doc, start=1):
+    for page in doc:
         try:
             txt = page.get_text() or ""
         except Exception:
             txt = ""
         pages_text.append(txt)
-        # tables via find_tables (PyMuPDF >= 1.24)
+    # Only run expensive table detection on statement pages (huge speedup
+    # on 300-page annual reports; falls back to all pages if none detected).
+    stmt_pages = {
+        i
+        for i, t in enumerate(pages_text, start=1)
+        if any(h in t.lower() for h in STMT_TITLE_HINTS)
+    }
+    if not stmt_pages:
+        stmt_pages = set(range(1, len(pages_text) + 1))
+    tables_all = []
+    for pno in sorted(stmt_pages):
+        page = doc[pno - 1]
         try:
             finder = page.find_tables()
             for tab in finder.tables:
@@ -179,8 +193,15 @@ def extract_with_pymupdf(path):
 def extract_with_pdfplumber(path, pages_text_hint):
     import pdfplumber
     tables_all = []
+    stmt_hint = {
+        i
+        for i, t in enumerate(pages_text_hint or [], start=1)
+        if any(h in t.lower() for h in STMT_TITLE_HINTS)
+    }
     with pdfplumber.open(path) as pdf:
         for pno, page in enumerate(pdf.pages, start=1):
+            if stmt_hint and pno not in stmt_hint:
+                continue
             try:
                 for tab in (page.extract_tables() or []):
                     tables_all.append((pno, tab))
@@ -198,9 +219,237 @@ def normalize_label(cell) -> str:
     return s
 
 
+def fetch_idx_bundle(ticker, outdir):
+    """Download IDX disclosure PDFs (financial statements / annual report /
+    sustainability) via browser-impersonated session (curl_cffi), because
+    idx.co.id returns 403 to plain clients. Prints one JSON line."""
+    import os
+
+    result = {"financial": None, "annual": None, "esg": None, "titles": {}}
+    try:
+        from curl_cffi import requests as creq
+
+        session = creq.Session(impersonate="chrome")
+    except Exception as e:
+        result["error"] = f"curl_cffi unavailable: {e}"
+        print(json.dumps(result))
+        return 0
+    try:
+        session.get("https://www.idx.co.id/", timeout=30)
+        items = []
+        for page in range(1, 5):
+            url = (
+                "https://www.idx.co.id/primary/NewsAnnouncement/GetAllAnnouncement"
+                f"?keywords={ticker}&pageNumber={page}&pageSize=50&lang=id"
+            )
+            r = session.get(
+                url,
+                headers={
+                    "Accept": "application/json",
+                    "Referer": "https://www.idx.co.id/id/berita/pengumuman",
+                },
+                timeout=30,
+            )
+            if r.status_code != 200:
+                break
+            data = r.json()
+            batch = data.get("Items") or []
+            if not batch:
+                break
+            items.extend(batch)
+        os.makedirs(outdir, exist_ok=True)
+
+        def candidates(kind, pred, name_keys):
+            """All (score, title, url) attachment candidates for a kind,
+            best first. Score prefers descriptive filenames
+            (FinancialStatement-YYYY-Tahunan-TICKER.pdf etc.) over the
+            small cover-letter main attachment."""
+            out = []
+            for it in items:
+                if str(it.get("Code", "")).strip().upper() != ticker.upper():
+                    continue
+                title = str(it.get("Title", ""))
+                if not pred(title.lower()):
+                    continue
+                for att in it.get("Attachments") or []:
+                    fname = str(
+                        att.get("PDFFilename") or att.get("OriginalFilename") or ""
+                    ).lower()
+                    score = 0
+                    for k in name_keys:
+                        if k in fname:
+                            score += 10
+                    # Cross-kind penalties: sustainability PDFs often share
+                    # the combined announcement with the annual report.
+                    if kind == "annual" and (
+                        "keberlanjutan" in fname or "sustainability" in fname
+                    ):
+                        score -= 25
+                    if kind == "esg" and "annual" in fname and "keberlanjutan" not in fname and "sustainability" not in fname:
+                        score -= 25
+                    if kind == "financial" and "ringkasan" in fname:
+                        score -= 25
+                    if att.get("IsAttachment") == 0:
+                        score += 1
+                    p = att.get("FullSavePath", "")
+                    if p:
+                        out.append((score, title, p))
+            out.sort(key=lambda x: -x[0])
+            return out
+
+        kinds = {
+            "financial": (
+                lambda t: "laporan keuangan" in t and "tahunan" in t,
+                ["financialstatement", "financial-statement", "keuangan", "financial"],
+            ),
+            "annual": (
+                lambda t: "laporan tahunan" in t and "keuangan" not in t,
+                ["annualreport", "annual-report", "annual_report", "laporan-tahunan"],
+            ),
+            "esg": (
+                lambda t: "keberlanjutan" in t or "sustainability" in t,
+                ["sustainability", "keberlanjutan", "esg"],
+            ),
+        }
+        # Financial statements: filename scoring works (descriptive names).
+        kind = "financial"
+        pred, name_keys = kinds[kind]
+        best = None
+        for _score, title, path in candidates(kind, pred, name_keys):
+            url = path if str(path).startswith("http") else f"https://www.idx.co.id{path}"
+            try:
+                r = session.get(url, timeout=120)
+            except Exception:
+                continue
+            if r.status_code == 200 and r.content[:4] == b"%PDF":
+                dest = os.path.join(outdir, f"{ticker}_{kind}.pdf")
+                with open(dest, "wb") as f:
+                    f.write(r.content)
+                result["titles"][kind] = title
+                if best is None or len(r.content) > best[0]:
+                    best = (len(r.content), dest)
+                if len(r.content) >= 100_000:
+                    break
+        if best is not None:
+            result[kind] = best[1]
+
+        # Annual vs ESG: attachment filenames are opaque hashes for many
+        # issuers (e.g. BBCA), and one announcement carries both PDFs.
+        # Only inspect the newest matching announcements, download their
+        # large attachments, and classify by cover-page text.
+        def classify_cover(path):
+            try:
+                import fitz
+
+                doc = fitz.open(path)
+                txt = ""
+                for i in range(min(2, len(doc))):
+                    txt += (doc[i].get_text() or "") + " "
+                    if len(txt) > 600:
+                        break
+                doc.close()
+            except Exception:
+                return None
+            txt = re.sub(r"[\s ]+", " ", txt).lower()
+            first = txt[:600]
+            has_esg = "keberlanjutan" in first or "sustainability" in first
+            has_annual = "laporan tahunan" in first or "annual report" in first
+            year_m = re.search(r"(20\d\d)", first)
+            cover_year = int(year_m.group(1)) if year_m else 0
+            # Cover letters mentioning both should not win over real reports:
+            # they are handled by size/year ranking at selection time.
+            if has_esg and not has_annual:
+                return ("esg", cover_year)
+            if has_annual and not has_esg:
+                return ("annual", cover_year)
+            if has_annual and has_esg:
+                esg_pos = min(
+                    [p for p in [first.find("keberlanjutan"), first.find("sustainability")] if p >= 0]
+                    + [10**9]
+                )
+                annual_pos = min(
+                    [p for p in [first.find("laporan tahunan"), first.find("annual report")] if p >= 0]
+                    + [10**9]
+                )
+                return ("esg", cover_year) if esg_pos < annual_pos else ("annual", cover_year)
+            return None
+
+        annual_pred, _ak = kinds["annual"]
+        esg_pred, _ek = kinds["esg"]
+        matched_items = []
+        for it in items:
+            if str(it.get("Code", "")).strip().upper() != ticker.upper():
+                continue
+            title_l = str(it.get("Title", "")).lower()
+            if annual_pred(title_l) or esg_pred(title_l):
+                matched_items.append(it)
+                if len(matched_items) >= 3:
+                    break
+        pool = []  # (item_order, path, title)
+        seen_paths = set()
+        for oi, it in enumerate(matched_items):
+            for att in it.get("Attachments") or []:
+                p = att.get("FullSavePath", "")
+                if p and p not in seen_paths:
+                    seen_paths.add(p)
+                    pool.append((oi, p, str(it.get("Title", ""))))
+        cand_dir = os.path.join(outdir, "_cands")
+        os.makedirs(cand_dir, exist_ok=True)
+        downloaded = []  # (item_order, size, tmp_path, title)
+        for oi, path, title in pool:
+            url = path if str(path).startswith("http") else f"https://www.idx.co.id{path}"
+            try:
+                r = session.get(url, timeout=180, stream=True)
+            except Exception:
+                continue
+            clen = r.headers.get("Content-Length")
+            try:
+                clen_val = int(clen) if clen else None
+            except Exception:
+                clen_val = None
+            if clen_val is not None and clen_val < 50_000:
+                continue
+            try:
+                content = b"".join(r.iter_content(65536))
+            except Exception:
+                continue
+            if r.status_code == 200 and content[:4] == b"%PDF" and len(content) >= 50_000:
+                tmp = os.path.join(cand_dir, f"cand_{len(downloaded)}.pdf")
+                with open(tmp, "wb") as f:
+                    f.write(content)
+                downloaded.append((oi, len(content), tmp, title))
+        chosen = {"annual": None, "esg": None}
+        best_rank = {}
+        for _oi, size, tmp, title in downloaded:
+            classified = classify_cover(tmp)
+            if not classified:
+                continue
+            cls, cover_year = classified
+            # Real reports are hundreds of KB+; cover letters are ~50KB but
+            # may carry a newer date — size tier wins over cover year.
+            rank = (1 if size >= 200_000 else 0, cover_year, size)
+            if cls in chosen and (cls not in best_rank or rank > best_rank[cls]):
+                best_rank[cls] = rank
+                chosen[cls] = (size, tmp, title)
+        for kind2, pick in chosen.items():
+            if pick:
+                _size, tmp, title = pick
+                dest = os.path.join(outdir, f"{ticker}_{kind2}.pdf")
+                with open(tmp, "rb") as src, open(dest, "wb") as dst:
+                    dst.write(src.read())
+                result[kind2] = dest
+                result["titles"][kind2] = title
+    except Exception as e:
+        result["error"] = str(e)[:300]
+    print(json.dumps(result))
+    return 0
+
+
 def main():
+    if len(sys.argv) >= 4 and sys.argv[1] == "--fetch-idx":
+        return fetch_idx_bundle(sys.argv[2], sys.argv[3])
     if len(sys.argv) < 2:
-        print("usage: worker.py <pdf_path>", file=sys.stderr)
+        print("usage: worker.py <pdf_path> | --fetch-idx <TICKER> <outdir>", file=sys.stderr)
         sys.exit(2)
     path = sys.argv[1]
     warnings = []
@@ -316,7 +565,7 @@ def main():
     # Sections snippets: prefer PDF bookmarks (real chapters), else the
     # best-scoring occurrence past the front matter (first hit = TOC).
     sections = {}
-    joined = full_text
+    joined = re.sub(r"\s+", " ", full_text)
     low_all = joined.lower()
     scoring_words = ["pendapatan", "laba", "revenue", "profit", "margin", "pertumbuhan",
                      "growth", "risiko", "risk", "hasil operasi", "results of operations",
@@ -348,7 +597,8 @@ def main():
                     if score > best_score:
                         best_score, best_pos = score, pos
                 start = best_pos
-                snippet = re.sub(r"\s+", " ", joined[start:start + 9000]).strip()[:9000]
+                cap = 20000 if sec == "mda" else 9000
+                snippet = re.sub(r"\s+", " ", joined[start:start + cap]).strip()[:cap]
                 break
         if snippet:
             sections[sec] = snippet

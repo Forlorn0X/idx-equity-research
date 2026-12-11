@@ -77,8 +77,10 @@ pub(crate) async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
         futs.push(async move {
             let pinfo =
                 lookup(&p, Some(market)).unwrap_or_else(|| crate::tickers::generic(&p, market));
-            let quote = crate::yahoo::fetch_quote(&pinfo.yahoo_symbol).await.ok();
-            let cons = crate::yahoo::fetch_consensus(&pinfo.yahoo_symbol)
+            let quote = crate::yahoo::fetch_quote_light_cached(&pinfo.yahoo_symbol)
+                .await
+                .ok();
+            let cons = crate::yahoo::fetch_consensus_cached(&pinfo.yahoo_symbol)
                 .await
                 .ok();
             let mut roe = None;
@@ -237,16 +239,20 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
             layer3_available = layer3_available || !sustainability_text.is_empty();
         }
         if let Some(epdf) = &req.esg_pdf {
-            let out = crate::pdf_worker::extract_pdf(epdf).await?;
-            let esg_sec = out
-                .sections
-                .get("sustainability")
-                .cloned()
-                .unwrap_or_default();
-            if !esg_sec.is_empty() {
-                sustainability_text = format!("{sustainability_text}\n{esg_sec}");
+            // Skip duplicate extraction when the same file was already
+            // processed as the annual report (combined IDX reports).
+            if req.annual_pdf.as_ref() != Some(epdf) {
+                let out = crate::pdf_worker::extract_pdf(epdf).await?;
+                let esg_sec = out
+                    .sections
+                    .get("sustainability")
+                    .cloned()
+                    .unwrap_or_default();
+                if !esg_sec.is_empty() {
+                    sustainability_text = format!("{sustainability_text}\n{esg_sec}");
+                }
+                layer3_available = !sustainability_text.is_empty();
             }
-            layer3_available = !sustainability_text.is_empty();
         }
         let cached = db.get_statements(&info.ticker, Market::Idx)?;
         let mut merged: HashMap<String, FinancialStatement> = HashMap::new();
@@ -317,8 +323,12 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
         .context("No financial statements available")?;
 
     // Market data (parallel-ish: sequential calls are each fast; peers use join_all)
-    let quote = crate::yahoo::fetch_quote(&info.yahoo_symbol).await.ok();
-    let consensus = crate::yahoo::fetch_consensus(&info.yahoo_symbol).await.ok();
+    let quote = crate::yahoo::fetch_quote_cached(&info.yahoo_symbol)
+        .await
+        .ok();
+    let consensus = crate::yahoo::fetch_consensus_cached(&info.yahoo_symbol)
+        .await
+        .ok();
     let idx_snapshot = if info.market == Market::Idx {
         crate::idx::financial_ratios(&info.ticker, latest.fiscal_year)
             .await
@@ -389,7 +399,7 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
 
     // News: Yahoo RSS + IDX announcements (official), dedupe by title
     let mut news: Vec<NewsItem> = Vec::new();
-    if let Ok(items) = crate::yahoo::fetch_news(&info.yahoo_symbol).await {
+    if let Ok(items) = crate::yahoo::fetch_news_cached(&info.yahoo_symbol).await {
         news.extend(items);
     }
     if info.market == Market::Idx {

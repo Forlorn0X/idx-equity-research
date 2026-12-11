@@ -29,7 +29,7 @@ jobs:
       - name: Build frozen Python PDF worker
         shell: bash
         run: |
-          pip install PyMuPDF pdfplumber pyinstaller
+          pip install PyMuPDF pdfplumber curl-cffi beautifulsoup4 pyinstaller
           pyinstaller --onefile --name idx-pdf-worker python-worker/worker.py
       - name: Package release zip
         shell: bash

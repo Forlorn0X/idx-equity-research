@@ -28,9 +28,13 @@ async fn get_json(url: &str) -> Result<Value> {
 }
 
 pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
+    fetch_quote_range(symbol, "1y").await
+}
+
+pub async fn fetch_quote_range(symbol: &str, range: &str) -> Result<PriceQuote> {
     let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1y&interval=1d",
-        symbol
+        "https://query1.finance.yahoo.com/v8/finance/chart/{}?range={}&interval=1d",
+        symbol, range
     );
     let v = get_json(&url).await?;
     let result = v
@@ -145,6 +149,80 @@ pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
         volumes,
         dates,
     })
+}
+
+// ---- TTL caches (warm navigation is the "100x faster" path) ----
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+fn quote_cache() -> &'static Mutex<HashMap<String, (Instant, PriceQuote)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, PriceQuote)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn consensus_cache() -> &'static Mutex<HashMap<String, (Instant, Consensus)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, Consensus)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn news_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<NewsItem>)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, Vec<NewsItem>)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn cached_quote(symbol: &str, range: &str, ttl: Duration) -> Result<PriceQuote> {
+    let key = format!("{symbol}#{range}");
+    if let Ok(map) = quote_cache().lock() {
+        if let Some((at, q)) = map.get(&key) {
+            if at.elapsed() < ttl {
+                return Ok(q.clone());
+            }
+        }
+    }
+    let q = fetch_quote_range(symbol, range).await?;
+    if let Ok(mut map) = quote_cache().lock() {
+        map.insert(key, (Instant::now(), q.clone()));
+    }
+    Ok(q)
+}
+
+pub async fn fetch_quote_cached(symbol: &str) -> Result<PriceQuote> {
+    cached_quote(symbol, "1y", Duration::from_secs(120)).await
+}
+
+/// Lightweight quote (5d chart): price + day change + volume, no 1Y history.
+/// Used for peers/watchlist/comps where sparklines are not rendered.
+pub async fn fetch_quote_light_cached(symbol: &str) -> Result<PriceQuote> {
+    cached_quote(symbol, "5d", Duration::from_secs(60)).await
+}
+
+pub async fn fetch_consensus_cached(symbol: &str) -> Result<Consensus> {
+    if let Ok(map) = consensus_cache().lock() {
+        if let Some((at, c)) = map.get(symbol) {
+            if at.elapsed() < Duration::from_secs(600) {
+                return Ok(c.clone());
+            }
+        }
+    }
+    let c = fetch_consensus(symbol).await?;
+    if let Ok(mut map) = consensus_cache().lock() {
+        map.insert(symbol.to_string(), (Instant::now(), c.clone()));
+    }
+    Ok(c)
+}
+
+pub async fn fetch_news_cached(symbol: &str) -> Result<Vec<NewsItem>> {
+    if let Ok(map) = news_cache().lock() {
+        if let Some((at, n)) = map.get(symbol) {
+            if at.elapsed() < Duration::from_secs(900) {
+                return Ok(n.clone());
+            }
+        }
+    }
+    let n = fetch_news(symbol).await?;
+    if let Ok(mut map) = news_cache().lock() {
+        map.insert(symbol.to_string(), (Instant::now(), n.clone()));
+    }
+    Ok(n)
 }
 
 fn raw(v: &Value) -> Option<f64> {
@@ -322,6 +400,10 @@ pub async fn fetch_financials(
                 }
         });
         st.loans = rawf(&item, &["loans", "netLoans"]);
+        st.net_ppe = rawf(
+            &item,
+            &["propertyPlantEquipment", "netPropertyPlantEquipment"],
+        );
         st.deposits = rawf(&item, &["deposits"]);
     }
     for item in hist("cashFlowStatementHistory", "cashFlowStatements") {
