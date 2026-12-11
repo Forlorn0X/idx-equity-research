@@ -1681,8 +1681,8 @@ async fn stock_page(
         },
         auto_dl = pick("Auto-download filings", "Unduh filing otomatis", lang),
         auto_dl_note = pick(
-            "US tickers download from SEC EDGAR. IDX tickers search IDX disclosures for statement PDFs, then analyze.",
-            "Ticker AS diunduh dari SEC EDGAR. Ticker IDX mencari PDF laporan keuangan di pengungkapan IDX, lalu dianalisis.",
+            "US tickers download from SEC EDGAR. IDX tickers load annual statements from Yahoo (IDX disclosures as fallback), then analyze.",
+            "Ticker AS diunduh dari SEC EDGAR. Ticker IDX memuat laporan tahunan dari Yahoo (pengungkapan IDX sebagai cadangan), lalu dianalisis.",
             lang,
         ),
         news = news_html,
@@ -1744,32 +1744,64 @@ async fn auto_download(
             let _ = crate::sec::fetch_filing_sections(&cik).await;
             Ok(())
         } else {
-            let links = crate::idx::find_pdf_links(&ticker).await?;
-            let chosen = links
-                .iter()
-                .find(|u| {
-                    let l = u.to_lowercase();
-                    l.contains("keuangan") || l.contains("financial") || l.contains("laporan")
-                })
-                .or_else(|| links.first())
-                .with_context(|| {
-                    format!(
-                        "No statement PDF found in IDX disclosures for {ticker}. Upload the audited PDF instead."
-                    )
-                })?;
-            let dest_dir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
-            let dest = dest_dir.join("auto_financial.pdf");
-            crate::idx::download_url(chosen, &dest).await?;
-            let req = crate::analysis::AnalysisRequest {
-                ticker: ticker.clone(),
-                market: Some(Market::Idx),
-                lang: Lang::parse(&lang_s),
-                pdf: Some(dest),
-                use_llm: false,
-                ..Default::default()
-            };
-            crate::analysis::analyze(&state.db, &settings, &req).await?;
-            Ok(())
+            let info = lookup(&ticker, Some(Market::Idx))
+                .unwrap_or_else(|| crate::tickers::generic(&ticker, Market::Idx));
+            // Primary path: Yahoo structured annual statements. idx.co.id
+            // disclosure endpoints are Cloudflare-blocked (403) from many
+            // networks, so they are only a fallback.
+            let mut yahoo_stmts = crate::yahoo::fetch_financials(
+                &info.yahoo_symbol,
+                &ticker,
+                Market::Idx,
+                info.is_bank,
+                &info.name,
+            )
+            .await
+            .unwrap_or_default();
+            if !yahoo_stmts.is_empty() {
+                if let Ok(cons) = crate::yahoo::fetch_consensus(&info.yahoo_symbol).await {
+                    if let Some(sh) = cons.shares_outstanding {
+                        for s in yahoo_stmts.iter_mut() {
+                            if s.shares_outstanding.is_none() {
+                                s.shares_outstanding = Some(sh);
+                            }
+                        }
+                    }
+                }
+                for s in &yahoo_stmts {
+                    let _ = state.db.upsert_statement(s);
+                }
+                Ok(())
+            } else {
+                let links = crate::idx::find_pdf_links(&ticker).await.context(
+                    "IDX disclosure search is unavailable right now (IDX bot protection often blocks automated requests). Upload the audited PDF in the panel above instead — it works for any ticker.",
+                )?;
+                let chosen = links
+                    .iter()
+                    .find(|u| {
+                        let l = u.to_lowercase();
+                        l.contains("keuangan") || l.contains("financial") || l.contains("laporan")
+                    })
+                    .or_else(|| links.first())
+                    .with_context(|| {
+                        format!(
+                            "No statement PDF found in IDX disclosures for {ticker}. Upload the audited PDF instead."
+                        )
+                    })?;
+                let dest_dir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
+                let dest = dest_dir.join("auto_financial.pdf");
+                crate::idx::download_url(chosen, &dest).await?;
+                let req = crate::analysis::AnalysisRequest {
+                    ticker: ticker.clone(),
+                    market: Some(Market::Idx),
+                    lang: Lang::parse(&lang_s),
+                    pdf: Some(dest),
+                    use_llm: false,
+                    ..Default::default()
+                };
+                crate::analysis::analyze(&state.db, &settings, &req).await?;
+                Ok(())
+            }
         }
     }
     .await;
