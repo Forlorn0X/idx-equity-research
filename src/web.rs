@@ -1984,12 +1984,12 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         futs.push(async move {
             let info =
                 lookup(&t, Some(market)).unwrap_or_else(|| crate::tickers::generic(&t, market));
-            let quote = crate::yahoo::fetch_quote_light_cached(&info.yahoo_symbol)
-                .await
-                .ok();
-            let cons = crate::yahoo::fetch_consensus_cached(&info.yahoo_symbol)
-                .await
-                .ok();
+            let (quote, cons) = tokio::join!(
+                crate::yahoo::fetch_quote_light_cached(&info.yahoo_symbol),
+                crate::yahoo::fetch_consensus_cached(&info.yahoo_symbol),
+            );
+            let quote = quote.ok();
+            let cons = cons.ok();
             let mut roe = None;
             let mut margin = None;
             let mut growth = None;

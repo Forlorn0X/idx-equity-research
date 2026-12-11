@@ -77,12 +77,12 @@ pub(crate) async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
         futs.push(async move {
             let pinfo =
                 lookup(&p, Some(market)).unwrap_or_else(|| crate::tickers::generic(&p, market));
-            let quote = crate::yahoo::fetch_quote_light_cached(&pinfo.yahoo_symbol)
-                .await
-                .ok();
-            let cons = crate::yahoo::fetch_consensus_cached(&pinfo.yahoo_symbol)
-                .await
-                .ok();
+            let (quote, cons) = tokio::join!(
+                crate::yahoo::fetch_quote_light_cached(&pinfo.yahoo_symbol),
+                crate::yahoo::fetch_consensus_cached(&pinfo.yahoo_symbol),
+            );
+            let quote = quote.ok();
+            let cons = cons.ok();
             let mut roe = None;
             let mut net_margin = None;
             let mut growth = None;
