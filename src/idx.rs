@@ -122,7 +122,10 @@ pub async fn announcements(keyword: &str, page_size: usize) -> Result<Vec<(Strin
     let cache_key = keyword.to_uppercase();
     if let Ok(map) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
         if let Some((at, v)) = map.get(&cache_key) {
-            if at.elapsed() < Duration::from_secs(600) {
+            // Negative-cache failures briefly so warm page switches stay fast
+            // even while IDX bot-protection is rejecting us (403).
+            let ttl = if v.is_empty() { 60 } else { 600 };
+            if at.elapsed() < Duration::from_secs(ttl) {
                 return Ok(v.clone());
             }
         }
@@ -137,7 +140,15 @@ pub async fn announcements(keyword: &str, page_size: usize) -> Result<Vec<(Strin
         ("dateFrom", "20200101".to_string()),
         ("dateTo", today),
     ];
-    let v = idx_get("ListedCompany/GetAnnouncement", &params).await?;
+    let v = match idx_get("ListedCompany/GetAnnouncement", &params).await {
+        Ok(v) => v,
+        Err(e) => {
+            if let Ok(mut map) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                map.insert(cache_key, (Instant::now(), Vec::new()));
+            }
+            return Err(e);
+        }
+    };
     let mut out = Vec::new();
     fn walk(v: &Value, out: &mut Vec<(String, String)>) {
         match v {
