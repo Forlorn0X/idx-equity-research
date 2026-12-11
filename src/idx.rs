@@ -114,6 +114,19 @@ pub async fn index_list() -> Result<Vec<IdxIndex>> {
 /// Announcements mentioning a ticker/keyword (official IDX disclosures).
 /// Returns (title, date) pairs; attachment PDFs are linked from IDX pages.
 pub async fn announcements(keyword: &str, page_size: usize) -> Result<Vec<(String, String)>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<(String, String)>)>>> =
+        OnceLock::new();
+    let cache_key = keyword.to_uppercase();
+    if let Ok(map) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some((at, v)) = map.get(&cache_key) {
+            if at.elapsed() < Duration::from_secs(600) {
+                return Ok(v.clone());
+            }
+        }
+    }
     let today = chrono::Utc::now().format("%Y%m%d").to_string();
     let params = vec![
         ("pageSize", page_size.to_string()),
@@ -156,6 +169,12 @@ pub async fn announcements(keyword: &str, page_size: usize) -> Result<Vec<(Strin
     }
     walk(&v, &mut out);
     out.dedup();
+    if let Ok(mut map) = CACHE
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        map.insert(cache_key, (std::time::Instant::now(), out.clone()));
+    }
     Ok(out)
 }
 

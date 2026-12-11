@@ -117,6 +117,8 @@ pub struct FinancialStatement {
     pub shares_outstanding: Option<f64>,
     // Bank-specific
     #[serde(default)]
+    pub net_ppe: Option<f64>,
+    #[serde(default)]
     pub loans: Option<f64>,
     #[serde(default)]
     pub deposits: Option<f64>,

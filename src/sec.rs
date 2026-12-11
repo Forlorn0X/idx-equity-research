@@ -435,6 +435,7 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
             cfo: pick_duration(&f_cfo, end),
             dividends_paid: pick_duration_any(&f_div, end),
             shares_outstanding: shares,
+            net_ppe: None,
             loans: pick_instant(&f_loans, end),
             deposits: pick_instant(&f_deps, end),
             operating_expense: None,

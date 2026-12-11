@@ -67,9 +67,19 @@ impl Db {
                     ) {
                         if let Some(old_obj) = old.as_object() {
                             for (k, v) in old_obj {
-                                let cur_is_null =
-                                    matches!(m.get(k), None | Some(serde_json::Value::Null));
-                                if cur_is_null && !v.is_null() {
+                                let cur = m.get(k);
+                                // Treat null AND numeric 0.0 as missing: a 0
+                                // revenue/asset value from a mis-parsed cover
+                                // table must not overwrite a real figure.
+                                let cur_missing = match cur {
+                                    None | Some(serde_json::Value::Null) => true,
+                                    Some(serde_json::Value::Number(n)) => {
+                                        n.as_f64() == Some(0.0)
+                                            && matches!(v, serde_json::Value::Number(on) if on.as_f64() != Some(0.0))
+                                    }
+                                    _ => false,
+                                };
+                                if cur_missing && !v.is_null() {
                                     m.insert(k.clone(), v.clone());
                                 }
                             }

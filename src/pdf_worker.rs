@@ -134,6 +134,83 @@ pub async fn extract_pdf(pdf_path: &Path) -> Result<WorkerOutput> {
     Ok(parsed)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IdxBundle {
+    #[serde(default)]
+    pub financial: Option<String>,
+    #[serde(default)]
+    pub annual: Option<String>,
+    #[serde(default)]
+    pub esg: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Ask the Python worker to discover + download IDX disclosure PDFs
+/// (financial statements / annual report / sustainability) for a ticker.
+/// Requires curl_cffi in the worker environment (see pyproject.toml).
+pub async fn fetch_idx_bundle(ticker: &str, outdir: &std::path::Path) -> Result<IdxBundle> {
+    let worker = locate_worker().context("Python PDF worker not found for IDX bundle fetch")?;
+    let is_frozen = worker.extension().map(|e| e == "exe").unwrap_or(false)
+        || worker
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.contains("idx-pdf-worker"))
+            .unwrap_or(false);
+    let ticker_owned = ticker.to_uppercase();
+    let outdir_owned = outdir.to_path_buf();
+    let run = move |worker: PathBuf, is_frozen: bool| -> Result<Vec<u8>> {
+        if is_frozen {
+            let out = std::process::Command::new(&worker)
+                .arg("--fetch-idx")
+                .arg(&ticker_owned)
+                .arg(&outdir_owned)
+                .output()
+                .context("spawning frozen pdf worker (fetch-idx)")?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "fetch-idx failed: {}",
+                    &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
+                );
+            }
+            return Ok(out.stdout);
+        }
+        let mut last_err = String::new();
+        for py in python_candidates() {
+            let mut c = std::process::Command::new(&py);
+            if py == "py" {
+                c.arg("-3");
+            }
+            c.arg(&worker)
+                .arg("--fetch-idx")
+                .arg(&ticker_owned)
+                .arg(&outdir_owned);
+            match c.output() {
+                Ok(out) if out.status.success() => return Ok(out.stdout),
+                Ok(out) => {
+                    last_err = format!(
+                        "{} exited {}: {}",
+                        py,
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
+                            .to_string()
+                    );
+                }
+                Err(e) => last_err = format!("{py}: {e}"),
+            }
+        }
+        anyhow::bail!("fetch-idx worker failed ({})", last_err)
+    };
+    let stdout = tokio::task::spawn_blocking(move || run(worker, is_frozen))
+        .await
+        .context("fetch-idx worker task panicked")??;
+    let text = String::from_utf8_lossy(&stdout).to_string();
+    let start = text.find('{').context("fetch-idx produced no JSON")?;
+    let parsed: IdxBundle =
+        serde_json::from_str(&text[start..]).context("parsing fetch-idx JSON")?;
+    Ok(parsed)
+}
+
 fn getf(out: &WorkerOutput, key: &str) -> Option<f64> {
     out.fields.get(key).and_then(|f| f.value).map(|v| {
         // worker returns raw printed numbers; apply detected scale here
@@ -215,6 +292,7 @@ pub fn statement_from_worker(
         dividends_paid: getf(out, "dividends_paid"),
         // shares are an actual count, NOT scaled by money scale
         shares_outstanding: out.fields.get("shares_outstanding").and_then(|f| f.value),
+        net_ppe: getf(out, "net_ppe"),
         loans: getf(out, "loans"),
         deposits: getf(out, "deposits"),
         operating_expense: getf(out, "operating_expense"),

@@ -14,6 +14,7 @@ mod models;
 mod pdf_worker;
 mod ratios;
 mod sec;
+mod stockanalysis;
 mod tickers;
 mod valuation;
 mod web;
@@ -187,6 +188,7 @@ async fn main() -> Result<()> {
                 &a.ratios,
                 Some(&a.valuation),
                 Some(&a.assumptions),
+                &a.peers,
             ) {
                 eprintln!("warning: Excel export failed: {e}");
             }
