@@ -15,6 +15,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const CSS: &str = include_str!("../assets/style.css");
+const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/plex-sans-var.woff2");
+const FONT_MONO_500: &[u8] = include_bytes!("../assets/fonts/plex-mono-500.woff2");
+const FONT_MONO_600: &[u8] = include_bytes!("../assets/fonts/plex-mono-600.woff2");
 
 pub struct AppState {
     pub db: Db,
@@ -61,6 +64,10 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
         _ => "en",
     };
     let lang_s = lang.as_str();
+    let act_home = if title == "Market" { " active" } else { "" };
+    let act_comps = if title == "Comps" { " active" } else { "" };
+    let act_settings = if title == "Settings" { " active" } else { "" };
+    let title = esc(title);
     format!(
         r#"<!DOCTYPE html>
 <html lang="{lang_attr}">
@@ -68,30 +75,44 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
 <title>{title} · IDX Equity Research</title>
 <style>{CSS}</style></head>
 <body>
-<header class="topbar">
-  <a class="brand" href="/">IDX<span>Research</span></a>
-  <nav class="nav">
-    <a href="/">Home</a>
-    <a href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}">Comps</a>
-    <a href="/settings?lang={lang_s}">Settings / API keys</a>
+<div class="shell">
+<aside class="sidebar">
+  <div class="brandrow">
+    <span class="logo" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 19v-6M12 19V6M19 19v-9"/></svg></span>
+    <span class="brandname">IDX Research</span>
+  </div>
+  <nav class="sidenav" aria-label="Primary">
+    <a class="navlink{act_home}" href="/?lang={lang_s}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5"/><path d="M6 10v9.5h12V10"/></svg><span>Home</span></a>
+    <a class="navlink{act_comps}" href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 20h18"/><path d="M7 20v-5M12 20V6M17 20v-8"/></svg><span>Comps</span></a>
+    <a class="navlink{act_settings}" href="/settings?lang={lang_s}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2.2"/><circle cx="9" cy="16" r="2.2"/></svg><span>Settings</span></a>
   </nav>
+  <div class="sidefoot">
+    <p class="side-note">Local app. Your files and keys stay on this computer.</p>
+    <button class="themebtn" id="themeBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13.8A8.2 8.2 0 1 1 10.2 4a6.8 6.8 0 0 0 9.8 9.8Z"/></svg><span>Theme</span></button>
+  </div>
+</aside>
+<div class="maincol">
+<header class="topbar">
+  <form class="searchbox" action="/stock/GO" method="get" onsubmit="event.preventDefault();location.href='/stock/'+document.getElementById('q').value.trim().toUpperCase()+'?lang='+document.getElementById('langsel').value">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
+    <input id="q" name="q" placeholder="Search a ticker, for example BBCA or AAPL" autocomplete="off" aria-label="Ticker symbol">
+    <kbd>Ctrl K</kbd>
+  </form>
   <div class="top-actions">
-    <form class="search" action="/stock/GO" method="get" onsubmit="event.preventDefault();location.href='/stock/'+document.getElementById('q').value.trim().toUpperCase()+'?lang='+document.getElementById('langsel').value">
-      <input id="q" name="q" placeholder="Ticker e.g. BBCA, AAPL (Ctrl+K)" autocomplete="off" aria-label="Ticker symbol">
-      <select id="langsel" name="langsel" aria-label="Language">
-        <option value="en">English</option><option value="id">Bahasa</option><option value="bilingual">EN + ID</option>
-      </select>
-      <button type="submit">Open</button>
-    </form>
-    <button class="secondary" id="themeBtn" type="button" aria-label="Toggle theme">◐</button>
+    <select id="langsel" class="langsel" name="langsel" aria-label="Language">
+      <option value="en">English</option><option value="id">Bahasa</option><option value="bilingual">EN + ID</option>
+    </select>
+    <span class="statuschip">Local app, delayed data</span>
   </div>
 </header>
 <main class="wrap">{body}
 <footer class="footer">Research aid only — not investment advice. Data may be delayed; verify against primary filings (IDX / SEC EDGAR). Sources: Yahoo Finance, SEC EDGAR, IDX (idx.co.id), optional Midori `idx` tool; links to Teknical.id &amp; Google Finance.</footer>
 </main>
+</div>
+</div>
 <script>
 (function(){{
-  var t=localStorage.getItem('idx-theme'); if(t)document.documentElement.dataset.theme=t;
+  var t=localStorage.getItem('idx-theme'); document.documentElement.dataset.theme=(t==='light')?'light':'dark';
   document.getElementById('themeBtn').addEventListener('click',function(){{
     var n=document.documentElement.dataset.theme==='dark'?'light':'dark';
     document.documentElement.dataset.theme=n; localStorage.setItem('idx-theme',n);
@@ -127,11 +148,13 @@ fn sparkline(closes: &[f64], w: f64, h: f64) -> String {
         .collect();
     let up = tail.last().unwrap_or(&0.0) >= tail.first().unwrap_or(&0.0);
     let color = if up { "var(--green)" } else { "var(--red)" };
+    let last_val = tail.last().copied().unwrap_or(min);
+    let last_y = h - ((last_val - min) / range) * (h - 4.0) - 2.0;
+    let area_points = format!("{} {:.1},{:.1} 0,{:.1}", pts.join(" "), w, last_y, h);
+    let end_x = (w - 3.0).max(0.0);
     format!(
-        r##"<svg class="spark" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Price trend"><polyline points="{}" fill="none" stroke="{color}" stroke-width="1.8"/></svg>"##,
+        r##"<svg class="spark" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Price trend" preserveAspectRatio="none"><polygon points="{area_points}" fill="{color}" fill-opacity="0.10"/><polyline points="{}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><circle cx="{end_x:.1}" cy="{last_y:.1}" r="3" fill="{color}"/></svg>"##,
         pts.join(" "),
-        w = w,
-        h = h
     )
 }
 
@@ -181,64 +204,124 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
             ));
         }
     }
-    let _ = &state;
-    let idx_line = match &ihsg {
+    let idx_value = match &ihsg {
         Ok(v) => format!(
-            "{} {} {}",
+            r##"<span>{}</span> {}"##,
             fmt_num(v.price, 2),
-            pct_html(v.change_pct),
-            sparkline(&v.closes, 520.0, 64.0)
+            pct_html(v.change_pct)
         ),
-        Err(_) => "IHSG data unavailable (Yahoo).".to_string(),
+        Err(_) => "n/a".to_string(),
     };
-    let sp_line = match &spx {
-        Ok(v) => format!("S&P 500 {} {}", fmt_num(v.price, 2), pct_html(v.change_pct)),
-        Err(_) => "S&P 500 n/a".to_string(),
+    let idx_spark = match &ihsg {
+        Ok(v) => sparkline(&v.closes, 720.0, 130.0),
+        Err(_) => String::new(),
     };
-    let watch_html = match state.db.watchlist() {
+    let sp_value = match &spx {
+        Ok(v) => format!(
+            r##"<span>{}</span> {}"##,
+            fmt_num(v.price, 2),
+            pct_html(v.change_pct)
+        ),
+        Err(_) => "n/a".to_string(),
+    };
+    let watch_rows = match state.db.watchlist() {
         Ok(w) => {
-            let mut s = String::new();
+            let mut futs = Vec::new();
             for (t, m) in w {
+                futs.push(async move {
+                    let info =
+                        lookup(&t, Some(m)).unwrap_or_else(|| crate::tickers::generic(&t, m));
+                    let q = crate::yahoo::fetch_quote(&info.yahoo_symbol).await;
+                    (t, m, info.name, q)
+                });
+            }
+            let results = futures_util::future::join_all(futs).await;
+            let mut s = String::new();
+            for (t, m, name, q) in &results {
+                let (price, chg, cur) = match q {
+                    Ok(qv) => (
+                        fmt_num(qv.price, 2),
+                        pct_html(qv.change_pct),
+                        qv.currency.clone(),
+                    ),
+                    Err(_) => ("n/a".to_string(), "n/a".to_string(), String::new()),
+                };
                 s.push_str(&format!(
-                    r##"<a class="ticker" href="/stock/{t}?market={}&lang={}">{t}</a> "##,
+                    r##"<div class="watchrow"><a class="ticker" href="/stock/{t}?market={}&lang={}">{t}</a><span class="wr-main"><span class="wr-name">{}</span></span><span class="wr-vals"><span class="stat-nums">{}</span> <span class="muted small">{}</span><br>{}</span></div>"##,
                     m.as_str(),
-                    lang.as_str()
+                    lang.as_str(),
+                    esc(name),
+                    price,
+                    esc(&cur),
+                    chg
                 ));
             }
             s
         }
         Err(_) => String::new(),
     };
+    let heading = pick(
+        "Indonesian market at a glance",
+        "Pasar Indonesia sekilas",
+        lang,
+    );
+    let sub = pick(
+        "Prices and multiples for the most liquid IDX stocks. Click any ticker for ratios, DCF, related news, and the full three-layer thesis.",
+        "Harga dan multiple saham IDX paling likuid. Klik ticker untuk rasio, DCF, berita terkait, dan tesis tiga lapis lengkap.",
+        lang,
+    );
+    let lang_s = lang.as_str();
+    let watch_title = pick("Watchlist", "Watchlist", lang);
+    let bench_title = pick("Benchmarks and sources", "Benchmark dan sumber", lang);
+    let sum_title = pick("Fast equity summarizer", "Perangkum ekuitas cepat", lang);
+    let sum_text = pick(
+        "Snapshot comps, filing & news synthesis verified against primary filings, consensus vs actuals, and bull/bear drivers — in one stock workspace.",
+        "Perbandingan snapshot, sintesis filing & berita yang terverifikasi ke filing primer, konsensus vs aktual, dan pendorong bull/bear — dalam satu workspace saham.",
+        lang,
+    );
+    let open_comps = pick("Open comps dashboard", "Buka dashboard comps", lang);
+    let settings_link = pick("Open API settings", "Buka pengaturan API", lang);
+    let movers_title = pick(
+        "Most active / liquid IDX stocks",
+        "Saham IDX paling likuid",
+        lang,
+    );
+    let try_text = pick(
+        "Start with a pilot ticker:",
+        "Mulai dari ticker pilot:",
+        lang,
+    );
     let body = format!(
-        r##"<h1>{}</h1>
-<p class="sub">{}</p>
-<div class="grid cards" style="margin-top:16px">
-  <div class="card"><h3>IHSG Composite (^JKSE)</h3><div class="big stat-nums">{}</div><div class="muted">Yahoo Finance · delayed</div></div>
-  <div class="card"><h3>{}</h3><div class="muted">Benchmark for US stocks</div></div>
-  <div class="card"><h3>{}</h3><p class="small">{}</p>
-    <p><a href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={}">{}</a> · <a href="https://ihsg.midoriresearch.com/" target="_blank" rel="noopener">Midori IHSG terminal ↗</a> · <a href="https://teknikal.id/stocks" target="_blank" rel="noopener">Teknikal.id ↗</a></p></div>
-</div>
-<h2>{}</h2><p>{}</p>
-<h2>{}</h2>
-<table><thead><tr><th>Ticker</th><th class="num">Price (IDR)</th><th class="num">Day %</th><th>Trend (1Y)</th></tr></thead><tbody>{}</tbody></table>
-<div class="notice" style="margin-top:16px"><strong>{}:</strong> <a href="/stock/BBCA?market=IDX&lang={}">BBCA</a> · <a href="/stock/ICBP?market=IDX&lang={}">ICBP</a> · <a href="/stock/AAPL?market=US&lang={}">AAPL</a> · <a href="/stock/JPM?market=US&lang={}">JPM</a></div>"##,
-        pick("Indonesian market at a glance", "Pasar Indonesia sekilas", lang),
-        pick("Prices and multiples for the most liquid IDX stocks. Click any ticker for ratios, DCF, related news, and the full three-layer thesis.", "Harga dan multiple saham IDX paling likuid. Klik ticker untuk rasio, DCF, berita terkait, dan tesis tiga lapis lengkap.", lang),
-        idx_line,
-        sp_line,
-        pick("Fast equity summarizer", "Perangkum ekuitas cepat", lang),
-        pick("Snapshot comps, filing & news synthesis verified against primary filings, consensus vs actuals, and bull/bear drivers — in one stock workspace.", "Perbandingan snapshot, sintesis filing & berita yang terverifikasi ke filing primer, konsensus vs aktual, dan pendorong bull/bear — dalam satu workspace saham.", lang),
-        lang.as_str(),
-        pick("Open comps dashboard", "Buka dashboard comps", lang),
-        pick("Most active / liquid IDX stocks", "Saham IDX paling likuid", lang),
-        watch_html,
-        pick("Try a stock", "Coba sebuah saham", lang),
-        movers_html,
-        pick("Start with a pilot ticker:", "Mulai dari ticker pilot:", lang),
-        lang.as_str(),
-        lang.as_str(),
-        lang.as_str(),
-        lang.as_str(),
+        r##"<div class="pagehead"><h1>{heading}</h1><p class="sub">{sub}</p></div>
+<section class="home-grid" aria-label="Market overview">
+  <article class="panel span7">
+    <div class="panel-head"><h2 class="panel-title">IHSG Composite</h2><span class="muted small">Yahoo Finance, delayed</span></div>
+    <div class="idx-value big">{idx_value}</div>
+    {idx_spark}
+    <p class="muted small" style="margin-top:8px">JKSE index, one-year daily closes</p>
+  </article>
+  <article class="panel span5">
+    <div class="panel-head"><h2 class="panel-title">{watch_title}</h2><a href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}">{open_comps}</a></div>
+    {watch_rows}
+  </article>
+  <article class="panel span5">
+    <div class="panel-head"><h2 class="panel-title">{bench_title}</h2></div>
+    <div class="bench-row"><span>S&amp;P 500 (^GSPC)</span><strong class="stat-nums">{sp_value}</strong></div>
+    <a class="linkrow" href="https://ihsg.midoriresearch.com/" target="_blank" rel="noopener"><span>Midori IHSG terminal</span><span class="muted">IDX market snapshot</span></a>
+    <a class="linkrow" href="https://teknikal.id/stocks" target="_blank" rel="noopener"><span>Teknikal.id stocks</span><span class="muted">Technicals and screeners</span></a>
+    <a class="linkrow" href="https://www.google.com/finance/quote/BBCA:IDX" target="_blank" rel="noopener"><span>Google Finance</span><span class="muted">Quotes and earnings</span></a>
+  </article>
+  <article class="panel span7">
+    <div class="panel-head"><h2 class="panel-title">{sum_title}</h2></div>
+    <p class="small" style="color:var(--muted);max-width:62ch">{sum_text}</p>
+    <p class="actions"><a class="btn" href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}">{open_comps}</a><a class="btn secondary" href="/settings?lang={lang_s}">{settings_link}</a></p>
+  </article>
+</section>
+<section class="panel flush table-panel" style="margin-top:16px" aria-label="Liquid IDX stocks">
+  <div class="panel-head pad"><h2 class="panel-title">{movers_title}</h2></div>
+  <table><thead><tr><th>Ticker</th><th class="num">Price (IDR)</th><th class="num">Day %</th><th>Trend (1Y)</th></tr></thead><tbody>{movers_html}</tbody></table>
+</section>
+<p class="tryrow"><span>{try_text}</span><a class="ticker" href="/stock/BBCA?market=IDX&lang={lang_s}">BBCA</a><a class="ticker" href="/stock/ICBP?market=IDX&lang={lang_s}">ICBP</a><a class="ticker" href="/stock/AAPL?market=US&lang={lang_s}">AAPL</a><a class="ticker" href="/stock/JPM?market=US&lang={lang_s}">JPM</a></p>"##,
     );
     Html(page("Market", lang, &body))
 }
@@ -268,6 +351,25 @@ async fn stock_page(
     let quote = quote.ok();
     let consensus = consensus.ok();
     let mut news_items: Vec<NewsItem> = news.unwrap_or_default();
+    // Title relevance filter (Yahoo's ticker RSS includes general market stories)
+    {
+        let mut keywords: Vec<String> = vec![info.ticker.to_lowercase()];
+        for a in &info.aliases {
+            keywords.push(a.to_lowercase());
+        }
+        for w in info.name.to_lowercase().split_whitespace() {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            if w.len() > 3 && !["inc", "corp", "tbk", "pt", "the", "dan"].contains(&w) {
+                keywords.push(w.to_string());
+            }
+        }
+        keywords.sort();
+        keywords.dedup();
+        news_items.retain(|n| {
+            let title = n.title.to_lowercase();
+            keywords.iter().any(|k| title.contains(k.as_str()))
+        });
+    }
     if news_items.is_empty() {
         if let Ok(cached) = state.db.get_news(&info.ticker, 15) {
             news_items = cached;
@@ -316,7 +418,7 @@ async fn stock_page(
   <div><div class="k">EV/EBITDA</div><div class="v">{}</div></div>
   <div><div class="k">Beta</div><div class="v">{}</div></div>
   <div><div class="k">Consensus target</div><div class="v">{}</div></div>
-</div><p class="muted">Source: {} · fetched {}</p>"##,
+</div><p class="muted">Source: {}, fetched {}</p>"##,
             fmt_num(c.trailing_pe.or(c.forward_pe), 2),
             fmt_num(c.pbv, 2),
             fmt_pct(c.dividend_yield),
@@ -419,7 +521,7 @@ async fn stock_page(
             };
             s.push_str(&format!(
                 r##"<div class="news-item"><a class="title" href="{}" target="_blank" rel="noopener">{}</a>
-                <div class="small muted">{} · {} {}{}</div>
+                <div class="news-meta"><span>{}</span><span>{}</span>{}{}</div>
                 <div class="small">{}</div></div>"##,
                 esc(&n.link),
                 esc(&n.title),
@@ -462,13 +564,16 @@ async fn stock_page(
         r##"{uploaded_banner}
 <p class="muted"><a href="/?lang={l}">{home}</a> / {market}</p>
 <h1>{ticker} <span class="muted" style="font-size:16px">{name}</span></h1>
-<p class="sub">{sector} · {cur} · <a href="https://www.google.com/finance/quote/{google}" target="_blank" rel="noopener">Google Finance ↗</a> · <a href="https://teknikal.id/stocks/{yf}" target="_blank" rel="noopener">Teknikal.id ↗</a> · <a href="https://ihsg.midoriresearch.com/" target="_blank" rel="noopener">Midori IHSG ↗</a></p>
+<p class="submeta"><span>{sector}</span><span>{cur}</span><a href="https://www.google.com/finance/quote/{google}" target="_blank" rel="noopener">Google Finance</a><a href="https://teknikal.id/stocks/{yf}" target="_blank" rel="noopener">Teknikal.id</a><a href="https://ihsg.midoriresearch.com/" target="_blank" rel="noopener">Midori IHSG</a></p>
 <div class="stepper">
   <span class="step {s1}">{st1}</span><span class="step {s2}">{st2}</span><span class="step {s3}">{st3}</span>
 </div>
+<nav class="seg" aria-label="Stock sections">
+  <a href="#overview">{snapshot}</a><a href="#financials">{fin_title}</a><a href="#news">{news_title}</a>
+</nav>
 <div class="grid stock">
   <div>
-    <div class="card"><h3>{snapshot}</h3>
+    <div class="card" id="overview"><h3>{snapshot}</h3>
       <div class="big stat-nums">{price} <span class="muted" style="font-size:14px">{cur}</span> {chg} <span class="muted small">{fetched}</span></div>
       {spark}
       {cons}
@@ -476,18 +581,18 @@ async fn stock_page(
         <div><div class="k">RSI(14)</div><div class="v">{rsi}</div></div>
         <div><div class="k">Signal</div><div class="v" style="font-size:14px">{signal}</div></div>
       </div>
-      <p style="margin-top:12px">
+      <p class="actions">
         <a class="btn" href="/report/{ticker}?market={market}&lang={l}">{dl_report}</a>
         <a class="btn secondary" href="/model/{ticker}?market={market}">{dl_model}</a>
         <a class="btn secondary" href="/comps?market={market}&tickers={ticker},{peers_csv}&lang={l}">{open_comps}</a>
       </p>
       <p class="muted">{peers_label} {peers_links}</p>
     </div>
-    <h2>{fin_title}</h2>
+    <h2 id="financials">{fin_title}</h2>
     {fin}
   </div>
-  <aside>
-    <div class="card"><h3>📰 {news_title}</h3>{news}</div>
+  <aside id="news">
+    <div class="card"><h3>{news_title} <span class="badge">{news_count}</span></h3>{news}</div>
   </aside>
 </div>"##,
         uploaded_banner = uploaded_banner,
@@ -505,15 +610,15 @@ async fn stock_page(
         } else {
             "done"
         },
-        st1 = pick("1 · Financial baseline", "1 · Baseline keuangan", lang),
+        st1 = pick("1 Financial baseline", "1 Baseline keuangan", lang),
         s2 = "todo",
         st2 = pick(
-            "2 · Annual report — why it moved",
-            "2 · Laporan tahunan — penyebab perubahan",
+            "2 Annual report — why it moved",
+            "2 Laporan tahunan — penyebab perubahan",
             lang
         ),
         s3 = "todo",
-        st3 = pick("3 · ESG stress test", "3 · Uji stres ESG", lang),
+        st3 = pick("3 ESG stress test", "3 Uji stres ESG", lang),
         snapshot = pick(
             "Snapshot & valuation multiples",
             "Ringkasan & multiple valuasi",
@@ -550,6 +655,7 @@ async fn stock_page(
         fin = fin_html,
         news_title = pick("Related news", "Berita terkait", lang),
         news = news_html,
+        news_count = news_items.len(),
     );
     Html(page(&info.ticker, lang, &body))
 }
@@ -1091,6 +1197,16 @@ async fn style_route() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css")], CSS)
 }
 
+async fn font_route(AxPath(file): AxPath<String>) -> Response {
+    let bytes: &[u8] = match file.as_str() {
+        "plex-sans-var.woff2" => FONT_SANS,
+        "plex-mono-500.woff2" => FONT_MONO_500,
+        "plex-mono-600.woff2" => FONT_MONO_600,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, "font/woff2")], bytes).into_response()
+}
+
 pub async fn serve(
     db: Db,
     settings: Settings,
@@ -1114,6 +1230,7 @@ pub async fn serve(
         .route("/model/{ticker}", get(model_dl))
         .route("/health", get(health))
         .route("/style.css", get(style_route))
+        .route("/fonts/{file}", get(font_route))
         .with_state(state);
 
     let addr = format!("{}:{}", host, port);
