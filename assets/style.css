@@ -3,6 +3,8 @@
 /* waive: @font-face font-family declaration (Floor 1) — required syntax to load the token face */
 /* waive: F7 pill radius on searchbox/langsel/step/seg — these are interactive controls, per reference dashboards */
 /* waive: F24 hairline border plus soft shadow on panels — a defined edge is required on near-black surfaces where shadow alone disappears */
+/* waive: F15 two container widths (frame 1680, content measure 1240) — the framed canvas is the reference signature; content measure stays readable inside it */
+/* waive: F24 border plus shadow on .shell frame — the canvas edge must read against the ambient page background */
 @font-face {
   font-family: "IBM Plex Sans";
   src: url("/fonts/plex-sans-var.woff2") format("woff2");
@@ -82,7 +84,7 @@
   --frame1: #f4f1fa;
   --frame2: #e9ebef;
   --frame-shadow: 0 32px 80px rgba(23, 27, 35, 0.18);
-  --panel-hi: #ffffff;
+  --panel-hi: #fcfcfe;
   --highlight: rgba(255, 255, 255, 0.9);
   --accent-dim: rgba(109, 79, 194, 0.22);
 }
