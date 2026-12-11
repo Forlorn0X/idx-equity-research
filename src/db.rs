@@ -32,6 +32,10 @@ impl Db {
                 id TEXT PRIMARY KEY, ticker TEXT NOT NULL, title TEXT NOT NULL,
                 link TEXT NOT NULL, source TEXT, published TEXT, summary TEXT,
                 tags TEXT, official INTEGER DEFAULT 0, fetched_at TEXT);
+             CREATE TABLE IF NOT EXISTS doc_sections (
+                ticker TEXT NOT NULL, market TEXT NOT NULL, section TEXT NOT NULL,
+                payload TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (ticker, market, section));
              CREATE TABLE IF NOT EXISTS watchlist (
                 ticker TEXT NOT NULL, market TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -134,6 +138,52 @@ impl Db {
             });
         }
         Ok(out)
+    }
+
+    pub fn upsert_section(
+        &self,
+        ticker: &str,
+        market: Market,
+        section: &str,
+        payload: &str,
+    ) -> Result<()> {
+        if payload.trim().is_empty() {
+            return Ok(());
+        }
+        let c = self.conn()?;
+        c.execute(
+            "INSERT INTO doc_sections(ticker,market,section,payload,updated_at)
+             VALUES(?1,?2,?3,?4,datetime('now'))
+             ON CONFLICT(ticker,market,section) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+            params![ticker, market.as_str(), section, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_sections(
+        &self,
+        ticker: &str,
+        market: Market,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let c = self.conn()?;
+        let mut stmt =
+            c.prepare("SELECT section,payload FROM doc_sections WHERE ticker=?1 AND market=?2")?;
+        let rows = stmt.query_map(params![ticker, market.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows.flatten() {
+            out.insert(row.0, row.1);
+        }
+        Ok(out)
+    }
+
+    pub fn filing_ticker_count(&self) -> Result<i64> {
+        let c = self.conn()?;
+        let n: i64 = c.query_row("SELECT COUNT(DISTINCT ticker) FROM statements", [], |r| {
+            r.get(0)
+        })?;
+        Ok(n)
     }
 
     pub fn watchlist(&self) -> Result<Vec<(String, Market)>> {

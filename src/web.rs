@@ -1,7 +1,7 @@
 use crate::config::{mask_key, LlmProvider, Settings};
 use crate::db::Db;
 use crate::models::*;
-use crate::tickers::{liquid_idx, lookup};
+use crate::tickers::{liquid_idx, lookup, TickerInfo};
 use anyhow::Result;
 use axum::{
     extract::{Multipart, Path as AxPath, Query, State},
@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const CSS: &str = include_str!("../assets/style.css");
+const FONT_INTER: &[u8] = include_bytes!("../assets/fonts/inter-var.woff2");
 const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/plex-sans-var.woff2");
+const FONT_MONO_400: &[u8] = include_bytes!("../assets/fonts/plex-mono-400.woff2");
 const FONT_MONO_500: &[u8] = include_bytes!("../assets/fonts/plex-mono-500.woff2");
 const FONT_MONO_600: &[u8] = include_bytes!("../assets/fonts/plex-mono-600.woff2");
 
@@ -37,6 +39,12 @@ pub struct Q {
     pub lang: Option<String>,
     pub tickers: Option<String>,
     pub range: Option<String>,
+    pub years: Option<String>,
+    pub tf: Option<String>,
+    pub cmode: Option<String>,
+    pub scale: Option<String>,
+    pub sma: Option<String>,
+    pub qa: Option<String>,
     pub saved: Option<String>,
     pub test: Option<String>,
     pub err: Option<String>,
@@ -47,11 +55,13 @@ fn lang_of(q: &Q) -> Lang {
 }
 fn market_of(q: &Q, ticker: &str) -> Market {
     if let Some(m) = &q.market {
-        return if m.trim().to_uppercase() == "US" {
-            Market::Us
-        } else {
-            Market::Idx
-        };
+        let up = m.trim().to_uppercase();
+        if up == "AUTO" {
+            return lookup(ticker, None)
+                .map(|i| i.market)
+                .unwrap_or(Market::Idx);
+        }
+        return if up == "US" { Market::Us } else { Market::Idx };
     }
     lookup(ticker, None)
         .map(|i| i.market)
@@ -65,76 +75,162 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
         _ => "en",
     };
     let lang_s = lang.as_str();
-    let act_home = if title == "Market" { " active" } else { "" };
+    let is_stock = !matches!(title, "Market" | "Comps" | "Settings");
+    let act_stock = if is_stock { " active" } else { "" };
+    let act_market = if title == "Market" { " active" } else { "" };
     let act_comps = if title == "Comps" { " active" } else { "" };
     let act_settings = if title == "Settings" { " active" } else { "" };
-    let title = esc(title);
+    let crumb = match title {
+        "Market" => "Market / IDX".to_string(),
+        "Comps" => "Research / Comps".to_string(),
+        "Settings" => "System / Settings".to_string(),
+        t => format!("Stock / {}", esc(t)),
+    };
+    let h1text = match title {
+        "Market" => "Market overview".to_string(),
+        "Comps" => "Comps dashboard".to_string(),
+        "Settings" => "Settings and API keys".to_string(),
+        t => format!("{} workspace", esc(t)),
+    };
+    let lang_en_cls = if lang == Lang::En { " active" } else { "" };
+    let lang_id_cls = if lang == Lang::Id { " active" } else { "" };
+    let lang_bi_cls = if lang == Lang::Bilingual {
+        " active"
+    } else {
+        ""
+    };
+    let skip_text = match lang {
+        Lang::Id => "Lewati ke konten utama",
+        _ => "Skip to main content",
+    };
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="{lang_attr}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0">
-<title>IDX Equity Research — {title}</title>
+<title>IDX Equity Research — {h1text}</title>
 <style>{CSS}</style></head>
 <body>
-<div class="shell">
-<aside class="sidebar">
-  <div class="brandrow">
-    <span class="logo" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 19v-6M12 19V6M19 19v-9"/></svg></span>
-    <span class="brandname">IDX Research</span>
+<a class="skip-link" href="#main-content">{skip_text}</a>
+<div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+<div class="app-shell">
+<aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
+  <div class="sidebar-head">
+    <a href="/?lang={lang_s}" class="brand">
+      <svg class="brand-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2L22 12L12 22L2 12Z"/><path d="M12 7L17 12L12 17L7 12Z" fill="currentColor"/></svg>
+      <span>IDX Research</span>
+    </a>
+    <button type="button" id="sidebarCloseBtn" class="btn btn-icon sidebar-close-btn" aria-label="Close navigation"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
   </div>
-  <nav class="sidenav" aria-label="Primary">
-    <a class="navlink{act_home}" href="/?lang={lang_s}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5"/><path d="M6 10v9.5h12V10"/></svg><span>Home</span></a>
-    <a class="navlink{act_comps}" href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 20h18"/><path d="M7 20v-5M12 20V6M17 20v-8"/></svg><span>Comps</span></a>
-    <a class="navlink{act_settings}" href="/settings?lang={lang_s}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2.2"/><circle cx="9" cy="16" r="2.2"/></svg><span>Settings</span></a>
+  <div class="sidebar-search">
+    <form id="sidebarSearchForm" class="search-box" onsubmit="event.preventDefault();var v=document.getElementById('sq').value.trim().toUpperCase();if(v)location.href='/stock/'+v+'?lang={lang_s}'">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+      <input id="sq" type="search" placeholder="Search ticker..." autocomplete="off" aria-label="Search ticker">
+      <span class="kbd-hint">Ctrl+K</span>
+    </form>
+  </div>
+  <nav class="sidebar-nav" aria-label="Primary sections">
+    <div class="nav-group">
+      <div class="nav-group-title">Workspace</div>
+      <a class="nav-item{act_stock}" href="/stock/BBCA?market=IDX&amp;lang={lang_s}" aria-current="{act_stock}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg><span>Stock workspace</span></a>
+      <a class="nav-item{act_market}" href="/?lang={lang_s}" aria-current="{act_market}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg><span>Market overview</span></a>
+      <a class="nav-item{act_comps}" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}" aria-current="{act_comps}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Comps dashboard</span></a>
+    </div>
+    <div class="nav-group">
+      <div class="nav-group-title">Research layers</div>
+      <a class="nav-item" href="#financials"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span>1. Financial baseline</span></a>
+      <a class="nav-item" href="#layer2"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span>2. Annual reports</span></a>
+      <a class="nav-item" href="#layer3"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>3. ESG stress test</span></a>
+    </div>
+    <div class="nav-group">
+      <div class="nav-group-title">Tools</div>
+      <a class="nav-item" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,ICBP&amp;lang={lang_s}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4Z"/></svg><span>Portfolio</span></a>
+      <a class="nav-item" href="#watchlist"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span>Watchlist</span></a>
+      <a class="nav-item" href="#ai-assistant"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg><span>AI assistant</span></a>
+    </div>
+    <div class="nav-group">
+      <div class="nav-group-title">System</div>
+      <a class="nav-item{act_settings}" href="/settings?lang={lang_s}" aria-current="{act_settings}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg><span>Settings and API keys</span></a>
+    </div>
   </nav>
-  <div class="sidefoot">
+  <div class="sidebar-footer">
     <div class="sidecard">
       <div class="sidecard-title">Your keys stay here</div>
-      <p class="sidecard-text">API keys and filings never leave this computer.<br>UI build v2.1 framed canvas</p>
-      <a class="btn secondary sidebtn" href="/settings?lang={lang_s}">Open API settings</a>
+      <p class="sidecard-text">API keys and filings never leave this computer.<br>UI build v2.2 terminal</p>
+      <a class="btn sidebtn" href="/settings?lang={lang_s}">Open API settings</a>
     </div>
-    <button class="themebtn" id="themeBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13.8A8.2 8.2 0 1 1 10.2 4a6.8 6.8 0 0 0 9.8 9.8Z"/></svg><span>Theme</span></button>
   </div>
 </aside>
-<div class="maincol">
+<div class="main-col">
 <header class="topbar">
-  <form class="searchbox" action="/stock/GO" method="get" onsubmit="event.preventDefault();location.href='/stock/'+document.getElementById('q').value.trim().toUpperCase()+'?lang='+document.getElementById('langsel').value">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
-    <input id="q" name="q" placeholder="Search a ticker, for example BBCA or AAPL" autocomplete="off" aria-label="Ticker symbol">
-    <kbd>Ctrl K</kbd>
-  </form>
-  <div class="top-actions">
-    <select id="langsel" class="langsel" name="langsel" aria-label="Language">
-      <option value="en">English</option><option value="id">Bahasa</option><option value="bilingual">EN + ID</option>
-    </select>
-    <span class="profilechip"><span class="avatar" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 19v-6M12 19V6M19 19v-9"/></svg></span><span class="profiletxt"><strong>Local workspace</strong><span>Data stays on this device</span></span></span>
+  <div class="topbar-left">
+    <button type="button" id="mobileMenuBtn" class="btn btn-icon mobile-menu-btn" aria-label="Open navigation"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+    <div class="title-block">
+      <div class="breadcrumb">{crumb}</div>
+      <h1>{h1text}</h1>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <form id="topbarJumpForm" class="jump-form" onsubmit="event.preventDefault();var v=document.getElementById('q').value.trim().toUpperCase();if(v)location.href='/stock/'+v+'?lang={lang_s}'">
+      <input id="q" type="search" placeholder="Ticker e.g. BBCA, AAPL" autocomplete="off" aria-label="Jump to ticker">
+      <button type="submit" class="btn btn-primary">Open</button>
+    </form>
+    <div class="segmented" role="group" aria-label="Language selector">
+      <button type="button" class="seg-btn lang-btn{lang_en_cls}" data-lang="en" aria-pressed="{lang_en_cls}">EN</button>
+      <button type="button" class="seg-btn lang-btn{lang_id_cls}" data-lang="id" aria-pressed="{lang_id_cls}">ID</button>
+      <button type="button" class="seg-btn lang-btn{lang_bi_cls}" data-lang="bilingual" aria-pressed="{lang_bi_cls}">EN + ID</button>
+    </div>
+    <button type="button" id="themeBtn" class="btn btn-icon" aria-label="Toggle theme"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor"/></svg></button>
   </div>
 </header>
-<main class="wrap">{body}
-<footer class="footer">Research aid only — not investment advice. Data may be delayed; verify against primary filings (IDX / SEC EDGAR). Sources: Yahoo Finance, SEC EDGAR, IDX (idx.co.id), optional Midori `idx` tool; links to Teknical.id &amp; Google Finance.</footer>
-</main>
+<main id="main-content" class="content wrap">{body}</main>
+<footer class="footer">
+  <span>Research aid only, not investment advice. Data may be delayed; verify against primary filings.</span>
+  <span>Sources: Yahoo Finance, SEC EDGAR, IDX (idx.co.id).</span>
+</footer>
 </div>
 </div>
 <script>
 (function(){{
-  var t=localStorage.getItem('idx-theme'); document.documentElement.dataset.theme=(t==='light')?'light':'dark';
-  document.getElementById('themeBtn').addEventListener('click',function(){{
+  var t=localStorage.getItem('idx-theme');
+  document.documentElement.dataset.theme=(t==='light')?'light':'dark';
+  var tb=document.getElementById('themeBtn');
+  if(tb)tb.addEventListener('click',function(){{
     var n=document.documentElement.dataset.theme==='dark'?'light':'dark';
     document.documentElement.dataset.theme=n; localStorage.setItem('idx-theme',n);
   }});
-  document.addEventListener('keydown',function(e){{ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){{e.preventDefault();document.getElementById('q').focus();}} }});
-  var ls=document.getElementById('langsel'); if(ls)ls.value=new URLSearchParams(location.search).get('lang')||'en';
+  document.querySelectorAll('.lang-btn').forEach(function(b){{
+    b.addEventListener('click',function(){{
+      var p=new URLSearchParams(location.search); p.set('lang',b.dataset.lang);
+      location.search=p.toString();
+    }});
+  }});
+  var sidebar=document.getElementById('sidebar'), backdrop=document.getElementById('sidebar-backdrop');
+  function closeMenu(){{ if(sidebar)sidebar.classList.remove('is-open'); if(backdrop)backdrop.classList.remove('is-open'); }}
+  var mb=document.getElementById('mobileMenuBtn');
+  if(mb)mb.addEventListener('click',function(){{ if(sidebar)sidebar.classList.toggle('is-open'); if(backdrop)backdrop.classList.toggle('is-open'); }});
+  var cb=document.getElementById('sidebarCloseBtn');
+  if(cb)cb.addEventListener('click',closeMenu);
+  if(backdrop)backdrop.addEventListener('click',closeMenu);
+  document.addEventListener('keydown',function(e){{
+    if(e.key==='Escape')closeMenu();
+    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){{ e.preventDefault(); var s=document.getElementById('sq')||document.getElementById('q'); if(s)s.focus(); }}
+  }});
 }})();
 </script>
-</body></html>"#,
+</body></html>"##,
     )
 }
-
 fn sparkline(closes: &[f64], w: f64, h: f64) -> String {
-    sparkline_labeled(closes, w, h, None)
+    sparkline_labeled(closes, w, h, None, true)
 }
 
-fn sparkline_labeled(closes: &[f64], w: f64, h: f64, price_label: Option<String>) -> String {
+fn sparkline_labeled(
+    closes: &[f64],
+    w: f64,
+    h: f64,
+    price_label: Option<String>,
+    show_axis: bool,
+) -> String {
     if closes.len() < 2 {
         return String::new();
     }
@@ -156,21 +252,21 @@ fn sparkline_labeled(closes: &[f64], w: f64, h: f64, price_label: Option<String>
         })
         .collect();
     let up = tail.last().unwrap_or(&0.0) >= tail.first().unwrap_or(&0.0);
-    let color = if up { "var(--green)" } else { "var(--red)" };
+    let color = if up { "var(--up)" } else { "var(--down)" };
     let last_val = tail.last().copied().unwrap_or(min);
     let last_y = h - ((last_val - min) / range) * (h - 4.0) - 2.0;
     let area_points = format!("{} {:.1},{:.1} 0,{:.1}", pts.join(" "), w, last_y, h);
     let end_x = (w - 3.0).max(0.0);
-    let grid = if h >= 80.0 {
+    let grid = if h >= 80.0 && show_axis {
         let mut g = String::new();
         for i in 1..=3 {
             let gy = h * i as f64 / 4.0;
             g.push_str(&format!(
-                r##"<line x1="0" y1="{gy:.1}" x2="{w}" y2="{gy:.1}" stroke="var(--line)" stroke-width="1" stroke-dasharray="3 4"/>"##
+                r##"<line x1="0" y1="{gy:.1}" x2="{w}" y2="{gy:.1}" stroke="var(--grid-line)" stroke-width="1" stroke-dasharray="3 4"/>"##
             ));
         }
         g.push_str(&format!(
-            r##"<text x="2" y="11" fill="var(--faint)" font-size="9" style="font-family:var(--font-mono)">{max:.0}</text><text x="2" y="{:.1}" fill="var(--faint)" font-size="9" style="font-family:var(--font-mono)">{min:.0}</text>"##,
+            r##"<text x="2" y="11" fill="var(--ink-muted)" font-size="9" style="font-family:var(--font-mono)">{max:.0}</text><text x="2" y="{:.1}" fill="var(--ink-muted)" font-size="9" style="font-family:var(--font-mono)">{min:.0}</text>"##,
             h - 8.0
         ));
         g
@@ -182,7 +278,7 @@ fn sparkline_labeled(closes: &[f64], w: f64, h: f64, price_label: Option<String>
             let tx = (w - 58.0).max(0.0);
             let ty = (last_y - 10.0).max(0.0);
             format!(
-                r##"<rect x="{tx:.1}" y="{ty:.1}" width="58" height="20" rx="6" fill="var(--raised)" stroke="var(--line-strong)"/><text x="{:.1}" y="{:.1}" text-anchor="middle" fill="var(--ink)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
+                r##"<rect x="{tx:.1}" y="{ty:.1}" width="58" height="20" rx="6" fill="var(--surface-elevated)" stroke="var(--border-strong)"/><text x="{:.1}" y="{:.1}" text-anchor="middle" fill="var(--ink)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
                 tx + 29.0,
                 ty + 14.0,
                 esc(label)
@@ -193,6 +289,201 @@ fn sparkline_labeled(closes: &[f64], w: f64, h: f64, price_label: Option<String>
     format!(
         r##"<svg class="spark" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Price trend" preserveAspectRatio="none">{grid}<polygon points="{area_points}" fill="{color}" fill-opacity="0.10"/><polyline points="{}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><circle cx="{end_x:.1}" cy="{last_y:.1}" r="3" fill="{color}"/>{tag}</svg>"##,
         pts.join(" "),
+    )
+}
+
+pub(crate) fn delta_class(v: Option<f64>) -> &'static str {
+    match v {
+        Some(x) if x > 0.0005 => "delta-up",
+        Some(x) if x < -0.0005 => "delta-down",
+        _ => "delta-flat",
+    }
+}
+
+fn tf_take(tf: &str) -> usize {
+    match tf {
+        "1d" => 5,
+        "7d" => 7,
+        "1m" => 21,
+        _ => 250,
+    }
+}
+
+/// Candlestick (or line) chart with gridlines, volume bars and optional SMA20,
+/// mirroring the mockup terminal chart. tf: 1d|7d|1m|1y|all; scale log toggle.
+fn candle_chart(qv: &PriceQuote, tf: &str, cmode: &str, log_scale: bool, sma_on: bool) -> String {
+    let take = tf_take(tf);
+    if cmode == "line" {
+        let closes = &qv.closes;
+        let start = closes.len().saturating_sub(take);
+        let slice = &closes[start..];
+        if log_scale {
+            let logged: Vec<f64> = slice.iter().map(|v| v.max(1e-9).log10()).collect();
+            return sparkline_labeled(&logged, 760.0, 240.0, None, false);
+        }
+        return sparkline_labeled(
+            slice,
+            760.0,
+            240.0,
+            qv.price.map(|p| format!("{p:.0}")),
+            true,
+        );
+    }
+    if qv.ohlc.is_empty() {
+        return sparkline(&qv.closes, 760.0, 240.0);
+    }
+    // select last `take` candles, downsample to <=120 points
+    let total = qv.ohlc.len();
+    let start = total.saturating_sub(take);
+    let mut idxs: Vec<usize> = (start..total).collect();
+    if idxs.len() > 120 {
+        let stride = (idxs.len() as f64 / 120.0).ceil() as usize;
+        idxs = idxs.into_iter().step_by(stride.max(1)).collect();
+        if let Some(&last) = qv.ohlc.len().checked_sub(1).map(|_| total - 1).as_ref() {
+            if !idxs.contains(&last) {
+                idxs.push(last);
+            }
+        }
+    }
+    let xf = |v: f64| if log_scale { v.max(1e-9).log10() } else { v };
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &i in &idxs {
+        let c = &qv.ohlc[i];
+        lo = lo.min(xf(c[2]));
+        hi = hi.max(xf(c[1]));
+    }
+    if !lo.is_finite() || !hi.is_finite() || (hi - lo).abs() < 1e-12 {
+        return sparkline(&qv.closes, 760.0, 240.0);
+    }
+    let (w, h) = (760.0f64, 240.0f64);
+    let vol_h = 36.0;
+    let top_pad = 12.0;
+    let plot_h = h - vol_h - top_pad - 8.0;
+    let range = hi - lo;
+    let y = |v: f64| top_pad + (hi - xf(v)) / range * plot_h;
+    let n = idxs.len().max(1) as f64;
+    let step = w / n;
+    let body_w = (step * 0.62).max(1.5);
+    let max_vol = idxs
+        .iter()
+        .map(|&i| qv.volumes.get(i).copied().unwrap_or(0.0))
+        .fold(0.0f64, f64::max)
+        .max(1.0);
+    let mut svg = String::new();
+    // gridlines + min/max labels
+    for i in 1..=3 {
+        let gy = top_pad + plot_h * i as f64 / 4.0;
+        svg.push_str(&format!(
+            r##"<line x1="0" y1="{gy:.1}" x2="{w}" y2="{gy:.1}" stroke="var(--grid-line)" stroke-width="1" stroke-dasharray="3 4"/>"##
+        ));
+    }
+    let fmt_axis = |v: f64| {
+        if v.abs() >= 1000.0 {
+            format!("{v:.0}")
+        } else {
+            format!("{v:.2}")
+        }
+    };
+    let (raw_lo, raw_hi) = (
+        idxs.iter()
+            .map(|&i| qv.ohlc[i][2])
+            .fold(f64::INFINITY, f64::min),
+        idxs.iter()
+            .map(|&i| qv.ohlc[i][1])
+            .fold(f64::NEG_INFINITY, f64::max),
+    );
+    svg.push_str(&format!(
+        r##"<text x="2" y="{:.1}" fill="var(--ink-muted)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
+        top_pad + 4.0,
+        fmt_axis(raw_hi)
+    ));
+    svg.push_str(&format!(
+        r##"<text x="2" y="{:.1}" fill="var(--ink-muted)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
+        top_pad + plot_h + 10.0,
+        fmt_axis(raw_lo)
+    ));
+    // volume bars
+    for (k, &i) in idxs.iter().enumerate() {
+        let vol = qv.volumes.get(i).copied().unwrap_or(0.0);
+        let vh = vol / max_vol * vol_h;
+        let x = k as f64 * step;
+        let c = qv.ohlc[i];
+        let col = if c[3] >= c[0] {
+            "var(--up)"
+        } else {
+            "var(--down)"
+        };
+        svg.push_str(&format!(
+            r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{col}" fill-opacity="0.45"/>"##,
+            x,
+            h - 4.0 - vh,
+            body_w,
+            vh.max(0.5)
+        ));
+    }
+    // SMA20 line
+    if sma_on && qv.closes.len() >= 20 {
+        let mut pts = String::new();
+        for (k, &i) in idxs.iter().enumerate() {
+            if i >= 19 {
+                let sma: f64 = qv.closes[i - 19..=i].iter().sum::<f64>() / 20.0;
+                let x = k as f64 * step + step / 2.0;
+                pts.push_str(&format!("{x:.1},{:.1} ", y(sma)));
+            }
+        }
+        if !pts.is_empty() {
+            svg.push_str(&format!(
+                r##"<polyline points="{pts}" fill="none" stroke="var(--warn-ink)" stroke-width="1.4" stroke-dasharray="5 4"/>"##
+            ));
+        }
+    }
+    // candles with hover titles
+    for (k, &i) in idxs.iter().enumerate() {
+        let c = &qv.ohlc[i];
+        let col = if c[3] >= c[0] {
+            "var(--up)"
+        } else {
+            "var(--down)"
+        };
+        let cx = k as f64 * step + step / 2.0;
+        let date = qv.dates.get(i).cloned().unwrap_or_default();
+        let vol = qv.volumes.get(i).copied().unwrap_or(0.0);
+        svg.push_str(&format!(
+            r##"<g><title>{date} O {o:.2} H {hi_:.2} L {lo_:.2} C {cl:.2} Vol {vol:.0}</title><line x1="{cx:.1}" y1="{yh:.1}" x2="{cx:.1}" y2="{yl:.1}" stroke="{col}" stroke-width="1"/><rect x="{x:.1}" y="{yt:.1}" width="{bw:.1}" height="{bh:.1}" fill="{col}"/></g>"##,
+            o = c[0],
+            hi_ = c[1],
+            lo_ = c[2],
+            cl = c[3],
+            vol = vol,
+            yh = y(c[1]),
+            yl = y(c[2]),
+            x = cx - body_w / 2.0,
+            yt = y(c[0].max(c[3])),
+            bw = body_w,
+            bh = (y(c[0].min(c[3])) - y(c[0].max(c[3]))).abs().max(1.0),
+        ));
+    }
+    // last price tag
+    if let (Some(last_c), Some(price)) = (idxs.last().map(|&i| qv.ohlc[i][3]), qv.price) {
+        let ly = y(last_c);
+        let col = if last_c >= qv.ohlc[*idxs.last().unwrap()][0] {
+            "var(--up)"
+        } else {
+            "var(--down)"
+        };
+        let label = fmt_axis(price);
+        let tw = (label.len() as f64 * 7.0 + 14.0).max(44.0);
+        svg.push_str(&format!(
+            r##"<rect x="{:.1}" y="{:.1}" width="{tw:.1}" height="19" rx="5" fill="{col}"/><text x="{:.1}" y="{:.1}" text-anchor="middle" fill="var(--bg)" font-size="10.5" font-weight="600" style="font-family:var(--font-mono)">{label}</text>"##,
+            w - tw - 2.0,
+            (ly - 9.0).max(0.0),
+            w - tw / 2.0 - 2.0,
+            (ly - 9.0).max(0.0) + 13.5,
+        ));
+    }
+    format!(
+        r##"<svg class="chart-svg" viewBox="0 0 {w} {h}" role="img" aria-label="Candlestick chart" preserveAspectRatio="none">{svg}</svg>"##
     )
 }
 
@@ -403,7 +694,7 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
     {idx_spark}
     <p class="muted small" style="margin-top:8px">{chart_caption}</p>
   </article>
-  <article class="panel span5">
+  <article class="panel span5" id="watchlist">
     <div class="panel-head"><h2 class="panel-title">{watch_title}</h2><a href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}">{open_comps}</a></div>
     {watch_rows}
   </article>
@@ -418,9 +709,9 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
     <div class="panel-head"><h2 class="panel-title">{tiles_title}</h2><a href="#movers">{see_all}</a></div>
     <div class="tiles">{tiles_html}</div>
   </article>
-  <article class="panel span4">
+  <article class="panel span4" id="ai-assistant">
     <div class="panel-head"><h2 class="panel-title">{sum_title}</h2></div>
-    <p class="small" style="color:var(--muted);max-width:62ch">{sum_text}</p>
+    <p class="small" style="color:var(--ink-muted);max-width:62ch">{sum_text}</p>
     <p class="actions"><a class="btn" href="/comps?market=IDX&tickers=BBCA,BBRI,BMRI,BBNI&lang={lang_s}">{open_comps}</a><a class="btn secondary" href="/settings?lang={lang_s}">{settings_link}</a></p>
   </article>
 </section>
@@ -440,25 +731,165 @@ fn pick(en: &str, id: &str, lang: Lang) -> String {
     }
 }
 
+fn fmt_commas(v: f64, digits: usize) -> String {
+    let s = format!("{:.*}", digits, v);
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => (i.to_string(), Some(f.to_string())),
+        None => (s.clone(), None),
+    };
+    let neg = int_part.starts_with('-');
+    let digits_only = int_part.trim_start_matches('-');
+    let mut grouped = String::new();
+    for (i, ch) in digits_only.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let grouped: String = grouped.chars().rev().collect();
+    let prefix = if neg { "-" } else { "" };
+    match frac_part {
+        Some(f) => format!("{}{}.{}", prefix, grouped, f),
+        None => format!("{}{}", prefix, grouped),
+    }
+}
+
+fn seg_link(href: &str, label: &str, active: bool) -> String {
+    let cls = if active { " active" } else { "" };
+    let pressed = if active { "true" } else { "false" };
+    format!(r##"<a class="seg-btn{cls}" href="{href}" aria-pressed="{pressed}">{label}</a>"##)
+}
+
+fn deterministic_qa(
+    info: &TickerInfo,
+    quote: Option<&PriceQuote>,
+    consensus: Option<&Consensus>,
+    lr: &Ratios,
+    peer_median: &PeerRow,
+    question: &str,
+) -> String {
+    let q = question.to_lowercase();
+    let ticker = &info.ticker;
+    let price_s = quote
+        .and_then(|x| x.price)
+        .map(|p| format!("{p:.2}"))
+        .unwrap_or_else(|| "n/a".into());
+    let pe_s = consensus
+        .and_then(|c| c.trailing_pe.or(c.forward_pe))
+        .map(|x| format!("{x:.1}x"))
+        .unwrap_or_else(|| "n/a".into());
+    let peer_pe = peer_median
+        .pe
+        .map(|x| format!("{x:.1}x"))
+        .unwrap_or_else(|| "n/a".into());
+    if q.contains("valu") || q.contains("pe") || q.contains("murah") || q.contains("mahal") {
+        return format!(
+            "{ticker} trades at P/E {pe_s} vs peer median {peer_pe}. PBV {}, dividend yield {}, EV/EBITDA {}. See the valuation panel for the full multiple set and the downloadable report for DCF/DCF-for-banks scenarios.",
+            consensus.and_then(|c| c.pbv).map(|x| format!("{x:.2}x")).unwrap_or_else(|| "n/a".into()),
+            fmt_pct(consensus.and_then(|c| c.dividend_yield)),
+            consensus.and_then(|c| c.ev_ebitda).map(|x| format!("{x:.1}x")).unwrap_or_else(|| "n/a".into()),
+        );
+    }
+    if q.contains("margin") || q.contains("roe") || q.contains("profit") || q.contains("laba") {
+        return format!(
+            "{ticker} latest margins: gross {}, operating {}, net {}. ROE {}, ROIC {}. Cash conversion (CFO/EBITDA) {}.",
+            fmt_pct(lr.gross_margin),
+            fmt_pct(lr.operating_margin),
+            fmt_pct(lr.net_margin),
+            fmt_pct(lr.roe),
+            fmt_pct(lr.roic),
+            fmt_num(lr.cash_conversion, 2)
+        );
+    }
+    if q.contains("peer") || q.contains("compar") || q.contains("comps") {
+        let peers: Vec<String> = info
+            .peers
+            .iter()
+            .map(|p| {
+                format!(
+                    "{p} (P/E {})",
+                    peer_median.pe.map(|_| "see table").unwrap_or("n/a")
+                )
+            })
+            .collect();
+        return format!(
+            "Peer set for {ticker}: {}. Peer-median P/E {peer_pe}, PBV {}, EV/EBITDA {}. Full comparison is in the valuation panel and the comps dashboard.",
+            peers.join(", "),
+            fmt_num(peer_median.pbv, 2),
+            fmt_num(peer_median.ev_ebitda, 1)
+        );
+    }
+    if q.contains("news") || q.contains("berita") || q.contains("catalyst") {
+        return format!(
+            "Latest related headlines for {ticker} are in the Recent related news panel on the right. Official IDX/SEC filings are badged there; the downloadable report lists sources with timestamps."
+        );
+    }
+    format!(
+        "{ticker} snapshot: price {price_s}, P/E {pe_s} (peer median {peer_pe}), net margin {}, ROE {}, revenue growth {}. RSI signal is in the chart panel.",
+        fmt_pct(lr.net_margin),
+        fmt_pct(lr.roe),
+        fmt_pct(lr.revenue_growth)
+    )
+}
+
 async fn stock_page(
     State(state): State<Arc<AppState>>,
     AxPath(ticker): AxPath<String>,
     Query(q): Query<Q>,
 ) -> Html<String> {
     let lang = lang_of(&q);
+    let lang_s = lang.as_str().to_string();
     let market = market_of(&q, &ticker);
-    let info = lookup(&ticker, Some(market))
+    let mut info = lookup(&ticker, Some(market))
         .unwrap_or_else(|| crate::tickers::generic(&ticker.to_uppercase(), market));
-    let uploaded = q.saved.is_some();
+    let years_n: usize = match q.years.as_deref() {
+        Some("3") => 3,
+        _ => 5,
+    };
+    let tf_owned = q.tf.clone().unwrap_or_else(|| "1m".to_string());
+    let tf: &str = match tf_owned.as_str() {
+        "1d" | "7d" | "1m" | "1y" | "all" => tf_owned.as_str(),
+        _ => "1m",
+    };
+    let cmode = if q.cmode.as_deref() == Some("line") {
+        "line"
+    } else {
+        "candles"
+    };
+    let log_scale = q.scale.as_deref() == Some("log");
+    let sma_on = q.sma.as_deref() == Some("1");
+    let qa_text = q.qa.clone().unwrap_or_default();
+    let qa_text = qa_text.trim().to_string();
 
-    let quote_f = crate::yahoo::fetch_quote(&info.yahoo_symbol);
-    let cons_f = crate::yahoo::fetch_consensus(&info.yahoo_symbol);
-    let news_f = crate::yahoo::fetch_news(&info.yahoo_symbol);
-    let (quote, consensus, news) = tokio::join!(quote_f, cons_f, news_f);
-    let quote = quote.ok();
-    let consensus = consensus.ok();
-    let mut news_items: Vec<NewsItem> = news.unwrap_or_default();
-    // Title relevance filter (Yahoo's ticker RSS includes general market stories)
+    let ticker_owned = info.ticker.clone();
+    let stock_url = |tfv: &str, cmodev: &str, scalev: &str, smav: &str, yearsv: usize| -> String {
+        format!(
+            "/stock/{}?market={}&lang={}&tf={}&cmode={}&scale={}&sma={}&years={}",
+            ticker_owned,
+            market.as_str(),
+            lang_s,
+            tfv,
+            cmodev,
+            scalev,
+            smav,
+            yearsv
+        )
+    };
+    let scale_v = if log_scale { "log" } else { "linear" };
+    let sma_v = if sma_on { "1" } else { "0" };
+
+    // parallel market fetches
+    let (quote_r, cons_r, news_r, ihsg_r, spx_r) = tokio::join!(
+        crate::yahoo::fetch_quote(&info.yahoo_symbol),
+        crate::yahoo::fetch_consensus(&info.yahoo_symbol),
+        crate::yahoo::fetch_news(&info.yahoo_symbol),
+        crate::yahoo::fetch_quote("^JKSE"),
+        crate::yahoo::fetch_quote("^GSPC"),
+    );
+    let quote = quote_r.ok();
+    let consensus = cons_r.ok();
+    let mut news_items: Vec<NewsItem> = news_r.unwrap_or_default();
+    // title relevance filter
     {
         let mut keywords: Vec<String> = vec![info.ticker.to_lowercase()];
         for a in &info.aliases {
@@ -477,22 +908,53 @@ async fn stock_page(
             keywords.iter().any(|k| title.contains(k.as_str()))
         });
     }
+    if market == Market::Idx {
+        if let Ok(anns) = crate::idx::announcements(&info.ticker, 8).await {
+            let mut official: Vec<NewsItem> = anns
+                .into_iter()
+                .map(|(title, date)| NewsItem {
+                    title: format!("IDX announcement: {title}"),
+                    link: "https://www.idx.co.id/id/perusahaan-tercatat/ringkasan-perusahaan/"
+                        .to_string(),
+                    source: "IDX announcements".to_string(),
+                    published: date,
+                    summary: String::new(),
+                    tags: vec!["Filing".to_string()],
+                    official: true,
+                })
+                .collect();
+            official.append(&mut news_items);
+            news_items = official;
+        }
+    }
     if news_items.is_empty() {
         if let Ok(cached) = state.db.get_news(&info.ticker, 15) {
             news_items = cached;
         }
     }
+    news_items.truncate(12);
+    if !news_items.is_empty() {
+        let _ = state.db.upsert_news(&info.ticker, &news_items);
+    }
+
     let tech = match &quote {
         Some(qv) => crate::yahoo::technicals(&qv.closes),
         None => Technicals::default(),
     };
 
-    // statements (US via SEC is heavy; do it but tolerate failure)
+    // statements: DB cache, US SEC fallback
     let mut statements: Vec<FinancialStatement> = state
         .db
         .get_statements(&info.ticker, market)
         .unwrap_or_default();
     if statements.is_empty() && market == Market::Us {
+        if info.cik.is_none() {
+            if let Ok(map) = crate::sec::ticker_map().await {
+                if let Some((cik, _)) = map.get(&info.ticker) {
+                    info.cik = Some(cik.clone());
+                }
+            }
+        }
         if let Some(cik) = &info.cik {
             if let Ok(stmts) = crate::sec::fetch_statements(&info.ticker, cik).await {
                 for s in &stmts {
@@ -502,164 +964,549 @@ async fn stock_page(
             }
         }
     }
+    statements.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    statements.dedup_by(|a, b| a.period_end == b.period_end);
     let ratios_all = crate::ratios::compute_all(&statements);
     let latest_r = ratios_all.last().cloned().unwrap_or_default();
 
-    let price_s = quote
-        .as_ref()
-        .and_then(|x| x.price)
-        .map(|p| format!("{p:.2}"))
-        .unwrap_or_else(|| "n/a".into());
-    let cur = quote
-        .as_ref()
-        .map(|x| x.currency.clone())
-        .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| info.market.currency().to_string());
+    // Layer 2/3 sections: DB (IDX uploads / analysis persists), US SEC filing
+    let sections = state
+        .db
+        .get_sections(&info.ticker, market)
+        .unwrap_or_default();
+    let mut mda_text = sections.get("mda").cloned().unwrap_or_default();
+    let mut risk_text = sections.get("risk").cloned().unwrap_or_default();
+    let sustainability_text = sections.get("sustainability").cloned().unwrap_or_default();
+    if market == Market::Us && mda_text.is_empty() {
+        if let Some(cik) = &info.cik {
+            if let Ok((mda, risk)) = crate::sec::fetch_filing_sections(cik).await {
+                let _ = state.db.upsert_section(&info.ticker, market, "mda", &mda);
+                let _ = state.db.upsert_section(&info.ticker, market, "risk", &risk);
+                mda_text = mda;
+                risk_text = risk;
+            }
+        }
+    }
+    let claims = crate::esg::extract_claims(&mda_text, latest_r.revenue_growth);
+    let esg_issues = crate::esg::scan_esg(
+        &info.sector,
+        &[
+            sustainability_text.as_str(),
+            mda_text.as_str(),
+            risk_text.as_str(),
+        ],
+    );
+    let l1_done = !statements.is_empty();
+    let l2_done = !mda_text.is_empty();
+    let l3_done = !sustainability_text.is_empty();
 
-    let cons_html = match &consensus {
-        Some(c) => format!(
-            r##"<div class="kv">
-  <div><div class="k">P/E</div><div class="v">{}</div></div>
-  <div><div class="k">PBV</div><div class="v">{}</div></div>
-  <div><div class="k">Div yield</div><div class="v">{}</div></div>
-  <div><div class="k">EV/EBITDA</div><div class="v">{}</div></div>
-  <div><div class="k">Beta</div><div class="v">{}</div></div>
-  <div><div class="k">Consensus target</div><div class="v">{}</div></div>
-</div><p class="muted">Source: {}, fetched {}</p>"##,
-            fmt_num(c.trailing_pe.or(c.forward_pe), 2),
-            fmt_num(c.pbv, 2),
-            fmt_pct(c.dividend_yield),
-            fmt_num(c.ev_ebitda, 2),
-            fmt_num(c.beta, 2),
-            fmt_num(c.target_mean, 2),
-            esc(&c.source),
-            quote.as_ref().map(|x| x.fetched_at.as_str()).unwrap_or("")
+    // peers + median
+    let peers = crate::analysis::fetch_peers(&info, &state.db).await;
+    let peer_median = crate::analysis::median_row(&peers);
+
+    // watchlist + pilots pills
+    let mut watch_union: Vec<(String, Market)> = state.db.watchlist().unwrap_or_default();
+    for t in crate::tickers::pilots() {
+        if !watch_union.iter().any(|(x, _)| *x == t) {
+            let m = lookup(&t, None).map(|i| i.market).unwrap_or(Market::Idx);
+            watch_union.push((t, m));
+        }
+    }
+    let watch_futs = watch_union.iter().map(|(t, m)| {
+        let inf = lookup(t, Some(*m)).unwrap_or_else(|| crate::tickers::generic(t, *m));
+        let sym = inf.yahoo_symbol.clone();
+        async move { crate::yahoo::fetch_quote(&sym).await }
+    });
+    let watch_quotes = futures_util::future::join_all(watch_futs).await;
+    let mut watch_pills = String::new();
+    for ((t, m), qr) in watch_union.iter().zip(watch_quotes.iter()) {
+        let active = if *t == info.ticker { " is-active" } else { "" };
+        let (pct_s, dcls) = match qr {
+            Ok(qv) => (
+                fmt_pct(qv.change_pct),
+                if matches!(qv.change_pct, Some(x) if x >= 0.0) {
+                    "watch-pill-delta-up"
+                } else {
+                    "watch-pill-delta-down"
+                },
+            ),
+            Err(_) => ("n/a".to_string(), "watch-pill-delta-down"),
+        };
+        watch_pills.push_str(&format!(
+            r##"<a class="watch-pill{active}" href="/stock/{t}?market={}&lang={}"><span>{t}</span><span class="{dcls}">{pct_s}</span></a>"##,
+            m.as_str(),
+            lang_s
+        ));
+    }
+
+    // benchmark strip
+    let bench_panel = |title: &str, meta: &str, r: &Result<PriceQuote, anyhow::Error>| -> String {
+        match r {
+            Ok(qv) => format!(
+                r##"<section class="panel"><div class="panel-head"><h2>{title}</h2><span class="small muted">{meta}</span></div><div class="benchmark-row"><div><div class="big-num">{}</div></div><span class="delta {}">{}</span></div>{}</section>"##,
+                qv.price
+                    .map(|p| fmt_commas(p, 2))
+                    .unwrap_or_else(|| "n/a".into()),
+                delta_class(qv.change_pct),
+                pct_html(qv.change_pct),
+                sparkline(&qv.closes, 112.0, 34.0),
+                title = title,
+                meta = meta
+            ),
+            Err(_) => format!(
+                r##"<section class="panel"><div class="panel-head"><h2>{title}</h2><span class="small muted">{meta}</span></div><div class="big-num">n/a</div></section>"##
+            ),
+        }
+    };
+    let filings_loaded = state.db.filing_ticker_count().unwrap_or(0);
+    let bench_strip = format!(
+        r##"<section class="benchmark-strip" aria-label="Market benchmarks">
+          {} {}
+          <section class="panel"><div class="panel-head"><h2>Workspace coverage</h2><span class="small muted">Local dataset</span></div>
+          <div class="coverage-metrics"><div><div class="coverage-val">{}</div><div class="small muted">Tickers tracked</div></div><div><div class="coverage-val">{}</div><div class="small muted">Filings loaded</div></div></div>
+          <div class="coverage-actions"><a class="btn btn-sm" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}">Open comps</a><a class="btn btn-sm" href="#upload-panel">Upload PDF</a></div></section>
+        </section>"##,
+        bench_panel("IHSG Composite (^JKSE)", "Yahoo Finance, delayed", &ihsg_r),
+        bench_panel("S&P 500 (^GSPC)", "US equity benchmark", &spx_r),
+        watch_union.len(),
+        filings_loaded,
+    );
+
+    // chart + toolbar
+    let tf_group = ["1d", "7d", "1m", "1y", "all"]
+        .iter()
+        .map(|k| {
+            let label = if *k == "all" {
+                "All".to_string()
+            } else {
+                k.to_uppercase()
+            };
+            seg_link(
+                &stock_url(k, cmode, scale_v, sma_v, years_n),
+                &label,
+                *k == tf,
+            )
+        })
+        .collect::<String>();
+    let cmode_group = [
+        seg_link(
+            &stock_url(tf, "candles", scale_v, sma_v, years_n),
+            "Candles",
+            cmode == "candles",
         ),
+        seg_link(
+            &stock_url(tf, "line", scale_v, sma_v, years_n),
+            "Line",
+            cmode == "line",
+        ),
+    ]
+    .join("");
+    let scale_group = [
+        seg_link(
+            &stock_url(tf, cmode, "linear", sma_v, years_n),
+            "Linear",
+            !log_scale,
+        ),
+        seg_link(
+            &stock_url(tf, cmode, "log", sma_v, years_n),
+            "Log",
+            log_scale,
+        ),
+    ]
+    .join("");
+    let sma_link = seg_link(
+        &stock_url(tf, cmode, scale_v, if sma_on { "0" } else { "1" }, years_n),
+        "SMA 20",
+        sma_on,
+    );
+    let chart_html = match &quote {
+        Some(qv) => candle_chart(qv, tf, cmode, log_scale, sma_on),
         None => format!(
-            r##"<p class="muted">{}</p>"##,
+            r##"<p class="muted small">{}</p>"##,
             pick(
-                "Yahoo consensus/multiples unavailable right now.",
-                "Multiple/konsensus Yahoo tidak tersedia saat ini.",
+                "Chart data unavailable (Yahoo).",
+                "Data grafik tidak tersedia (Yahoo).",
                 lang
             )
         ),
     };
+    let ohlc_html = match &quote {
+        Some(qv) if !qv.ohlc.is_empty() => {
+            let i = qv.ohlc.len() - 1;
+            let c = qv.ohlc[i];
+            let date = qv.dates.get(i).cloned().unwrap_or_default();
+            let vol = qv.volumes.get(i).copied().unwrap_or(0.0);
+            format!(
+                r##"<span>{}</span><span>O <strong>{:.2}</strong></span><span>H <strong>{:.2}</strong></span><span>L <strong>{:.2}</strong></span><span>C <strong>{:.2}</strong></span><span>Vol <strong>{}</strong></span>"##,
+                esc(&date),
+                c[0],
+                c[1],
+                c[2],
+                c[3],
+                fmt_money(Some(vol), "")
+            )
+        }
+        _ => String::new(),
+    };
 
+    // financials table (last N years)
     let fin_html = if statements.is_empty() {
         format!(
-            r##"<div class="notice warn"><strong>{}</strong><br>{}
-            <form method="post" action="/upload" enctype="multipart/form-data" style="margin-top:12px">
-              <input type="hidden" name="ticker" value="{}">
-              <input type="hidden" name="market" value="{}">
-              <input type="hidden" name="lang" value="{}">
-              <div class="form-grid">
-                <div class="field"><label>{} *</label><input type="file" name="financial" accept=".pdf" required></div>
-                <div class="field"><label>{}</label><input type="file" name="annual" accept=".pdf"></div>
-                <div class="field"><label>{}</label><input type="file" name="esg" accept=".pdf"></div>
-              </div>
-              <p style="margin-top:10px"><button type="submit">{}</button></p>
-            </form></div>"##,
-            pick("No financial statements yet for this ticker", "Belum ada laporan keuangan untuk ticker ini", lang),
-            pick("Upload the audited financial-statement PDF (IDX: Laporan Keuangan Tahunan; US: available automatically via SEC for known tickers, or upload a 10-K PDF) to unlock ratios, DCF, thesis and monitoring. The annual report and sustainability report are optional layers 2–3.",
-                 "Unggah PDF laporan keuangan auditan (IDX: Laporan Keuangan Tahunan; US: tersedia otomatis via SEC untuk ticker yang dikenal, atau unggah PDF 10-K) untuk membuka rasio, DCF, tesis, dan pemantauan. Laporan tahunan dan keberlanjutan adalah lapis 2–3 opsional.", lang),
-            esc(&info.ticker),
-            market.as_str(),
-            lang.as_str(),
-            pick("Financial statements PDF", "PDF laporan keuangan", lang),
-            pick("Annual report PDF (optional)", "PDF laporan tahunan (opsional)", lang),
-            pick("Sustainability report PDF (optional)", "PDF laporan keberlanjutan (opsional)", lang),
-            pick("Upload & analyse", "Unggah & analisis", lang),
+            r##"<div class="notice warn"><strong>{}</strong><br>{}</div>"##,
+            pick(
+                &format!("No financial statements loaded for {}", info.ticker),
+                &format!("Belum ada laporan keuangan untuk {}", info.ticker),
+                lang
+            ),
+            pick(
+                "Upload an audited financial-statement PDF in the Upload panel to unlock the FY tables and ratios, or use Auto-download.",
+                "Unggah PDF laporan keuangan auditan di panel Unggah untuk membuka tabel FY dan rasio, atau gunakan Unduh otomatis.",
+                lang
+            )
         )
     } else {
-        let mut rows = String::new();
-        let labels: Vec<(&str, fn(&FinancialStatement) -> Option<f64>)> = vec![
-            ("Revenue", |s| s.revenue),
-            ("Net income", |s| s.net_income),
-            ("Total assets", |s| s.total_assets),
-            ("Total debt", |s| s.total_debt),
-            ("FCF", |s| match (s.cfo, s.capex) {
-                (Some(c), Some(k)) => Some(c - k.abs()),
-                (Some(c), None) => Some(c),
-                _ => None,
-            }),
-        ];
-        for (label, f) in labels {
-            rows.push_str(&format!("<tr><td>{}</td>", label));
-            for s in &statements {
-                rows.push_str(&format!(
+        let start_idx = statements.len().saturating_sub(years_n);
+        let slice = &statements[start_idx..];
+        let r_slice = &ratios_all[start_idx..];
+        let mut thead = String::from("<thead><tr><th>Item</th>");
+        for s in slice {
+            thead.push_str(&format!("<th class=\"num\">FY{}</th>", s.fiscal_year));
+        }
+        thead.push_str("</tr></thead>");
+        let money_row = |label: &str, f: &dyn Fn(&FinancialStatement) -> Option<f64>| -> String {
+            let mut r = format!("<tr><td>{}</td>", label);
+            for s in slice {
+                r.push_str(&format!(
                     "<td class=\"num\">{}</td>",
                     fmt_money(f(s), &s.currency)
                 ));
             }
-            rows.push_str("</tr>");
-        }
-        let yrs: String = statements
-            .iter()
-            .map(|s| format!("<th class=\"num\">FY{}</th>", s.fiscal_year))
-            .collect();
+            r.push_str("</tr>");
+            r
+        };
+        let pct_row = |label: &str, f: &dyn Fn(&Ratios) -> Option<f64>| -> String {
+            let mut r = format!("<tr><td>{}</td>", label);
+            for rr in r_slice {
+                r.push_str(&format!("<td class=\"num\">{}</td>", fmt_pct(f(rr))));
+            }
+            r.push_str("</tr>");
+            r
+        };
+        let fcf_of = |s: &FinancialStatement| match (s.cfo, s.capex) {
+            (Some(c), Some(k)) => Some(c - k.abs()),
+            (Some(c), None) => Some(c),
+            _ => None,
+        };
         format!(
-            r##"<table><thead><tr><th>Item</th>{}</tr></thead><tbody>{}</tbody></table>
-<p class="muted">{}: ROE {} · {} {} · {} {}</p>"##,
-            yrs,
-            rows,
-            pick("Latest ratios", "Rasio terbaru", lang),
-            fmt_pct(latest_r.roe),
-            fmt_pct(latest_r.net_margin),
-            pick("Net margin", "Margin neto", lang),
-            fmt_pct(latest_r.gross_margin),
-            pick("Gross margin", "Margin kotor", lang),
+            r##"<div class="table-wrap"><table>{}<tbody>{}{}{}{}{}{}{}{}</tbody></table></div>"##,
+            thead,
+            money_row("Revenue", &|s| s.revenue.or(s.interest_income)),
+            money_row("Net income", &|s| s.net_income),
+            money_row("Total assets", &|s| s.total_assets),
+            money_row("Total debt", &|s| s.total_debt),
+            money_row("FCF", &fcf_of),
+            pct_row("ROE", &|r| r.roe),
+            pct_row("Net margin", &|r| r.net_margin),
+            pct_row("Gross margin", &|r| r.gross_margin),
         )
     };
+    let fin_years_label = if statements.len() > years_n {
+        let first = statements[statements.len() - years_n].fiscal_year;
+        let last_fy = statements.last().map(|s| s.fiscal_year).unwrap_or(0);
+        format!("FY{} - FY{}", first % 100, last_fy % 100)
+    } else if let (Some(f), Some(l)) = (
+        statements.first().map(|s| s.fiscal_year),
+        statements.last().map(|s| s.fiscal_year),
+    ) {
+        if f == l {
+            format!("FY{}", f % 100)
+        } else {
+            format!("FY{} - FY{}", f % 100, l % 100)
+        }
+    } else {
+        format!("last {} years", years_n)
+    };
+    let years_group = [
+        seg_link(&stock_url(tf, cmode, scale_v, sma_v, 3), "3Y", years_n == 3),
+        seg_link(&stock_url(tf, cmode, scale_v, sma_v, 5), "5Y", years_n != 3),
+    ]
+    .join("");
 
-    let news_html = if news_items.is_empty() {
-        format!(r##"<p class="muted">{}</p>"##, pick("No related news fetched right now. Yahoo news feed or IDX announcements may be temporarily unavailable — figures above still work.", "Berita terkait tidak tersedia saat ini. Feed berita Yahoo atau pengumuman IDX mungkin sementara tidak terjangkau — angka di atas tetap berfungsi.", lang))
+    // valuation panel: strip + peer table
+    let cons = consensus.as_ref();
+    let val_strip = format!(
+        r##"<div class="val-strip">
+          <div class="val-cell"><span class="val-k">P/E</span><span class="val-v">{}</span></div>
+          <div class="val-cell"><span class="val-k">PBV</span><span class="val-v">{}</span></div>
+          <div class="val-cell"><span class="val-k">Div yield</span><span class="val-v">{}</span></div>
+          <div class="val-cell"><span class="val-k">EV/EBITDA</span><span class="val-v">{}</span></div>
+          <div class="val-cell"><span class="val-k">RSI(14)</span><span class="val-v">{}</span></div>
+        </div>"##,
+        fmt_num(cons.and_then(|c| c.trailing_pe.or(c.forward_pe)), 2),
+        fmt_num(cons.and_then(|c| c.pbv), 2),
+        fmt_pct(cons.and_then(|c| c.dividend_yield)),
+        fmt_num(cons.and_then(|c| c.ev_ebitda), 2),
+        fmt_num(tech.rsi14, 0),
+    );
+    let mut peer_rows = String::new();
+    peer_rows.push_str(&format!(
+        r##"<tr><td><a class="mono" href="/stock/{}?market={}&amp;lang={}">{}</a></td><td class="num">{}</td><td class="num">{}</td></tr>"##,
+        info.ticker,
+        market.as_str(),
+        lang_s,
+        info.ticker,
+        fmt_num(quote.as_ref().and_then(|q| q.price), 2),
+        pct_html(quote.as_ref().and_then(|q| q.change_pct))
+    ));
+    for p in &peers {
+        peer_rows.push_str(&format!(
+            r##"<tr class="row-clickable"><td><a class="mono" href="/stock/{}?market={}&amp;lang={}">{}</a></td><td class="num">{}</td><td class="num">{}</td></tr>"##,
+            p.ticker,
+            market.as_str(),
+            lang_s,
+            p.ticker,
+            fmt_num(p.price, 2),
+            pct_html(p.change_pct)
+        ));
+    }
+    peer_rows.push_str(&format!(
+        r##"<tr class="row-summary"><td>Peer median</td><td class="num">n/a</td><td class="num">{}</td></tr>"##,
+        pct_html(peer_median.change_pct)
+    ));
+
+    // Layer 2 + 3 panels
+    let layer2_html = if claims.is_empty() {
+        format!(
+            r##"<div class="notice">{}</div>"##,
+            pick(
+                "No annual-report MD&A text loaded yet. Upload the annual report (or use Auto-download) and quantified management claims will be checked against the statements here.",
+                "Teks MD&A laporan tahunan belum dimuat. Unggah laporan tahunan (atau gunakan Unduh otomatis) dan klaim manajemen kuantitatif akan diperiksa terhadap laporan keuangan di sini.",
+                lang
+            )
+        )
     } else {
         let mut s = String::new();
-        for n in news_items.iter().take(12) {
+        for c in claims.iter().take(8) {
+            s.push_str(&format!(
+                r##"<p class="small" style="margin-bottom:8px"><span class="badge">{}</span> {}</p>"##,
+                esc(&c.status),
+                esc(&c.claim)
+            ));
+        }
+        s
+    };
+    let layer3_html = if esg_issues.is_empty() {
+        format!(
+            r##"<div class="notice">{}</div>"##,
+            pick(
+                "No sustainability disclosure loaded yet. Upload the sustainability report (or use Auto-download) to stress-test ESG exposures against the thesis.",
+                "Pengungkapan keberlanjutan belum dimuat. Unggah laporan keberlanjutan (atau gunakan Unduh otomatis) untuk menguji eksposur ESG terhadap tesis.",
+                lang
+            )
+        )
+    } else {
+        let mut s = String::new();
+        for e in esg_issues.iter().take(8) {
+            let badge_cls = match e.traffic.as_str() {
+                "red" => "badge red",
+                "amber" => "badge amber",
+                "green" => "badge green",
+                _ => "badge",
+            };
+            s.push_str(&format!(
+                r##"<p class="small" style="margin-bottom:8px"><span class="{badge_cls}">{} {}</span> <strong>{}</strong> <span class="muted">{}</span></p>"##,
+                esc(&e.dimension),
+                esc(&e.traffic),
+                esc(&e.issue),
+                esc(&e.transmission)
+            ));
+        }
+        s
+    };
+
+    // AI assistant (deterministic answer, LLM when a key is configured and a question was asked)
+    let settings_now = state.settings.read().unwrap().clone();
+    let qa_answer: String = if !qa_text.is_empty() && settings_now.has_key() {
+        let data_block = format!(
+            "{} ({}) price {}, day change {}, P/E {}, PBV {}, div yield {}, EV/EBITDA {}, ROE {}, net margin {}, gross margin {}, revenue growth {}, RSI {}.",
+            info.ticker,
+            info.name,
+            quote.as_ref().and_then(|q| q.price).map(|p| format!("{p:.2}")).unwrap_or_else(|| "n/a".into()),
+            fmt_pct(quote.as_ref().and_then(|q| q.change_pct)),
+            fmt_num(cons.and_then(|c| c.trailing_pe.or(c.forward_pe)), 2),
+            fmt_num(cons.and_then(|c| c.pbv), 2),
+            fmt_pct(cons.and_then(|c| c.dividend_yield)),
+            fmt_num(cons.and_then(|c| c.ev_ebitda), 2),
+            fmt_pct(latest_r.roe),
+            fmt_pct(latest_r.net_margin),
+            fmt_pct(latest_r.gross_margin),
+            fmt_pct(latest_r.revenue_growth),
+            fmt_num(tech.rsi14, 0)
+        );
+        let prompt = format!(
+            "Question about {t}: {qa}\nVerified figures (use only these numbers): {data}",
+            t = info.ticker,
+            qa = qa_text,
+            data = data_block
+        );
+        match crate::llm::complete(
+            &settings_now,
+            "You are an equity research assistant. Answer concisely using only the supplied verified figures. Not investment advice.",
+            &prompt,
+            500,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(_) => deterministic_qa(&info, quote.as_ref(), cons, &latest_r, &peer_median, &qa_text),
+        }
+    } else {
+        deterministic_qa(
+            &info,
+            quote.as_ref(),
+            cons,
+            &latest_r,
+            &peer_median,
+            &qa_text,
+        )
+    };
+    let qa_feed = if qa_text.is_empty() {
+        format!(
+            r##"<div class="qa-msg qa-msg-bot">{}</div>"##,
+            esc(&qa_answer)
+        )
+    } else {
+        format!(
+            r##"<div class="qa-msg qa-msg-user">{}</div><div class="qa-msg qa-msg-bot">{}</div>"##,
+            esc(&qa_text),
+            esc(&qa_answer)
+        )
+    };
+    let qa_chips = ["Valuation summary", "Margin trend", "Peer check"]
+        .iter()
+        .map(|label| {
+            let enc = percent_encoding::utf8_percent_encode(
+                label,
+                percent_encoding::NON_ALPHANUMERIC,
+            )
+            .to_string();
+            format!(
+                r##"<a class="chip-btn" href="/stock/{}?market={}&amp;lang={}&amp;qa={}">{label}</a>"##,
+                info.ticker,
+                market.as_str(),
+                lang_s,
+                enc,
+            )
+        })
+        .collect::<String>();
+
+    // news rail
+    let news_html = if news_items.is_empty() {
+        format!(
+            r##"<p class="muted small">{}</p>"##,
+            pick(
+                "No related news fetched right now (Yahoo RSS / IDX announcements unavailable).",
+                "Berita terkait tidak tersedia saat ini (Yahoo RSS / pengumuman IDX tidak terjangkau).",
+                lang
+            )
+        )
+    } else {
+        let mut s = String::new();
+        for n in news_items.iter().take(10) {
             let tags: String = n
                 .tags
                 .iter()
-                .map(|t| format!(r##"<span class="badge">{}</span> "##, esc(t)))
+                .map(|t| format!(r##"<span class="badge">{}</span>"##, esc(t)))
                 .collect();
             let official = if n.official {
-                r##"<span class="badge green">Official filing</span> "##
+                r##"<span class="badge badge-official">Official filing</span>"##
             } else {
                 ""
             };
             s.push_str(&format!(
-                r##"<div class="news-item"><a class="title" href="{}" target="_blank" rel="noopener">{}</a>
-                <div class="news-meta"><span>{}</span><span>{}</span>{}{}</div>
-                <div class="small">{}</div></div>"##,
+                r##"<article class="news-item"><a class="title" href="{}" target="_blank" rel="noopener">{}</a><div class="news-meta"><span>{}</span><span>{}</span>{}{}</div>{}</article>"##,
                 esc(&n.link),
                 esc(&n.title),
                 esc(&n.source),
                 esc(&n.published),
                 official,
                 tags,
-                esc(&n.summary)
+                if n.summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(r##"<p class="summary">{}</p>"##, esc(&n.summary))
+                }
             ));
         }
         s
     };
 
-    let peers_links: String = info
-        .peers
-        .iter()
-        .map(|p| {
-            format!(
-                r##"<a class="ticker" href="/stock/{p}?market={}&lang={}">{p}</a> "##,
-                market.as_str(),
-                lang.as_str()
-            )
-        })
-        .collect();
+    let price_s = quote
+        .as_ref()
+        .and_then(|q| q.price)
+        .map(|p| fmt_commas(p, 2))
+        .unwrap_or_else(|| "n/a".into());
+    let cur = quote
+        .as_ref()
+        .map(|x| x.currency.clone())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| info.market.currency().to_string());
+    let fetched_s = quote
+        .as_ref()
+        .map(|q| esc(&q.fetched_at))
+        .unwrap_or_default();
 
-    let uploaded_banner = if uploaded {
-        format!(
-            r##"<div class="notice" style="margin-bottom:16px">✓ {}</div>"##,
+    let step_state = |done: bool| -> String {
+        if done {
+            pick("Done", "Selesai", lang)
+        } else {
+            pick("Pending", "Menunggu", lang)
+        }
+    };
+    let layer_note = if !l1_done {
+        pick(
+            "Layer 1 (Financial baseline): pending an audited financial-statement PDF. Upload it in the right rail or use Auto-download.",
+            "Lapis 1 (Baseline keuangan): menunggu PDF laporan keuangan auditan. Unggah di panel kanan atau gunakan Unduh otomatis.",
+            lang,
+        )
+    } else if !l2_done {
+        pick(
+            "Layer 1 loaded from audited statements. Layer 2 pending: upload the annual report so management's explanation can be checked against the numbers.",
+            "Lapis 1 termuat dari laporan keuangan auditan. Lapis 2 menunggu: unggah laporan tahunan agar penjelasan manajemen dapat diperiksa terhadap angka.",
+            lang,
+        )
+    } else if !l3_done {
+        pick(
+            "Layers 1-2 loaded. Layer 3 pending: upload the sustainability report to stress-test ESG exposures.",
+            "Lapis 1-2 termuat. Lapis 3 menunggu: unggah laporan keberlanjutan untuk menguji eksposur ESG.",
+            lang,
+        )
+    } else {
+        pick(
+            "All three layers loaded: baseline, management explanation, and ESG disclosure. Valuation below uses these as inputs.",
+            "Ketiga lapis termuat: baseline, penjelasan manajemen, dan pengungkapan ESG. Valuasi di bawah memakai ketiganya sebagai input.",
+            lang,
+        )
+    };
+
+    let err_banner = match &q.err {
+        Some(e) => format!(
+            r##"<div class="notice warn"><strong>{}</strong> {}</div>"##,
             pick(
-                "PDF uploaded and extracted. Ratios below now use your filing.",
-                "PDF terunggah dan terekstrak. Rasio di bawah kini memakai filing Anda.",
+                "Could not complete that action.",
+                "Tindakan itu tidak dapat diselesaikan.",
+                lang
+            ),
+            esc(e)
+        ),
+        None => String::new(),
+    };
+    let uploaded_banner = if q.saved.is_some() {
+        format!(
+            r##"<div class="notice"><strong>✓</strong> {}</div>"##,
+            pick(
+                "Filings loaded. Ratios and tables below now use your filing.",
+                "Filing termuat. Rasio dan tabel di bawah kini memakai filing Anda.",
                 lang
             )
         )
@@ -668,110 +1515,276 @@ async fn stock_page(
     };
 
     let body = format!(
-        r##"{uploaded_banner}
-<p class="muted"><a href="/?lang={l}">{home}</a> / {market}</p>
-<h1>{ticker} <span class="muted" style="font-size:16px">{name}</span></h1>
-<p class="submeta"><span>{sector}</span><span>{cur}</span><a href="https://www.google.com/finance/quote/{google}" target="_blank" rel="noopener">Google Finance</a><a href="https://teknikal.id/stocks/{yf}" target="_blank" rel="noopener">Teknikal.id</a><a href="https://ihsg.midoriresearch.com/" target="_blank" rel="noopener">Midori IHSG</a></p>
-<div class="stepper">
-  <span class="step {s1}">{st1}</span><span class="step {s2}">{st2}</span><span class="step {s3}">{st3}</span>
-</div>
-<nav class="seg" aria-label="Stock sections">
-  <a href="#overview">{snapshot}</a><a href="#financials">{fin_title}</a><a href="#news">{news_title}</a>
-</nav>
-<div class="grid stock">
-  <div>
-    <div class="card" id="overview"><h3>{snapshot}</h3>
-      <div class="big stat-nums">{price} <span class="muted" style="font-size:14px">{cur}</span> {chg} <span class="muted small">{fetched}</span></div>
-      {spark}
-      {cons}
-      <div class="kv" style="margin-top:12px">
-        <div><div class="k">RSI(14)</div><div class="v">{rsi}</div></div>
-        <div><div class="k">Signal</div><div class="v" style="font-size:14px">{signal}</div></div>
+        r##"{err_banner}{uploaded_banner}
+{bench_strip}
+<div class="terminal-grid">
+  <div class="col-stack">
+    <section class="panel" id="overview">
+      <div class="stock-top">
+        <div class="stock-identity">
+          <div class="stock-title-row"><span class="stock-ticker-lg">{ticker}</span><span class="stock-company">{name}</span></div>
+          <div class="meta-strip"><span>{sector}</span><span>{cur}</span><a href="https://www.google.com/finance/quote/{google}" target="_blank" rel="noopener">Google Finance</a><a href="https://teknikal.id/stocks/{yf}" target="_blank" rel="noopener">Teknikal.id</a><a href="https://ihsg.midoriresearch.com/" target="_blank" rel="noopener">Midori IHSG</a></div>
+        </div>
+        <div class="stock-actions">
+          <a class="btn btn-primary" href="/report/{ticker}?market={market}&amp;lang={l}">{dl_report}</a>
+          <a class="btn" href="/model/{ticker}?market={market}">{dl_model}</a>
+        </div>
       </div>
-      <p class="actions">
-        <a class="btn" href="/report/{ticker}?market={market}&lang={l}">{dl_report}</a>
-        <a class="btn secondary" href="/model/{ticker}?market={market}">{dl_model}</a>
-        <a class="btn secondary" href="/comps?market={market}&tickers={ticker},{peers_csv}&lang={l}">{open_comps}</a>
-      </p>
-      <p class="muted">{peers_label} {peers_links}</p>
+      <div class="price-strip">
+        <div class="price-main"><span class="price-big">{price}</span><span class="secondary">{cur}</span><span class="delta {dcls}">{chg}</span></div>
+        <span class="small muted">{fetched}</span>
+      </div>
+      <div class="stepper">
+        <a class="step-btn{done1}" href="#financials"><span class="step-title">1. Financial baseline</span><span class="step-state">{state1}</span></a>
+        <a class="step-btn{done2}" href="#layer2"><span class="step-title">2. Annual reports</span><span class="step-state">{state2}</span></a>
+        <a class="step-btn{done3}" href="#layer3"><span class="step-title">3. ESG stress test</span><span class="step-state">{state3}</span></a>
+      </div>
+      <div class="chart-toolbar">
+        <div class="chart-controls-left"><span class="segmented">{tf_group}</span></div>
+        <div class="chart-controls-right"><span class="segmented">{cmode_group}</span><span class="segmented">{scale_group}</span><span class="segmented">{sma_link}</span></div>
+      </div>
+      <div class="ohlc-readout mono">{ohlc_html}</div>
+      <div class="chart-stage">{chart_html}</div>
+      <div class="layer-note" id="layer-note">{layer_note}</div>
+    </section>
+    <div class="analytics-row">
+      <section class="panel" id="financials">
+        <div class="panel-head"><h2>Financials and ratios ({fin_years})</h2><span class="segmented">{years_group}</span></div>
+        {fin_html}
+        <p class="small muted" style="margin-top:8px">{fin_note}</p>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Valuation and peer snapshot</h2><a class="btn btn-sm" href="/comps?market={market}&amp;tickers={ticker},{peers_csv}&amp;lang={l}">Full comps</a></div>
+        {val_strip}
+        <div class="table-wrap"><table><thead><tr><th>Peer</th><th class="num">Price</th><th class="num">Day %</th></tr></thead><tbody>{peer_rows}</tbody></table></div>
+      </section>
     </div>
-    <h2 id="financials">{fin_title}</h2>
-    {fin}
+    <section class="panel" id="layer2">
+      <div class="panel-head"><h2>2. Annual reports</h2><span class="small muted">MD&amp;A claims vs statements</span></div>
+      {layer2_html}
+    </section>
+    <section class="panel" id="layer3">
+      <div class="panel-head"><h2>3. ESG stress test</h2><span class="small muted">Sustainability disclosure</span></div>
+      {layer3_html}
+    </section>
   </div>
-  <aside id="news">
-    <div class="card"><h3>{news_title} <span class="badge">{news_count}</span></h3>{news}</div>
-  </aside>
+  <div class="col-stack">
+    <section class="panel" id="watchlist">
+      <div class="panel-head"><h2>Watchlist and pilot tickers</h2></div>
+      <div class="watchlist-grid">{watch_pills}</div>
+    </section>
+    <section class="panel" id="ai-assistant">
+      <div class="panel-head"><h2>AI assistant</h2><span class="small muted">Decisions powered by data</span></div>
+      <div class="qa-feed" id="qa-feed">{qa_feed}</div>
+      <div class="qa-chips">{qa_chips}</div>
+      <form class="qa-form" method="get" action="/stock/{ticker}">
+        <input type="hidden" name="market" value="{market}">
+        <input type="hidden" name="lang" value="{l}">
+        <input type="hidden" name="tf" value="{tf}">
+        <input type="hidden" name="cmode" value="{cmode}">
+        <input type="hidden" name="scale" value="{scale_v}">
+        <input type="hidden" name="years" value="{years_n}">
+        <input name="qa" placeholder="Ask about {ticker}..." aria-label="Ask about this stock" autocomplete="off">
+        <button type="submit" class="btn btn-primary btn-sm">Ask</button>
+      </form>
+      <p class="small muted" style="margin-top:8px">{ai_note}</p>
+    </section>
+    <section class="panel" id="upload-panel">
+      <div class="panel-head"><h2>Upload and analyze filing</h2></div>
+      <form class="upload-form" method="post" action="/upload" enctype="multipart/form-data">
+        <input type="hidden" name="ticker" value="{ticker}">
+        <input type="hidden" name="market" value="{market}">
+        <input type="hidden" name="lang" value="{l}">
+        <div class="dropzone">
+          <div class="field"><label>Financial statements PDF *</label><input type="file" name="financial" accept=".pdf" required></div>
+          <div class="field"><label>Annual report PDF (optional)</label><input type="file" name="annual" accept=".pdf"></div>
+          <div class="field"><label>Sustainability report PDF (optional)</label><input type="file" name="esg" accept=".pdf"></div>
+        </div>
+        <button type="submit" class="btn btn-primary">Upload and analyze</button>
+      </form>
+      <form method="post" action="/auto-download" style="margin-top:10px">
+        <input type="hidden" name="ticker" value="{ticker}">
+        <input type="hidden" name="market" value="{market}">
+        <input type="hidden" name="lang" value="{l}">
+        <button type="submit" class="btn" style="width:100%">{auto_dl}</button>
+        <p class="small muted" style="margin-top:6px">{auto_dl_note}</p>
+      </form>
+    </section>
+    <section class="panel" id="news">
+      <div class="panel-head"><h2>Recent related news</h2><span class="badge">{news_count}</span></div>
+      <div class="news-list">{news}</div>
+    </section>
+  </div>
 </div>"##,
+        err_banner = err_banner,
         uploaded_banner = uploaded_banner,
-        l = lang.as_str(),
-        home = pick("Home", "Beranda", lang),
-        market = market.as_str(),
+        bench_strip = bench_strip,
         ticker = esc(&info.ticker),
         name = esc(&info.name),
         sector = esc(&info.sector),
         cur = cur,
         google = esc(&info.google_symbol),
         yf = esc(&info.yahoo_symbol),
-        s1 = if statements.is_empty() {
-            "todo"
-        } else {
-            "done"
-        },
-        st1 = pick("1 Financial baseline", "1 Baseline keuangan", lang),
-        s2 = "todo",
-        st2 = pick(
-            "2 Annual report — why it moved",
-            "2 Laporan tahunan — penyebab perubahan",
-            lang
-        ),
-        s3 = "todo",
-        st3 = pick("3 ESG stress test", "3 Uji stres ESG", lang),
-        snapshot = pick(
-            "Snapshot & valuation multiples",
-            "Ringkasan & multiple valuasi",
-            lang
-        ),
-        price = price_s,
-        chg = pct_html(quote.as_ref().and_then(|q| q.change_pct)),
-        fetched = quote
-            .as_ref()
-            .map(|q| esc(&q.fetched_at))
-            .unwrap_or_default(),
-        spark = match &quote {
-            Some(qv) => sparkline_labeled(
-                &qv.closes,
-                560.0,
-                110.0,
-                qv.price.map(|p| format!("{p:.0}")),
-            ),
-            None => String::new(),
-        },
-        cons = cons_html,
-        rsi = fmt_num(tech.rsi14, 0),
-        signal = esc(if tech.signal.is_empty() {
-            "n/a"
-        } else {
-            &tech.signal
-        }),
+        market = market.as_str(),
+        l = lang_s,
         dl_report = pick("Download report (.md)", "Unduh laporan (.md)", lang),
-        dl_model = pick(
-            "Download Excel model (.xlsx)",
-            "Unduh model Excel (.xlsx)",
-            lang
+        dl_model = pick("Download model (.xlsx)", "Unduh model (.xlsx)", lang),
+        price = price_s,
+        dcls = delta_class(quote.as_ref().and_then(|x| x.change_pct)),
+        chg = pct_html(quote.as_ref().and_then(|x| x.change_pct)),
+        fetched = fetched_s,
+        done1 = if l1_done { " is-done" } else { "" },
+        done2 = if l2_done { " is-done" } else { "" },
+        done3 = if l3_done { " is-done" } else { "" },
+        state1 = step_state(l1_done),
+        state2 = step_state(l2_done),
+        state3 = step_state(l3_done),
+        tf_group = tf_group,
+        cmode_group = cmode_group,
+        scale_group = scale_group,
+        sma_link = sma_link,
+        tf = tf,
+        cmode = cmode,
+        scale_v = scale_v,
+        years_n = years_n,
+        ohlc_html = ohlc_html,
+        chart_html = chart_html,
+        layer_note = layer_note,
+        fin_years = fin_years_label,
+        years_group = years_group,
+        fin_html = fin_html,
+        fin_note = pick(
+            "Ratios computed from audited statements. Upload more years of filings for a longer history.",
+            "Rasio dihitung dari laporan keuangan auditan. Unggah filing tahun lainnya untuk riwayat lebih panjang.",
+            lang,
         ),
-        open_comps = pick("Compare with peers", "Bandingkan dengan peer", lang),
+        val_strip = val_strip,
+        peer_rows = peer_rows,
         peers_csv = info.peers.join(","),
-        peers_label = pick("Peers:", "Peer:", lang),
-        peers_links = peers_links,
-        fin_title = pick("Financials & ratios", "Keuangan & rasio", lang),
-        fin = fin_html,
-        news_title = pick("Related news", "Berita terkait", lang),
+        layer2_html = layer2_html,
+        layer3_html = layer3_html,
+        watch_pills = watch_pills,
+        qa_feed = qa_feed,
+        qa_chips = qa_chips,
+        ai_note = if settings_now.has_key() {
+            pick(
+                "AI key configured: questions use your model with verified figures only.",
+                "Kunci AI terkonfigurasi: pertanyaan memakai model Anda dengan angka terverifikasi saja.",
+                lang,
+            )
+        } else {
+            pick(
+                "Add an API key in Settings for AI answers; deterministic summary works without one.",
+                "Tambahkan kunci API di Pengaturan untuk jawaban AI; ringkasan deterministik berfungsi tanpa kunci.",
+                lang,
+            )
+        },
+        auto_dl = pick("Auto-download filings", "Unduh filing otomatis", lang),
+        auto_dl_note = pick(
+            "US tickers download from SEC EDGAR. IDX tickers search IDX disclosures for statement PDFs, then analyze.",
+            "Ticker AS diunduh dari SEC EDGAR. Ticker IDX mencari PDF laporan keuangan di pengungkapan IDX, lalu dianalisis.",
+            lang,
+        ),
         news = news_html,
         news_count = news_items.len(),
     );
     Html(page(&info.ticker, lang, &body))
 }
 
+async fn auto_download(
+    State(state): State<Arc<AppState>>,
+    axum::Form(form): axum::Form<std::collections::HashMap<String, String>>,
+) -> Redirect {
+    let ticker = form
+        .get("ticker")
+        .cloned()
+        .unwrap_or_else(|| "BBCA".to_string())
+        .to_uppercase();
+    let market_s = form
+        .get("market")
+        .cloned()
+        .unwrap_or_else(|| "IDX".to_string());
+    let lang_s = form
+        .get("lang")
+        .cloned()
+        .unwrap_or_else(|| "en".to_string());
+    let market = if market_s.trim().to_uppercase() == "US" {
+        Market::Us
+    } else {
+        Market::Idx
+    };
+    let base = format!(
+        "/stock/{}?market={}&lang={}",
+        ticker,
+        market.as_str(),
+        lang_s
+    );
+    let settings = state.settings.read().unwrap().clone();
+    use anyhow::Context as _;
+    let result: Result<()> = async {
+        if market == Market::Us {
+            let mut info = lookup(&ticker, Some(Market::Us))
+                .unwrap_or_else(|| crate::tickers::generic(&ticker, Market::Us));
+            if info.cik.is_none() {
+                let map = crate::sec::ticker_map().await?;
+                if let Some((cik, _)) = map.get(&ticker) {
+                    info.cik = Some(cik.clone());
+                }
+            }
+            let cik = info
+                .cik
+                .context("No SEC CIK found for this US ticker".to_string())?;
+            let stmts = crate::sec::fetch_statements(&ticker, &cik).await?;
+            if stmts.is_empty() {
+                anyhow::bail!("SEC returned no statements for {ticker}");
+            }
+            for s in &stmts {
+                let _ = state.db.upsert_statement(s);
+            }
+            let _ = crate::sec::fetch_filing_sections(&cik).await;
+            Ok(())
+        } else {
+            let links = crate::idx::find_pdf_links(&ticker).await?;
+            let chosen = links
+                .iter()
+                .find(|u| {
+                    let l = u.to_lowercase();
+                    l.contains("keuangan") || l.contains("financial") || l.contains("laporan")
+                })
+                .or_else(|| links.first())
+                .with_context(|| {
+                    format!(
+                        "No statement PDF found in IDX disclosures for {ticker}. Upload the audited PDF instead."
+                    )
+                })?;
+            let dest_dir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
+            let dest = dest_dir.join("auto_financial.pdf");
+            crate::idx::download_url(chosen, &dest).await?;
+            let req = crate::analysis::AnalysisRequest {
+                ticker: ticker.clone(),
+                market: Some(Market::Idx),
+                lang: Lang::parse(&lang_s),
+                pdf: Some(dest),
+                use_llm: false,
+                ..Default::default()
+            };
+            crate::analysis::analyze(&state.db, &settings, &req).await?;
+            Ok(())
+        }
+    }
+    .await;
+    match result {
+        Ok(_) => Redirect::to(&format!("{}&saved=1", base)),
+        Err(e) => Redirect::to(&format!(
+            "{}&err={}",
+            base,
+            percent_encoding::utf8_percent_encode(
+                &e.to_string(),
+                percent_encoding::NON_ALPHANUMERIC
+            )
+        )),
+    }
+}
 async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<String> {
     let lang = lang_of(&q);
     let tickers_raw = q
@@ -1311,7 +2324,9 @@ async fn style_route() -> impl IntoResponse {
 
 async fn font_route(AxPath(file): AxPath<String>) -> Response {
     let bytes: &[u8] = match file.as_str() {
+        "inter-var.woff2" => FONT_INTER,
         "plex-sans-var.woff2" => FONT_SANS,
+        "plex-mono-400.woff2" => FONT_MONO_400,
         "plex-mono-500.woff2" => FONT_MONO_500,
         "plex-mono-600.woff2" => FONT_MONO_600,
         _ => return StatusCode::NOT_FOUND.into_response(),
@@ -1338,6 +2353,7 @@ pub async fn serve(
         .route("/settings/save", post(settings_save))
         .route("/settings/test", post(settings_test))
         .route("/upload", post(upload))
+        .route("/auto-download", post(auto_download))
         .route("/report/{ticker}", get(report_dl))
         .route("/model/{ticker}", get(model_dl))
         .route("/health", get(health))

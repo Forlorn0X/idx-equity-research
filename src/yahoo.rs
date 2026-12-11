@@ -67,6 +67,55 @@ pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
     } else {
         prev
     };
+    let (ohlc, volumes, dates): (Vec<[f64; 4]>, Vec<f64>, Vec<String>) = {
+        let quote0 = result
+            .get("indicators")
+            .and_then(|i| i.get("quote"))
+            .and_then(|q| q.as_array())
+            .and_then(|a| a.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let arr = |k: &str| -> Vec<Option<f64>> {
+            quote0
+                .get(k)
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().map(|v| v.as_f64()).collect())
+                .unwrap_or_default()
+        };
+        let opens = arr("open");
+        let highs = arr("high");
+        let lows = arr("low");
+        let vols = arr("volume");
+        let stamps: Vec<i64> = result
+            .get("timestamp")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
+        let mut o = Vec::new();
+        let mut v = Vec::new();
+        let mut d = Vec::new();
+        for i in 0..opens.len() {
+            if let (Some(op), Some(hi), Some(lo), Some(cl)) = (
+                opens.get(i).copied().flatten(),
+                highs.get(i).copied().flatten(),
+                lows.get(i).copied().flatten(),
+                closes.get(i).copied(),
+            ) {
+                // closes vec already filtered nulls; only align when counts match
+                if closes.len() == opens.len() {
+                    o.push([op, hi, lo, cl]);
+                    v.push(vols.get(i).copied().flatten().unwrap_or(0.0));
+                    let ts = stamps.get(i).copied().unwrap_or(0);
+                    d.push(
+                        chrono::DateTime::from_timestamp(ts, 0)
+                            .map(|dt| dt.format("%Y-%m-%d").to_string())
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        (o, v, d)
+    };
     let day_change_pct = match (closes.last(), prev_close_day) {
         (Some(last), Some(pr)) if pr != 0.0 => Some(last / pr - 1.0),
         _ => None,
@@ -92,6 +141,9 @@ pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
             .to_string(),
         fetched_at: chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         closes,
+        ohlc,
+        volumes,
+        dates,
     })
 }
 

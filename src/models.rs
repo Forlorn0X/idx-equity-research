@@ -169,6 +169,12 @@ pub struct PriceQuote {
     pub currency: String,
     pub fetched_at: String,
     pub closes: Vec<f64>, // daily closes, oldest first (for sparklines/technicals)
+    #[serde(default)]
+    pub ohlc: Vec<[f64; 4]>, // [open, high, low, close] aligned with closes
+    #[serde(default)]
+    pub volumes: Vec<f64>,
+    #[serde(default)]
+    pub dates: Vec<String>, // YYYY-MM-DD aligned with closes
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -223,6 +229,8 @@ pub struct PeerRow {
     pub roe: Option<f64>,
     pub net_margin: Option<f64>,
     pub revenue_growth: Option<f64>,
+    #[serde(default)]
+    pub change_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
