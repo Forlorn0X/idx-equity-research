@@ -69,7 +69,7 @@ fn median(vals: &[Option<f64>]) -> Option<f64> {
     }
 }
 
-async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
+pub(crate) async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
     let mut futs = Vec::new();
     for p in &info.peers {
         let market = info.market;
@@ -124,13 +124,14 @@ async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
                 roe,
                 net_margin,
                 revenue_growth: growth,
+                change_pct: quote.as_ref().and_then(|q| q.change_pct),
             }
         });
     }
     join_all(futs).await
 }
 
-fn median_row(peers: &[PeerRow]) -> PeerRow {
+pub(crate) fn median_row(peers: &[PeerRow]) -> PeerRow {
     PeerRow {
         ticker: "MEDIAN".to_string(),
         name: "Peer median".to_string(),
@@ -141,6 +142,7 @@ fn median_row(peers: &[PeerRow]) -> PeerRow {
         roe: median(&peers.iter().map(|p| p.roe).collect::<Vec<_>>()),
         net_margin: median(&peers.iter().map(|p| p.net_margin).collect::<Vec<_>>()),
         revenue_growth: median(&peers.iter().map(|p| p.revenue_growth).collect::<Vec<_>>()),
+        change_pct: median(&peers.iter().map(|p| p.change_pct).collect::<Vec<_>>()),
         ..Default::default()
     }
 }
@@ -518,6 +520,16 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
             }
         }
     }
+
+    // Persist Layer 2/3 document sections for the web workspace
+    let _ = db.upsert_section(&info.ticker, info.market, "mda", &mda_text);
+    let _ = db.upsert_section(&info.ticker, info.market, "risk", &risk_text);
+    let _ = db.upsert_section(
+        &info.ticker,
+        info.market,
+        "sustainability",
+        &sustainability_text,
+    );
 
     Ok(FullAnalysis {
         info,

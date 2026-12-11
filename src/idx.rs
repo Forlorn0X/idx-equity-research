@@ -159,6 +159,67 @@ pub async fn announcements(keyword: &str, page_size: usize) -> Result<Vec<(Strin
     Ok(out)
 }
 
+/// Find PDF attachment URLs in IDX announcements for a ticker (best-effort
+/// auto-download discovery; endpoints are undocumented and may 403).
+pub async fn find_pdf_links(keyword: &str) -> Result<Vec<String>> {
+    let today = chrono::Utc::now().format("%Y%m%d").to_string();
+    let params = vec![
+        ("pageSize", "20".to_string()),
+        ("indexFrom", "0".to_string()),
+        ("language", "id-id".to_string()),
+        ("kodeEmiten", keyword.to_string()),
+        ("emitenType", "*".to_string()),
+        ("dateFrom", "20200101".to_string()),
+        ("dateTo", today),
+    ];
+    let v = idx_get("ListedCompany/GetAnnouncement", &params).await?;
+    let mut out: Vec<String> = Vec::new();
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                let low = s.to_lowercase();
+                if low.contains(".pdf") && (low.starts_with("http") || low.starts_with('/')) {
+                    let url = if low.starts_with("http") {
+                        s.clone()
+                    } else {
+                        format!("https://www.idx.co.id{}", s)
+                    };
+                    if !out.contains(&url) {
+                        out.push(url);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    walk(val, out);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&v, &mut out);
+    Ok(out)
+}
+
+pub async fn download_url(url: &str, dest: &std::path::Path) -> Result<()> {
+    let c = idx_client()?;
+    let resp = c.get(url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("download {url} -> HTTP {}", resp.status());
+    }
+    let bytes = resp.bytes().await?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, &bytes)?;
+    Ok(())
+}
+
 /// Optional adapter for the open-source `idx` CLI by Midori Research
 /// (ihsg.midoriresearch.com, MIT). Runs only if the user installed it:
 ///   idx -o json stocks quote BBCA

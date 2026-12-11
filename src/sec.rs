@@ -449,6 +449,17 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
 /// Download latest 10-K (or 20-F) primary document, strip HTML to text,
 /// return (mda_snippet, risk_snippet) capped in size.
 pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
+    let cache_mda = std::path::PathBuf::from(format!("data/cache/sec_sections_{}_mda.txt", cik10));
+    let cache_risk =
+        std::path::PathBuf::from(format!("data/cache/sec_sections_{}_risk.txt", cik10));
+    if let (Ok(m), Ok(r)) = (
+        tokio::fs::read_to_string(&cache_mda).await,
+        tokio::fs::read_to_string(&cache_risk).await,
+    ) {
+        if !m.is_empty() && !r.is_empty() {
+            return Ok((m, r));
+        }
+    }
     let sub = get_json(&format!(
         "https://data.sec.gov/submissions/CIK{}.json",
         cik10
@@ -504,6 +515,9 @@ pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
     let text = html_to_text(&html);
     let mda = snippet_around(&text, &["management's discussion", "item 7"], 9000);
     let risk = snippet_around(&text, &["item 1a", "risk factors"], 9000);
+    let _ = tokio::fs::create_dir_all("data/cache").await;
+    let _ = tokio::fs::write(&cache_mda, &mda).await;
+    let _ = tokio::fs::write(&cache_risk, &risk).await;
     Ok((mda, risk))
 }
 

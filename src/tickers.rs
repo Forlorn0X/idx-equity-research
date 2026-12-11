@@ -310,6 +310,15 @@ pub fn generic(ticker: &str, market: Market) -> TickerInfo {
     }
 }
 
+pub fn pilots() -> Vec<String> {
+    [
+        "BBCA", "BBRI", "BMRI", "BBNI", "ICBP", "TLKM", "AAPL", "JPM",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 pub fn liquid_idx() -> Vec<String> {
     [
         "BBCA", "BBRI", "BMRI", "BBNI", "TLKM", "ASII", "ICBP", "INDF", "GOTO", "ANTM",
