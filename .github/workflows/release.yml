@@ -1,0 +1,46 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: idxresearch-linux-x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: idxresearch-windows-x64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: idxresearch-macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build Rust binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build frozen Python PDF worker
+        shell: bash
+        run: |
+          pip install PyMuPDF pdfplumber pyinstaller
+          pyinstaller --onefile --name idx-pdf-worker python-worker/worker.py
+      - name: Package release zip
+        shell: bash
+        run: |
+          mkdir -p dist/python-worker
+          cp target/${{ matrix.target }}/release/idxresearch* dist/ 2>/dev/null || cp target/${{ matrix.target }}/release/idxresearch.exe dist/
+          cp dist/idx-pdf-worker* dist/python-worker/ 2>/dev/null || true
+          cd dist && zip -r ../${{ matrix.asset }}.zip . && cd ..
+          sha256sum ${{ matrix.asset }}.zip > ${{ matrix.asset }}.zip.sha256 || shasum -a 256 ${{ matrix.asset }}.zip > ${{ matrix.asset }}.zip.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ matrix.asset }}.zip
+            ${{ matrix.asset }}.zip.sha256
