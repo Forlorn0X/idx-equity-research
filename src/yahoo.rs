@@ -60,6 +60,18 @@ pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
         .and_then(|c| c.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
         .unwrap_or_default();
+    // Day change from the last two daily closes (chartPreviousClose on a 1Y
+    // range is the year-ago close, not yesterday's).
+    let prev_close_day = if closes.len() >= 2 {
+        Some(closes[closes.len() - 2])
+    } else {
+        prev
+    };
+    let day_change_pct = match (closes.last(), prev_close_day) {
+        (Some(last), Some(pr)) if pr != 0.0 => Some(last / pr - 1.0),
+        _ => None,
+    };
+    let change_pct = day_change_pct.or(change_pct);
     Ok(PriceQuote {
         symbol: symbol.to_string(),
         name: meta
@@ -70,7 +82,7 @@ pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
             .to_string(),
         price,
         change_pct,
-        previous_close: prev,
+        previous_close: prev_close_day,
         market_cap: None,
         currency: meta
             .get("currency")
@@ -417,7 +429,7 @@ pub fn technicals(closes: &[f64]) -> Technicals {
     t.signal = if parts.is_empty() {
         "n/a".to_string()
     } else {
-        parts.join(" · ")
+        parts.join(", ")
     };
     t
 }
