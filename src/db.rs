@@ -1,0 +1,171 @@
+use crate::models::{FinancialStatement, Market, NewsItem};
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use std::path::PathBuf;
+
+pub struct Db {
+    pub path: PathBuf,
+}
+
+impl Db {
+    pub fn open() -> Result<Self> {
+        let dir = PathBuf::from("data");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("idxresearch.db");
+        let db = Db { path: path.clone() };
+        db.init()?;
+        Ok(db)
+    }
+
+    fn conn(&self) -> Result<Connection> {
+        Ok(Connection::open(&self.path)?)
+    }
+
+    fn init(&self) -> Result<()> {
+        let c = self.conn()?;
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS statements (
+                ticker TEXT NOT NULL, market TEXT NOT NULL, period_end TEXT NOT NULL,
+                payload TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (ticker, market, period_end));
+             CREATE TABLE IF NOT EXISTS news (
+                id TEXT PRIMARY KEY, ticker TEXT NOT NULL, title TEXT NOT NULL,
+                link TEXT NOT NULL, source TEXT, published TEXT, summary TEXT,
+                tags TEXT, official INTEGER DEFAULT 0, fetched_at TEXT);
+             CREATE TABLE IF NOT EXISTS watchlist (
+                ticker TEXT NOT NULL, market TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (ticker, market));",
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_statement(&self, s: &FinancialStatement) -> Result<()> {
+        let c = self.conn()?;
+        let payload = serde_json::to_string(s)?;
+        c.execute(
+            "INSERT INTO statements(ticker,market,period_end,payload,updated_at)
+             VALUES(?1,?2,?3,?4,datetime('now'))
+             ON CONFLICT(ticker,market,period_end) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+            params![s.ticker, s.market.as_str(), s.period_end, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_statements(&self, ticker: &str, market: Market) -> Result<Vec<FinancialStatement>> {
+        let c = self.conn()?;
+        let mut stmt = c.prepare(
+            "SELECT payload FROM statements WHERE ticker=?1 AND market=?2 ORDER BY period_end ASC",
+        )?;
+        let rows = stmt.query_map(params![ticker, market.as_str()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for payload in rows.flatten() {
+            if let Ok(s) = serde_json::from_str::<FinancialStatement>(&payload) {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_news(&self, ticker: &str, items: &[NewsItem]) -> Result<()> {
+        let c = self.conn()?;
+        for n in items {
+            let id_src = if !n.link.is_empty() {
+                n.link.clone()
+            } else {
+                n.title.clone()
+            };
+            let id = {
+                use sha2::Digest;
+                let h = sha2::Sha256::digest(id_src.as_bytes());
+                hex::encode(&h[..8])
+            };
+            let _ = c.execute(
+                "INSERT OR REPLACE INTO news(id,ticker,title,link,source,published,summary,tags,official,fetched_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,datetime('now'))",
+                params![
+                    id,
+                    ticker,
+                    n.title,
+                    n.link,
+                    n.source,
+                    n.published,
+                    n.summary,
+                    n.tags.join(","),
+                    if n.official { 1 } else { 0 }
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn get_news(&self, ticker: &str, limit: usize) -> Result<Vec<NewsItem>> {
+        let c = self.conn()?;
+        let mut stmt = c.prepare(
+            "SELECT title,link,source,published,summary,tags,official FROM news
+             WHERE ticker=?1 ORDER BY published DESC, fetched_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![ticker, limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            out.push(NewsItem {
+                title: row.0,
+                link: row.1,
+                source: row.2,
+                published: row.3,
+                summary: row.4,
+                tags: row
+                    .5
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect(),
+                official: row.6 != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn watchlist(&self) -> Result<Vec<(String, Market)>> {
+        let c = self.conn()?;
+        let mut stmt = c.prepare("SELECT ticker,market FROM watchlist ORDER BY ticker")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            out.push((
+                row.0,
+                if row.1 == "US" {
+                    Market::Us
+                } else {
+                    Market::Idx
+                },
+            ));
+        }
+        if out.is_empty() {
+            for t in ["BBCA", "ICBP"] {
+                out.push((t.to_string(), Market::Idx));
+            }
+            out.push(("AAPL".to_string(), Market::Us));
+        }
+        Ok(out)
+    }
+
+    pub fn add_watch(&self, ticker: &str, market: Market) -> Result<()> {
+        let c = self.conn()?;
+        c.execute(
+            "INSERT OR IGNORE INTO watchlist(ticker,market,created_at) VALUES(?1,?2,datetime('now'))",
+            params![ticker, market.as_str()],
+        )?;
+        Ok(())
+    }
+}

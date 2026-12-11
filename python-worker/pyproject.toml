@@ -1,0 +1,16 @@
+[project]
+name = "idx-pdf-worker"
+version = "0.1.0"
+description = "Python sidecar PDF table extraction for IDX Equity Research (Rust host calls this)"
+requires-python = ">=3.10"
+dependencies = [
+    "PyMuPDF>=1.24",
+    "pdfplumber>=0.11",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
