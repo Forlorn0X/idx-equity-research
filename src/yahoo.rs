@@ -631,14 +631,59 @@ pub async fn fetch_news(symbol: &str) -> Result<Vec<NewsItem>> {
         anyhow::bail!("Yahoo news RSS HTTP {}", resp.status());
     }
     let body = resp.text().await?;
-    let items = parse_rss(&body);
+    let items = parse_rss(&body, "Yahoo Finance News");
     Ok(items)
 }
 
+pub async fn fetch_google_news(query: &str) -> Result<Vec<NewsItem>> {
+    let q = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
+    let url = format!(
+        "https://news.google.com/rss/search?q={}+when:7d&hl=id&gl=ID&ceid=ID:id",
+        q
+    );
+    let c = client()?;
+    let resp = c
+        .get(&url)
+        .header("Accept", "application/rss+xml")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Google News RSS HTTP {}", resp.status());
+    }
+    let body = resp.text().await?;
+    Ok(parse_rss(&body, "Google News"))
+}
+
+pub async fn fetch_google_news_cached(query: &str) -> Result<Vec<NewsItem>> {
+    let key = format!("gnews:{query}");
+    if let Ok(map) = news_cache().lock() {
+        if let Some((at, n)) = map.get(&key) {
+            if at.elapsed() < std::time::Duration::from_secs(900) {
+                return Ok(n.clone());
+            }
+        }
+    }
+    let n = fetch_google_news(query).await?;
+    if let Ok(mut map) = news_cache().lock() {
+        map.insert(key, (std::time::Instant::now(), n.clone()));
+    }
+    Ok(n)
+}
+
 fn strip_tags(s: &str) -> String {
+    // Decode XML entities FIRST (Google RSS descriptions are HTML-escaped),
+    // then strip real tags, then decode &amp; last.
+    let decoded = s
+        .replace("&amp;", "&")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
     let mut out = String::new();
     let mut in_tag = false;
-    for ch in s.chars() {
+    for ch in decoded.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
@@ -649,13 +694,7 @@ fn strip_tags(s: &str) -> String {
             }
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .trim()
-        .to_string()
+    out.replace("&amp;", "&").trim().to_string()
 }
 
 fn extract_between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
@@ -665,7 +704,7 @@ fn extract_between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-pub fn parse_rss(xml: &str) -> Vec<NewsItem> {
+pub fn parse_rss(xml: &str, default_source: &str) -> Vec<NewsItem> {
     let mut out = Vec::new();
     for chunk in xml.split("<item>").skip(1) {
         let title = extract_between(chunk, "<title>", "</title>")
@@ -685,10 +724,20 @@ pub fn parse_rss(xml: &str) -> Vec<NewsItem> {
         }
         let summary: String = desc.chars().take(300).collect();
         let tags = classify_tags(&format!("{} {}", title, summary));
+        let summary = if summary.trim() == title.trim() || summary.starts_with(title.trim()) {
+            String::new()
+        } else {
+            summary
+        };
+        let source = extract_between(chunk, "<source", "</source>")
+            .and_then(|frag| frag.split('>').nth(1))
+            .map(strip_tags)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_source.to_string());
         out.push(NewsItem {
             title,
             link,
-            source: "Yahoo Finance News".to_string(),
+            source,
             published: pubdate,
             summary,
             tags,

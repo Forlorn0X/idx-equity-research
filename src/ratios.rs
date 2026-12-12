@@ -13,7 +13,17 @@ pub fn compute(s: &FinancialStatement, prev: Option<&FinancialStatement>) -> Rat
         (Some(cur), Some(p)) if p != 0.0 => Some(cur / p - 1.0),
         _ => None,
     };
-    r.gross_margin = div(s.gross_profit, s.revenue);
+    let gp = match s.gross_profit {
+        Some(g) if g != 0.0 => Some(g),
+        _ => match (
+            s.revenue.or(s.interest_income),
+            s.cogs.or(s.interest_expense),
+        ) {
+            (Some(r), Some(cc)) => Some(r - cc.abs()),
+            _ => None,
+        },
+    };
+    r.gross_margin = div(gp, s.revenue.or(s.interest_income));
     r.operating_margin = div(s.operating_income, s.revenue);
     r.net_margin = div(s.net_income, s.revenue);
     let avg_equity = avg2(s.total_equity, prev.and_then(|p| p.total_equity));

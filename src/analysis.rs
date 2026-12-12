@@ -402,6 +402,20 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
     if let Ok(items) = crate::yahoo::fetch_news_cached(&info.yahoo_symbol).await {
         news.extend(items);
     }
+    {
+        let gq1 = format!("{} {}", info.name, info.ticker);
+        let gq2 = format!("{} saham", info.ticker);
+        let (g1, g2) = tokio::join!(
+            crate::yahoo::fetch_google_news_cached(&gq1),
+            crate::yahoo::fetch_google_news_cached(&gq2),
+        );
+        if let Ok(v) = g1 {
+            news.extend(v);
+        }
+        if let Ok(v) = g2 {
+            news.extend(v);
+        }
+    }
     if info.market == Market::Idx {
         if let Ok(anns) = crate::idx::announcements(&info.ticker, 10).await {
             for (title, date) in anns {

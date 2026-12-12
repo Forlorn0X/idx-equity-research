@@ -24,6 +24,63 @@ const FONT_MONO_600: &[u8] = include_bytes!("../assets/fonts/plex-mono-600.woff2
 pub struct AppState {
     pub db: Db,
     pub settings: std::sync::RwLock<Settings>,
+    pub jobs: std::sync::Mutex<std::collections::HashMap<String, Job>>,
+}
+
+#[derive(Clone)]
+pub struct Job {
+    pub stage: String,
+    pub pct: u8,
+    pub done: bool,
+    pub error: Option<String>,
+    pub updated: std::time::Instant,
+}
+
+fn new_job(state: &AppState) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{}-{}", chrono::Utc::now().timestamp_millis(), n);
+    if let Ok(mut map) = state.jobs.lock() {
+        map.retain(|_, j| j.updated.elapsed() < std::time::Duration::from_secs(600));
+        map.insert(
+            id.clone(),
+            Job {
+                stage: "Starting…".to_string(),
+                pct: 5,
+                done: false,
+                error: None,
+                updated: std::time::Instant::now(),
+            },
+        );
+    }
+    id
+}
+
+fn job_set(state: &AppState, id: &str, stage: &str, pct: u8) {
+    if let Ok(mut map) = state.jobs.lock() {
+        if let Some(j) = map.get_mut(id) {
+            j.stage = stage.to_string();
+            j.pct = pct;
+            j.updated = std::time::Instant::now();
+        }
+    }
+}
+
+fn job_finish(state: &AppState, id: &str, error: Option<String>) {
+    if let Ok(mut map) = state.jobs.lock() {
+        if let Some(j) = map.get_mut(id) {
+            j.done = true;
+            j.pct = 100;
+            j.stage = if error.is_some() {
+                "Failed".to_string()
+            } else {
+                "Done".to_string()
+            };
+            j.error = error;
+            j.updated = std::time::Instant::now();
+        }
+    }
 }
 
 fn esc(s: &str) -> String {
@@ -45,6 +102,7 @@ pub struct Q {
     pub scale: Option<String>,
     pub sma: Option<String>,
     pub qa: Option<String>,
+    pub job: Option<String>,
     pub saved: Option<String>,
     pub test: Option<String>,
     pub err: Option<String>,
@@ -179,6 +237,14 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
       <button type="button" class="seg-btn lang-btn{lang_id_cls}" data-lang="id" aria-pressed="{lang_id_cls}">ID</button>
       <button type="button" class="seg-btn lang-btn{lang_bi_cls}" data-lang="bilingual" aria-pressed="{lang_bi_cls}">EN + ID</button>
     </div>
+    <div class="accentpicker" role="group" aria-label="Accent theme">
+      <button type="button" class="accent-dot" data-accent="emerald" style="--dot:#1fbf8f" aria-label="Emerald accent" title="Emerald"></button>
+      <button type="button" class="accent-dot" data-accent="violet" style="--dot:#a78bfa" aria-label="Violet accent" title="Violet"></button>
+      <button type="button" class="accent-dot" data-accent="ocean" style="--dot:#38bdf8" aria-label="Ocean accent" title="Ocean"></button>
+      <button type="button" class="accent-dot" data-accent="amber" style="--dot:#f5b83d" aria-label="Amber accent" title="Amber"></button>
+      <button type="button" class="accent-dot" data-accent="rose" style="--dot:#fb7185" aria-label="Rose accent" title="Rose"></button>
+      <button type="button" class="accent-dot" data-accent="mono" style="--dot:linear-gradient(90deg,#141414 50%,#f5f5f5 50%)" aria-label="Black and white accent" title="Black &amp; White"></button>
+    </div>
     <button type="button" id="themeBtn" class="btn btn-icon" aria-label="Toggle theme"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor"/></svg></button>
   </div>
 </header>
@@ -197,6 +263,16 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
   if(tb)tb.addEventListener('click',function(){{
     var n=document.documentElement.dataset.theme==='dark'?'light':'dark';
     document.documentElement.dataset.theme=n; localStorage.setItem('idx-theme',n);
+  }});
+  var ac=localStorage.getItem('idx-accent')||'emerald';
+  document.documentElement.dataset.accent=ac;
+  document.querySelectorAll('.accent-dot').forEach(function(b){{
+    if(b.dataset.accent===ac)b.classList.add('active');
+    b.addEventListener('click',function(){{
+      document.documentElement.dataset.accent=b.dataset.accent;
+      localStorage.setItem('idx-accent',b.dataset.accent);
+      document.querySelectorAll('.accent-dot').forEach(function(x){{x.classList.toggle('active',x===b);}});
+    }});
   }});
   document.querySelectorAll('.lang-btn').forEach(function(b){{
     b.addEventListener('click',function(){{
@@ -889,6 +965,20 @@ async fn stock_page(
     let quote = quote_r.ok();
     let consensus = cons_r.ok();
     let mut news_items: Vec<NewsItem> = news_r.unwrap_or_default();
+    {
+        let gq1 = format!("{} {}", info.name, info.ticker);
+        let gq2 = format!("{} saham", info.ticker);
+        let (g1, g2) = tokio::join!(
+            crate::yahoo::fetch_google_news_cached(&gq1),
+            crate::yahoo::fetch_google_news_cached(&gq2),
+        );
+        if let Ok(v) = g1 {
+            news_items.extend(v);
+        }
+        if let Ok(v) = g2 {
+            news_items.extend(v);
+        }
+    }
     // title relevance filter
     {
         let mut keywords: Vec<String> = vec![info.ticker.to_lowercase()];
@@ -1523,6 +1613,37 @@ async fn stock_page(
         String::new()
     };
 
+    let job_panel_html = match &q.job {
+        Some(job_id) if !job_id.is_empty() => format!(
+            r##"<section class="panel" id="jobPanel" data-job-id="{}">
+      <div class="panel-head"><h2>Analyzing filings</h2><span class="small muted" id="jobStage">Starting…</span></div>
+      <div class="progress-track"><div class="progress-bar" id="jobBar" style="width:5%"></div></div>
+      <p class="small muted" id="jobNote" style="margin-top:8px">Downloading and extracting documents — large annual reports can take a minute.</p>
+      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done — refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable — refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
+    </section>"##,
+            esc(job_id)
+        ),
+        _ => String::new(),
+    };
+    let model_btn_html = if statements.is_empty() {
+        format!(
+            r##"<span class="btn disabled" aria-disabled="true" title="{}">{}</span>"##,
+            esc(&pick(
+                "Upload or auto-download financial statements first",
+                "Unggah atau unduh otomatis laporan keuangan terlebih dahulu",
+                lang
+            )),
+            pick("Download model (.xlsx)", "Unduh model (.xlsx)", lang)
+        )
+    } else {
+        format!(
+            r##"<a class="btn" href="/model/{}?market={}">{}</a>"##,
+            esc(&info.ticker),
+            market.as_str(),
+            pick("Download model (.xlsx)", "Unduh model (.xlsx)", lang)
+        )
+    };
+
     let doc_status_html = {
         let row = |label: &str, done: bool, detail: &str| -> String {
             format!(
@@ -1566,7 +1687,7 @@ async fn stock_page(
     };
 
     let body = format!(
-        r##"{err_banner}{uploaded_banner}
+        r##"{err_banner}{uploaded_banner}{job_panel_html}
 {bench_strip}
 <div class="terminal-grid">
   <div class="col-stack">
@@ -1578,7 +1699,7 @@ async fn stock_page(
         </div>
         <div class="stock-actions">
           <a class="btn btn-primary" href="/report/{ticker}?market={market}&amp;lang={l}">{dl_report}</a>
-          <a class="btn" href="/model/{ticker}?market={market}">{dl_model}</a>
+          {model_btn_html}
         </div>
       </div>
       <div class="price-strip">
@@ -1652,13 +1773,13 @@ async fn stock_page(
           <div class="field"><label>Annual report PDF (optional)</label><input type="file" name="annual" accept=".pdf"></div>
           <div class="field"><label>Sustainability report PDF (optional)</label><input type="file" name="esg" accept=".pdf"></div>
         </div>
-        <button type="submit" class="btn btn-primary">Upload and analyze</button>
+        <button type="submit" class="btn btn-primary" id="uploadSubmitBtn">Upload and analyze</button>
       </form>
       <form method="post" action="/auto-download" style="margin-top:10px">
         <input type="hidden" name="ticker" value="{ticker}">
         <input type="hidden" name="market" value="{market}">
         <input type="hidden" name="lang" value="{l}">
-        <button type="submit" class="btn" style="width:100%">{auto_dl}</button>
+        <button type="submit" class="btn" id="autoDlBtn" style="width:100%">{auto_dl}</button>
         <p class="small muted" style="margin-top:6px">{auto_dl_note}</p>
       </form>
     </section>
@@ -1680,7 +1801,6 @@ async fn stock_page(
         market = market.as_str(),
         l = lang_s,
         dl_report = pick("Download report (.md)", "Unduh laporan (.md)", lang),
-        dl_model = pick("Download model (.xlsx)", "Unduh model (.xlsx)", lang),
         price = price_s,
         dcls = delta_class(quote.as_ref().and_then(|x| x.change_pct)),
         chg = pct_html(quote.as_ref().and_then(|x| x.change_pct)),
@@ -1740,6 +1860,8 @@ async fn stock_page(
         news = news_html,
         news_count = news_items.len(),
         doc_status_html = doc_status_html,
+        job_panel_html = job_panel_html,
+        model_btn_html = model_btn_html,
     );
     Html(page(&info.ticker, lang, &body))
 }
@@ -1747,7 +1869,8 @@ async fn stock_page(
 fn fill_missing(dst: &mut FinancialStatement, src: &FinancialStatement) {
     macro_rules! fill {
         ($f:ident) => {
-            if dst.$f.is_none() {
+            if dst.$f.is_none() || (dst.$f == Some(0.0) && src.$f.is_some() && src.$f != Some(0.0))
+            {
                 dst.$f = src.$f;
             }
         };
@@ -1817,9 +1940,14 @@ async fn auto_download(
         market.as_str(),
         lang_s
     );
-    let settings = state.settings.read().unwrap().clone();
     use anyhow::Context as _;
-    let result: Result<()> = async {
+    let job_id = new_job(&state);
+    let state2 = state.clone();
+    let job_id2 = job_id.clone();
+    let settings = state2.settings.read().unwrap().clone();
+    tokio::spawn(async move {
+        job_set(&state2, &job_id2, "Downloading financial statements…", 20);
+        let result: Result<()> = async {
         if market == Market::Us {
             let mut info = lookup(&ticker, Some(Market::Us))
                 .unwrap_or_else(|| crate::tickers::generic(&ticker, Market::Us));
@@ -1837,12 +1965,13 @@ async fn auto_download(
                 anyhow::bail!("SEC returned no statements for {ticker}");
             }
             for s in &stmts {
-                let _ = state.db.upsert_statement(s);
+                let _ = state2.db.upsert_statement(s);
             }
             if let Ok((mda, risk)) = crate::sec::fetch_filing_sections(&cik).await {
-                let _ = state.db.upsert_section(&ticker, Market::Us, "mda", &mda);
-                let _ = state.db.upsert_section(&ticker, Market::Us, "risk", &risk);
+                let _ = state2.db.upsert_section(&ticker, Market::Us, "mda", &mda);
+                let _ = state2.db.upsert_section(&ticker, Market::Us, "risk", &risk);
             }
+            job_set(&state2, &job_id2, "SEC filing sections loaded", 70);
             Ok(())
         } else {
             let info = lookup(&ticker, Some(Market::Idx))
@@ -1888,8 +2017,9 @@ async fn auto_download(
                     }
                 }
                 for s in &yahoo_stmts {
-                    let _ = state.db.upsert_statement(s);
+                    let _ = state2.db.upsert_statement(s);
                 }
+                job_set(&state2, &job_id2, "Downloading annual report & sustainability…", 65);
                 // Bundle: audited PDFs from IDX disclosures via the Python
                 // worker (curl_cffi) — Layer 2/3 documents. Non-fatal.
                 let outdir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
@@ -1905,7 +2035,8 @@ async fn auto_download(
                             use_llm: false,
                             ..Default::default()
                         };
-                        let _ = crate::analysis::analyze(&state.db, &settings, &req).await;
+                        job_set(&state2, &job_id2, "Analyzing documents…", 85);
+                        let _ = crate::analysis::analyze(&state2.db, &settings, &req).await;
                     }
                 }
                 Ok(())
@@ -1936,24 +2067,18 @@ async fn auto_download(
                     use_llm: false,
                     ..Default::default()
                 };
-                crate::analysis::analyze(&state.db, &settings, &req).await?;
+                job_set(&state2, &job_id2, "Analyzing documents…", 85);
+                crate::analysis::analyze(&state2.db, &settings, &req).await?;
                 Ok(())
             }
         }
     }
-    .await;
-    match result {
-        Ok(_) => Redirect::to(&format!("{}&saved=1", base)),
-        Err(e) => Redirect::to(&format!(
-            "{}&err={}",
-            base,
-            percent_encoding::utf8_percent_encode(
-                &e.to_string(),
-                percent_encoding::NON_ALPHANUMERIC
-            )
-        )),
-    }
+        .await;
+        job_finish(&state2, &job_id2, result.err().map(|e| e.to_string()));
+    });
+    Redirect::to(&format!("{}&job={}", base, job_id))
 }
+
 async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<String> {
     let lang = lang_of(&q);
     let tickers_raw = q
@@ -2356,7 +2481,9 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
     } else {
         Market::Idx
     };
-    let settings = state.settings.read().unwrap().clone();
+    let job_id = new_job(&state);
+    let state2 = state.clone();
+    let job_id2 = job_id.clone();
     let req = crate::analysis::AnalysisRequest {
         ticker: ticker.clone(),
         market: Some(market),
@@ -2367,24 +2494,20 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
         use_llm: false,
         ..Default::default()
     };
-    match crate::analysis::analyze(&state.db, &settings, &req).await {
-        Ok(_) => Redirect::to(&format!(
-            "/stock/{}?market={}&lang={}&saved=1",
-            ticker.to_uppercase(),
-            market.as_str(),
-            lang_s
-        )),
-        Err(e) => Redirect::to(&format!(
-            "/stock/{}?market={}&lang={}&err={}",
-            ticker.to_uppercase(),
-            market.as_str(),
-            lang_s,
-            percent_encoding::utf8_percent_encode(
-                &e.to_string(),
-                percent_encoding::NON_ALPHANUMERIC
-            )
-        )),
-    }
+    tokio::spawn(async move {
+        job_set(&state2, &job_id2, "Extracting filing PDFs…", 30);
+        let settings = state2.settings.read().unwrap().clone();
+        let res = crate::analysis::analyze(&state2.db, &settings, &req).await;
+        job_set(&state2, &job_id2, "Analyzing statements…", 85);
+        job_finish(&state2, &job_id2, res.err().map(|e| e.to_string()));
+    });
+    Redirect::to(&format!(
+        "/stock/{}?market={}&lang={}&job={}",
+        ticker.to_uppercase(),
+        market.as_str(),
+        lang_s,
+        job_id
+    ))
 }
 
 async fn report_dl(
@@ -2488,6 +2611,20 @@ async fn model_dl(
     }
 }
 
+async fn job_status(State(state): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    let jobs = state.jobs.lock().unwrap();
+    match jobs.get(&id) {
+        Some(j) => axum::Json(serde_json::json!({
+            "stage": j.stage,
+            "pct": j.pct,
+            "done": j.done,
+            "error": j.error,
+        }))
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn health() -> impl IntoResponse {
     axum::Json(serde_json::json!({"ok": true, "service": "idxresearch"}))
 }
@@ -2518,6 +2655,7 @@ pub async fn serve(
     let state = Arc::new(AppState {
         db,
         settings: std::sync::RwLock::new(settings),
+        jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
     let app = Router::new()
         .route("/", get(home))
@@ -2530,6 +2668,7 @@ pub async fn serve(
         .route("/auto-download", post(auto_download))
         .route("/report/{ticker}", get(report_dl))
         .route("/model/{ticker}", get(model_dl))
+        .route("/job/{id}/status", get(job_status))
         .route("/health", get(health))
         .route("/style.css", get(style_route))
         .route("/fonts/{file}", get(font_route))

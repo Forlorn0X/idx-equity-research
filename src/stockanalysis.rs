@@ -58,6 +58,35 @@ fn apply_balance(st: &mut FinancialStatement, label: &str, v: f64) {
     }
 }
 
+fn apply_income(st: &mut FinancialStatement, label: &str, v: f64) {
+    let l = label.to_lowercase();
+    let scale = 1e6;
+    match l.as_str() {
+        "revenue" | "total revenue" => st.revenue = Some(v * scale),
+        "cost of revenue" | "interest paid on deposits" => st.cogs = Some(v * scale),
+        "gross profit" => st.gross_profit = Some(v * scale),
+        "operating income" => st.operating_income = Some(v * scale),
+        "interest expense" => st.interest_expense = Some(v * scale),
+        "interest & investment income" | "interest income on loans" => {
+            st.interest_income = Some(v * scale)
+        }
+        "other non-interest income" => st.other_income = Some(v * scale),
+        "pretax income" | "ebt excluding unusual items" => st.pretax_income = Some(v * scale),
+        "income tax expense" => st.tax_expense = Some(v * scale),
+        "net income" => st.net_income = Some(v * scale),
+        "ebitda" => st.ebitda = Some(v * scale),
+        "shares outstanding (basic)"
+        | "shares outstanding (diluted)"
+        | "basic shares outstanding"
+        | "diluted shares outstanding"
+            if st.shares_outstanding.is_none() =>
+        {
+            st.shares_outstanding = Some(if v < 1e9 { v * 1e6 } else { v });
+        }
+        _ => {}
+    }
+}
+
 fn apply_cashflow(st: &mut FinancialStatement, label: &str, v: f64) {
     let l = label.to_lowercase();
     let scale = 1e6;
@@ -80,7 +109,11 @@ pub async fn fetch_balance_cashflow(ticker: &str) -> Result<BTreeMap<i64, Financ
     let c = client()?;
     let mut by_fy: BTreeMap<i64, FinancialStatement> = BTreeMap::new();
     let date_re = regex::Regex::new(r"([A-Z][a-z]{2}) (\d{1,2}), (\d{4})").unwrap();
-    for (page, is_balance) in [("balance-sheet", true), ("cash-flow-statement", false)] {
+    for (page, kind) in [
+        ("balance-sheet", 0u8),
+        ("cash-flow-statement", 1u8),
+        ("income-statement", 2u8),
+    ] {
         let url = format!(
             "https://stockanalysis.com/quote/idx/{}/financials/{}/",
             ticker.to_lowercase(),
@@ -206,10 +239,10 @@ pub async fn fetch_balance_cashflow(ticker: &str) -> Result<BTreeMap<i64, Financ
                     if st.period_end.is_empty() {
                         st.period_end = period_end;
                     }
-                    if is_balance {
-                        apply_balance(st, &label, v);
-                    } else {
-                        apply_cashflow(st, &label, v);
+                    match kind {
+                        0 => apply_balance(st, &label, v),
+                        1 => apply_cashflow(st, &label, v),
+                        _ => apply_income(st, &label, v),
                     }
                 }
             }
