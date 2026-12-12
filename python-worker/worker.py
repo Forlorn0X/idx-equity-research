@@ -237,6 +237,7 @@ def fetch_idx_bundle(ticker, outdir):
     try:
         session.get("https://www.idx.co.id/", timeout=30)
         items = []
+        last_status = 0
         for page in range(1, 5):
             url = (
                 "https://www.idx.co.id/primary/NewsAnnouncement/GetAllAnnouncement"
@@ -250,6 +251,7 @@ def fetch_idx_bundle(ticker, outdir):
                 },
                 timeout=30,
             )
+            last_status = r.status_code
             if r.status_code != 200:
                 break
             data = r.json()
@@ -439,6 +441,18 @@ def fetch_idx_bundle(ticker, outdir):
                     dst.write(src.read())
                 result[kind2] = dest
                 result["titles"][kind2] = title
+        if not items:
+            result["error"] = (
+                "IDX announcements unavailable"
+                + (f" (HTTP {last_status})" if last_status else "")
+                + " — idx.co.id may be blocking this network (Cloudflare)"
+            )
+        elif (
+            result["financial"] is None
+            and result["annual"] is None
+            and result["esg"] is None
+        ):
+            result["error"] = f"No matching IDX disclosures found for {ticker}"
     except Exception as e:
         result["error"] = str(e)[:300]
     print(json.dumps(result))

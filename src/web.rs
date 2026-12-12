@@ -33,6 +33,7 @@ pub struct Job {
     pub pct: u8,
     pub done: bool,
     pub error: Option<String>,
+    pub note: Option<String>,
     pub updated: std::time::Instant,
 }
 
@@ -50,6 +51,7 @@ fn new_job(state: &AppState) -> String {
                 pct: 5,
                 done: false,
                 error: None,
+                note: None,
                 updated: std::time::Instant::now(),
             },
         );
@@ -62,6 +64,15 @@ fn job_set(state: &AppState, id: &str, stage: &str, pct: u8) {
         if let Some(j) = map.get_mut(id) {
             j.stage = stage.to_string();
             j.pct = pct;
+            j.updated = std::time::Instant::now();
+        }
+    }
+}
+
+fn job_set_note(state: &AppState, id: &str, note: &str) {
+    if let Ok(mut map) = state.jobs.lock() {
+        if let Some(j) = map.get_mut(id) {
+            j.note = Some(note.to_string());
             j.updated = std::time::Instant::now();
         }
     }
@@ -104,6 +115,7 @@ pub struct Q {
     pub qa: Option<String>,
     pub job: Option<String>,
     pub saved: Option<String>,
+    pub warn: Option<String>,
     pub test: Option<String>,
     pub err: Option<String>,
 }
@@ -939,6 +951,19 @@ fn deterministic_qa(
     )
 }
 
+fn short_source(src: &str) -> String {
+    let head = src.split('(').next().unwrap_or(src).trim();
+    for key in ["Yahoo Finance", "SEC EDGAR", "StockAnalysis", "PDF"] {
+        if head.starts_with(key) {
+            return key.to_string();
+        }
+    }
+    head.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn stock_page(
     State(state): State<Arc<AppState>>,
     AxPath(ticker): AxPath<String>,
@@ -1714,7 +1739,7 @@ async fn stock_page(
     };
     let uploaded_banner = if q.saved.is_some() {
         format!(
-            r##"<div class="notice"><strong>✓</strong> {}</div>"##,
+            r##"<div class="notice"><strong>✓</strong> {}</div><script>setTimeout(function(){{var el=document.getElementById('upload-panel');if(el)el.scrollIntoView({{block:'start'}});}},120);</script>"##,
             pick(
                 "Filings loaded. Ratios and tables below now use your filing.",
                 "Filing termuat. Rasio dan tabel di bawah kini memakai filing Anda.",
@@ -1723,6 +1748,19 @@ async fn stock_page(
         )
     } else {
         String::new()
+    };
+
+    let warn_banner = match &q.warn {
+        Some(w) if !w.trim().is_empty() => format!(
+            r##"<div class="notice warn"><strong>{}</strong> {}</div>"##,
+            pick(
+                "Completed with warnings:",
+                "Selesai dengan peringatan:",
+                lang
+            ),
+            esc(w)
+        ),
+        _ => String::new(),
     };
 
     let fin_conf: u32 = if statements.is_empty() {
@@ -1886,7 +1924,7 @@ async fn stock_page(
       <div class="progress-track"><div class="progress-bar" id="jobBar" style="width:5%"></div></div>
       <ul class="job-stages"><li data-min="20">Statements</li><li data-min="45">Balance data</li><li data-min="65">Annual report &amp; ESG</li><li data-min="85">Analyzing</li><li data-min="100">Done</li></ul>
       <p class="small muted" id="jobNote" style="margin-top:8px">Downloading and extracting documents — large annual reports can take a minute.</p>
-      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});if(panel)panel.scrollIntoView({{block:'start'}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';document.querySelectorAll('#jobPanel .job-stages li').forEach(function(li){{var min=+li.dataset.min;li.classList.toggle('is-done',!!s.done||s.pct>min);li.classList.toggle('is-active',!s.done&&s.pct>=min);}});if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done — refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable — refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
+      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});if(panel)panel.scrollIntoView({{block:'start'}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';document.querySelectorAll('#jobPanel .job-stages li').forEach(function(li){{var min=+li.dataset.min;li.classList.toggle('is-done',!!s.done||s.pct>min);li.classList.toggle('is-active',!s.done&&s.pct>=min);}});if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done — refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');if(s.note)p.set('warn',s.note);setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable — refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
     </section>"##,
             esc(job_id)
         ),
@@ -1912,9 +1950,52 @@ async fn stock_page(
     };
 
     let doc_status_html = {
-        let row = |label: &str, done: bool, detail: &str| -> String {
+        // Real local files (data/raw/<TICKER>/*.pdf) so the panel shows
+        // exactly what auto-download/upload brought onto this device.
+        let raw_dir = std::path::PathBuf::from(format!("data/raw/{}", info.ticker));
+        let mut local_pdfs: Vec<(String, u64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&raw_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let is_pdf = p.extension().map(|x| x == "pdf").unwrap_or(false);
+                if is_pdf {
+                    if let Some(name) = p.file_name() {
+                        let kb = e.metadata().map(|m| m.len() / 1024).unwrap_or(0);
+                        local_pdfs.push((name.to_string_lossy().to_string(), kb));
+                    }
+                }
+            }
+        }
+        local_pdfs.sort();
+        let size_s = |kb: u64| -> String {
+            if kb >= 1024 {
+                format!("{:.1} MB", kb as f64 / 1024.0)
+            } else {
+                format!("{kb} KB")
+            }
+        };
+        let file_li = |name: &str, meta: &str| -> String {
+            let meta_html = if meta.is_empty() {
+                String::new()
+            } else {
+                format!(r##" <span class="muted">· {}</span>"##, esc(meta))
+            };
             format!(
-                r##"<div class="bench-row"><span>{}</span><span class="badge {}">{}</span></div><p class="small muted" style="margin-bottom:8px">{}</p>"##,
+                r##"<li><span class="fname">{}</span>{}</li>"##,
+                esc(name),
+                meta_html
+            )
+        };
+        let list_html = |items: &str| -> String {
+            if items.is_empty() {
+                String::new()
+            } else {
+                format!(r##"<ul class="file-list">{}</ul>"##, items)
+            }
+        };
+        let row = |label: &str, done: bool, detail: &str, files: &str| -> String {
+            format!(
+                r##"<div class="bench-row"><span>{}</span><span class="badge {}">{}</span></div><p class="small muted" style="margin-bottom:4px">{}</p>{}"##,
                 label,
                 if done { "green" } else { "amber" },
                 if done {
@@ -1922,34 +2003,115 @@ async fn stock_page(
                 } else {
                     pick("Pending", "Menunggu", lang)
                 },
-                detail
+                detail,
+                files
             )
+        };
+        let pending_detail = pick(
+            "Not downloaded yet — use Auto-download or upload below",
+            "Belum diunduh — gunakan Unduh otomatis atau unggah di bawah",
+            lang,
+        );
+        // --- financial statements ---
+        let (fin_detail, fin_files) = if statements.is_empty() {
+            (
+                pick(
+                    "No statements yet — use Auto-download or upload a PDF",
+                    "Belum ada laporan — gunakan Unduh otomatis atau unggah PDF",
+                    lang,
+                ),
+                String::new(),
+            )
+        } else {
+            let first = &statements[0];
+            let last = statements.last().unwrap();
+            let src_short = short_source(&last.source);
+            let detail = pick(
+                &format!(
+                    "{} statements · FY{}–FY{} · {}",
+                    statements.len(),
+                    first.fiscal_year,
+                    last.fiscal_year,
+                    src_short
+                ),
+                &format!(
+                    "{} laporan · FY{}–FY{} · {}",
+                    statements.len(),
+                    first.fiscal_year,
+                    last.fiscal_year,
+                    src_short
+                ),
+                lang,
+            );
+            let mut items = String::new();
+            match local_pdfs.iter().find(|(n, _)| n.contains("_financial")) {
+                Some((name, kb)) => items.push_str(&file_li(name, &size_s(*kb))),
+                None => {
+                    for s in statements.iter().rev().take(5) {
+                        items.push_str(&file_li(
+                            &format!("FY{} statement", s.fiscal_year),
+                            &short_source(&s.source),
+                        ));
+                    }
+                    if statements.len() > 5 {
+                        items.push_str(&format!(
+                            r##"<li class="muted">+{} more years</li>"##,
+                            statements.len() - 5
+                        ));
+                    }
+                }
+            }
+            (detail, list_html(&items))
+        };
+        // --- annual report (MD&A + risk) ---
+        let (ann_detail, ann_files) = if l2_done {
+            let mut parts: Vec<String> = vec![pick("1 file", "1 berkas", lang).to_string()];
+            if !mda_text.is_empty() {
+                parts.push("MD&A".to_string());
+            }
+            if !risk_text.is_empty() {
+                parts.push(pick("Risk factors", "Faktor risiko", lang).to_string());
+            }
+            let detail = parts.join(" · ");
+            let items = match local_pdfs.iter().find(|(n, _)| n.contains("_annual")) {
+                Some((name, kb)) => file_li(name, &size_s(*kb)),
+                None => file_li(
+                    if market == Market::Us {
+                        "SEC EDGAR 10-K"
+                    } else {
+                        "Annual report"
+                    },
+                    if market == Market::Us {
+                        "online · EDGAR"
+                    } else {
+                        "stored in database"
+                    },
+                ),
+            };
+            (detail, list_html(&items))
+        } else {
+            (pending_detail.clone(), String::new())
+        };
+        // --- sustainability report ---
+        let (esg_detail, esg_files) = if l3_done {
+            let detail = pick(
+                "1 file · Sustainability report",
+                "1 berkas · Laporan keberlanjutan",
+                lang,
+            );
+            let items = match local_pdfs.iter().find(|(n, _)| n.contains("_esg")) {
+                Some((name, kb)) => file_li(name, &size_s(*kb)),
+                None => file_li("Sustainability report", "stored in database"),
+            };
+            (detail.to_string(), list_html(&items))
+        } else {
+            (pending_detail.clone(), String::new())
         };
         format!(
             "{}{}{}",
-            row(
-                "Financial statements",
-                l1_done,
-                &format!("{} years loaded", statements.len())
-            ),
-            row(
-                "Annual report",
-                l2_done,
-                if l2_done {
-                    "MD&A loaded"
-                } else {
-                    "Not downloaded yet"
-                }
-            ),
-            row(
-                "Sustainability report",
-                l3_done,
-                if l3_done {
-                    "ESG loaded"
-                } else {
-                    "Not downloaded yet"
-                }
-            )
+            row("Financial statements", l1_done, &fin_detail, &fin_files),
+            row("Annual report", l2_done, &ann_detail, &ann_files),
+            row("Sustainability report", l3_done, &esg_detail, &esg_files)
         )
     };
 
@@ -1978,7 +2140,7 @@ async fn stock_page(
         )
     };
     let body = format!(
-        r##"{err_banner}{uploaded_banner}{job_panel_html}
+        r##"{err_banner}{uploaded_banner}{warn_banner}{job_panel_html}
 {bench_strip}
 <div class="terminal-grid">
   <div class="col-stack">
@@ -2057,6 +2219,7 @@ async fn stock_page(
     </section>
     <section class="panel" id="upload-panel">
       <div class="panel-head"><h2>Upload and analyze filing</h2></div>
+      <p class="small muted" style="margin:0 0 4px">{input_files_label}</p>
       <div style="margin-bottom:12px">{doc_status_html}</div>
       <form class="upload-form" method="post" action="/upload" enctype="multipart/form-data">
         <input type="hidden" name="ticker" value="{ticker}">
@@ -2086,6 +2249,7 @@ async fn stock_page(
 </div>"##,
         err_banner = err_banner,
         uploaded_banner = uploaded_banner,
+        warn_banner = warn_banner,
         bench_strip = bench_strip,
         ticker = esc(&info.ticker),
         name = esc(&info.name),
@@ -2162,6 +2326,11 @@ async fn stock_page(
         layer3_summary_html = layer3_summary_html,
         news_count = news_items.len(),
         doc_status_html = doc_status_html,
+        input_files_label = pick(
+            "Input files on this device:",
+            "Berkas input di perangkat ini:",
+            lang
+        ),
         upload_btn_label = upload_btn_label,
         job_panel_html = job_panel_html,
         model_btn_html = model_btn_html,
@@ -2326,21 +2495,52 @@ async fn auto_download(
                 // Bundle: audited PDFs from IDX disclosures via the Python
                 // worker (curl_cffi) — Layer 2/3 documents. Non-fatal.
                 let outdir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
-                if let Ok(bundle) = crate::pdf_worker::fetch_idx_bundle(&ticker, &outdir).await {
-                    if bundle.financial.is_some() || bundle.annual.is_some() || bundle.esg.is_some() {
-                        let req = crate::analysis::AnalysisRequest {
-                            ticker: ticker.clone(),
-                            market: Some(Market::Idx),
-                            lang: Lang::parse(&lang_s),
-                            pdf: bundle.financial.map(std::path::PathBuf::from),
-                            annual_pdf: bundle.annual.map(std::path::PathBuf::from),
-                            esg_pdf: bundle.esg.map(std::path::PathBuf::from),
-                            use_llm: false,
-                            ..Default::default()
-                        };
-                        job_set(&state2, &job_id2, "Analyzing documents…", 85);
-                        let _ = crate::analysis::analyze(&state2.db, &settings, &req).await;
-                    }
+                let bundle = crate::pdf_worker::fetch_idx_bundle(&ticker, &outdir)
+                    .await
+                    .unwrap_or_default();
+                if bundle.financial.is_some() || bundle.annual.is_some() || bundle.esg.is_some() {
+                    let req = crate::analysis::AnalysisRequest {
+                        ticker: ticker.clone(),
+                        market: Some(Market::Idx),
+                        lang: Lang::parse(&lang_s),
+                        pdf: bundle.financial.clone().map(std::path::PathBuf::from),
+                        annual_pdf: bundle.annual.clone().map(std::path::PathBuf::from),
+                        esg_pdf: bundle.esg.clone().map(std::path::PathBuf::from),
+                        use_llm: false,
+                        ..Default::default()
+                    };
+                    job_set(&state2, &job_id2, "Analyzing documents…", 85);
+                    let _ = crate::analysis::analyze(&state2.db, &settings, &req).await;
+                }
+                // Surface partial downloads instead of silently finishing:
+                // IDX often 403s the disclosure feed (Cloudflare).
+                let secs = state2
+                    .db
+                    .get_sections(&ticker, Market::Idx)
+                    .unwrap_or_default();
+                let has_text = |k: &str| secs.get(k).map(|t| !t.trim().is_empty()).unwrap_or(false);
+                let mut missing: Vec<&str> = Vec::new();
+                if bundle.annual.is_none() && !has_text("mda") {
+                    missing.push("annual report");
+                }
+                if bundle.esg.is_none() && !has_text("sustainability") {
+                    missing.push("sustainability report");
+                }
+                if !missing.is_empty() {
+                    let detail = bundle
+                        .error
+                        .as_deref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    job_set_note(
+                        &state2,
+                        &job_id2,
+                        &format!(
+                            "Statements saved, but the {} could not be downloaded from IDX{}. Upload the PDFs in the panel on the right instead.",
+                            missing.join(" & "),
+                            detail
+                        ),
+                    );
                 }
                 Ok(())
             } else {
@@ -2985,6 +3185,7 @@ async fn job_status(State(state): State<Arc<AppState>>, AxPath(id): AxPath<Strin
             "pct": j.pct,
             "done": j.done,
             "error": j.error,
+            "note": j.note,
         }))
         .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
