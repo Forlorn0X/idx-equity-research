@@ -253,6 +253,10 @@ const LOANS: &[&str] = &[
     "LoansReceivableNet",
 ];
 const DEPOSITS: &[&str] = &["Deposits", "DepositsFromCustomers"];
+const PPE: &[&str] = &[
+    "PropertyPlantAndEquipmentNet",
+    "PropertyPlantAndEquipmentGross",
+];
 
 pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<FinancialStatement>> {
     let cache = std::path::PathBuf::from(format!("data/cache/sec_{}.json", cik10));
@@ -326,6 +330,7 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
     let f_dlt = facts_for(&facts, DEBTLT);
     let f_loans = facts_for(&facts, LOANS);
     let f_deps = facts_for(&facts, DEPOSITS);
+    let f_ppe = facts_for(&facts, PPE);
     let shares_facts: Vec<Fact> = {
         // dei namespace
         let mut v = Vec::new();
@@ -435,7 +440,7 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
             cfo: pick_duration(&f_cfo, end),
             dividends_paid: pick_duration_any(&f_div, end),
             shares_outstanding: shares,
-            net_ppe: None,
+            net_ppe: pick_instant(&f_ppe, end),
             loans: pick_instant(&f_loans, end),
             deposits: pick_instant(&f_deps, end),
             operating_expense: None,

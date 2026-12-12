@@ -301,7 +301,7 @@ fn wblank(ws: &mut Worksheet, r: u32, c: u16, f: &Format) -> Result<()> {
 fn winput(ws: &mut Worksheet, r: u32, c: u16, v: Option<f64>, f: &Format) -> Result<()> {
     match v {
         Some(x) => wnum(ws, r, c, x, f),
-        None => wstr(ws, r, c, "", f),
+        None => Ok(()),
     }
 }
 
@@ -456,33 +456,39 @@ fn cached_div(
 fn cached_opex(ctx: &Ctx, c: u16) -> Option<f64> {
     let s = hist_st(ctx, c)?;
     let gp = gp_of(s)?;
-    let opinc = s.operating_income?;
-    let other = s.other_income.unwrap_or(0.0);
-    Some((gp - opinc) / 1e6 - other / 1e6)
+    let other_mn = s.other_income.unwrap_or(0.0) / 1e6;
+    match s.operating_income {
+        Some(opinc) => Some((gp - opinc) / 1e6 - other_mn),
+        // No reported operating income: sheet S&D/G&A inputs are 0,
+        // so net opex is just minus other operating income.
+        None => Some(-other_mn),
+    }
 }
 fn cached_ebit(ctx: &Ctx, c: u16) -> Option<f64> {
     let s = hist_st(ctx, c)?;
-    let gp = gp_of(s)?;
-    let opex = cached_opex(ctx, c)?;
-    Some(gp / 1e6 - opex)
+    if let (Some(gp), Some(opex)) = (gp_of(s), cached_opex(ctx, c)) {
+        return Some(gp / 1e6 - opex);
+    }
+    let pretax = s.pretax_income.or(match (s.net_income, s.tax_expense) {
+        (Some(n), Some(t)) => Some(n + t),
+        (Some(n), None) => Some(n),
+        _ => None,
+    })?;
+    let ie = s
+        .interest_expense
+        .filter(|v| v.abs() >= 1e9)
+        .or(s.cogs)
+        .unwrap_or(0.0);
+    Some((pretax + ie.abs() - s.interest_income.unwrap_or(0.0)) / 1e6)
 }
 fn cached_ebitda(ctx: &Ctx, c: u16) -> Option<f64> {
     let s = hist_st(ctx, c)?;
-    let ebitda = match s.ebitda {
-        Some(v) if v != 0.0 => Some(v),
-        _ => match (s.operating_income, s.depreciation) {
-            (Some(o), Some(d)) => Some(o + d.abs()),
-            (Some(o), None) => Some(o),
-            _ => match (s.pretax_income, s.interest_expense) {
-                (Some(p), Some(i)) => Some(
-                    p + i.abs() - s.interest_income.unwrap_or(0.0)
-                        + s.depreciation.map(|d| d.abs()).unwrap_or(0.0),
-                ),
-                _ => None,
-            },
-        },
-    };
-    ebitda.map(|x| x / 1e6)
+    if let Some(v) = s.ebitda.filter(|v| *v != 0.0) {
+        return Some(v / 1e6);
+    }
+    let ebit = cached_ebit(ctx, c)?;
+    let da = s.depreciation.map(|d| d.abs() / 1e6).unwrap_or(0.0);
+    Some(ebit + da)
 }
 fn cached_sub(
     ctx: &Ctx,
@@ -675,17 +681,24 @@ fn latest_hist<'a>(ctx: &'a Ctx<'a>) -> Option<&'a FinancialStatement> {
     st(ctx, ctx.hist_years[4])
 }
 fn gross_margin_of(s: &FinancialStatement) -> Option<f64> {
-    let gp = s.gross_profit.or_else(|| match (s.revenue, s.cogs) {
-        (Some(r), Some(c)) => Some(r - c.abs()),
-        _ => None,
-    });
-    match (gp, s.revenue) {
+    match (gp_of(s), rev_of(s)) {
         (Some(g), Some(r)) if r != 0.0 => Some(g / r),
         _ => None,
     }
 }
 fn ebitda_margin_of(s: &FinancialStatement) -> Option<f64> {
-    match (s.ebitda, s.revenue) {
+    let ebitda = match s.ebitda {
+        Some(v) if v != 0.0 => Some(v),
+        _ => match (s.operating_income, s.depreciation) {
+            (Some(o), Some(d)) => Some(o + d.abs()),
+            (Some(o), None) => Some(o),
+            _ => match (s.pretax_income, s.interest_expense) {
+                (Some(p), Some(i)) => Some(p + i.abs() - s.interest_income.unwrap_or(0.0)),
+                _ => None,
+            },
+        },
+    };
+    match (ebitda, rev_of(s)) {
         (Some(e), Some(r)) if r != 0.0 => Some(e / r),
         _ => None,
     }
@@ -1061,7 +1074,7 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         (Some(o), Some(r)) if r != 0.0 => o / r,
         _ => 0.0,
     };
-    let assoc_mn = mn(latest.other_income).unwrap_or(0.0);
+    let assoc_mn = 0.0; // no associates line in source data; set manually if disclosed
     struct Driver {
         label: &'static str,
         unit: &'static str,
@@ -1230,7 +1243,10 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             bear: asm.cost_of_debt,
             fmt: PCT2,
             shock: None,
-            hist: hist3(&|s| match (s.interest_expense, s.total_debt) {
+            hist: hist3(&|s| match (
+                s.interest_expense.filter(|v| v.abs() >= 1e9).or(s.cogs),
+                s.total_debt,
+            ) {
                 (Some(i), Some(d)) if d > 0.0 => Some(i / d),
                 _ => None,
             }),
@@ -1370,6 +1386,37 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         }
         wstr(ws, r, 9, d.basis, &f_label_grey())?;
     }
+    wstr(
+        ws,
+        19,
+        0,
+        &format!("Capex % Sales (FY{}E)", ctx.fcst_years[0]),
+        &f_label(),
+    )?;
+    wstr(
+        ws,
+        20,
+        0,
+        &format!(
+            "Capex % Sales (FY{}E-FY{}E)",
+            ctx.fcst_years[1], ctx.fcst_years[4]
+        ),
+        &f_label(),
+    )?;
+    wstr(
+        ws,
+        29,
+        0,
+        &format!("NCI Dividends ({})", ctx.unit),
+        &f_label(),
+    )?;
+    wstr(
+        ws,
+        32,
+        0,
+        &format!("Scheduled Debt Repayment ({})", ctx.unit),
+        &f_label(),
+    )?;
     // Section 3: WACC & market (rows kept at template positions 37-49)
     section_row(ws, 34, "3. WACC & MARKET INPUTS", 10)?;
     for c in 0..10u16 {
@@ -1417,11 +1464,25 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     wstr(ws, 40, 3, "Yahoo beta where available", &f_label_grey())?;
     wstr(ws, 41, 0, "Cost of Equity", &f_label_total(false))?;
     wstr(ws, 41, 1, "%", &f_unit())?;
-    wform(ws, 41, 2, "=C39+C41*C40", &f_total(PCT2, false))?;
+    wform_cached(
+        ws,
+        41,
+        2,
+        "=C39+C41*C40",
+        &f_total(PCT2, false),
+        &format!("{:.6}", asm.risk_free + asm.beta * asm.erp),
+    )?;
     wstr(ws, 41, 3, "Rf + Beta x ERP", &f_label_grey())?;
     wstr(ws, 42, 0, "After-tax Cost of Debt", &f_label_total(false))?;
     wstr(ws, 42, 1, "%", &f_unit())?;
-    wform(ws, 42, 2, "=F26*(1-F28)", &f_total(PCT2, false))?;
+    wform_cached(
+        ws,
+        42,
+        2,
+        "=F26*(1-F28)",
+        &f_total(PCT2, false),
+        &format!("{:.6}", asm.cost_of_debt * (1.0 - asm.tax_rate)),
+    )?;
     wstr(ws, 42, 3, "Active Kd x (1 - tax)", &f_label_grey())?;
     wstr(ws, 43, 0, "Weight of Equity", &f_label())?;
     wstr(ws, 43, 1, "%", &f_unit())?;
@@ -1429,10 +1490,28 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     wstr(ws, 43, 3, "Target capital structure", &f_label_grey())?;
     wstr(ws, 44, 0, "Weight of Debt", &f_label())?;
     wstr(ws, 44, 1, "%", &f_unit())?;
-    wform(ws, 44, 2, "=1-C44", &f_formula(PCT1))?;
+    wform_cached(
+        ws,
+        44,
+        2,
+        "=1-C44",
+        &f_formula(PCT1),
+        &format!("{:.6}", asm.debt_weight),
+    )?;
     wstr(ws, 45, 0, "Base WACC", &f_label_total(false))?;
     wstr(ws, 45, 1, "%", &f_unit())?;
-    wform(ws, 45, 2, "=C44*C42+C45*C43", &f_total(PCT2, false))?;
+    wform_cached(
+        ws,
+        45,
+        2,
+        "=C44*C42+C45*C43",
+        &f_total(PCT2, false),
+        &format!(
+            "{:.6}",
+            (1.0 - asm.debt_weight) * (asm.risk_free + asm.beta * asm.erp)
+                + asm.debt_weight * (asm.cost_of_debt * (1.0 - asm.tax_rate))
+        ),
+    )?;
     wstr(ws, 46, 0, "Active WACC", &f_label_total(true))?;
     wstr(ws, 46, 1, "%", &f_unit())?;
     let wacc_cached = format!("{:.4}", asm.wacc);
@@ -1499,7 +1578,27 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         } else {
             f_formula_green(&ctx.eps_fmt)
         };
-        wform(ws, r, 2, formula, &fmt)?;
+        let link_cached: Option<f64> = match r {
+            52 => Some(ctx.valuation.current_price.unwrap_or(0.0)),
+            53 => Some(ctx.shares_mn),
+            54 => Some(asm.beta),
+            55 => Some(
+                (1.0 - asm.debt_weight) * (asm.risk_free + asm.beta * asm.erp)
+                    + asm.debt_weight * (asm.cost_of_debt * (1.0 - asm.tax_rate)),
+            ),
+            56 => Some(asm.wacc),
+            57 => latest_hist(ctx).and_then(|x| match (x.total_debt, x.cash) {
+                (Some(d), Some(cc)) => Some((d - cc) / 1e6),
+                (Some(d), None) => Some(d / 1e6),
+                _ => None,
+            }),
+            58 => latest_hist(ctx).and_then(|x| match (x.net_income, x.shares_outstanding) {
+                (Some(n), Some(sh)) if sh != 0.0 => Some(n / sh),
+                _ => None,
+            }),
+            _ => None,
+        };
+        wform_hist(ws, r, 2, formula, &fmt, link_cached)?;
         wstr(ws, r, 3, src, &f_label_grey())?;
     }
     Ok(())
@@ -1664,15 +1763,10 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("=IF({l}7=0,0,{l}16/{l}7)"),
             &f_formula_grey(PCT1),
-            cached_div(
-                ctx,
-                c,
-                |s| {
-                    s.operating_income
-                        .map(|o| o + s.other_income.unwrap_or(0.0))
-                },
-                rev_of,
-            ),
+            match (cached_ebit(ctx, c), hist_st(ctx, c).and_then(rev_of)) {
+                (Some(e), Some(r)) if r != 0.0 => Some(e / (r / 1e6)),
+                _ => None,
+            },
         )?;
     }
     // Row 19 D&A link, Row 20 EBITDA
@@ -1703,19 +1797,10 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("=IF({l}7=0,0,{l}20/{l}7)"),
             &f_formula_grey(PCT1),
-            cached_div(
-                ctx,
-                c,
-                |s| {
-                    s.ebitda
-                        .or_else(|| match (s.operating_income, s.depreciation) {
-                            (Some(o), Some(d)) => Some(o + d.abs()),
-                            (Some(o), None) => Some(o),
-                            _ => None,
-                        })
-                },
-                rev_of,
-            ),
+            match (cached_ebitda(ctx, c), hist_st(ctx, c).and_then(rev_of)) {
+                (Some(e), Some(r)) if r != 0.0 => Some(e / (r / 1e6)),
+                _ => None,
+            },
         )?;
     }
     section_row(ws, 21, "FINANCING & TAX", 12)?;
@@ -1725,19 +1810,21 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     label(ws, 25, "Final Tax & Other Non-Op", unit, false)?;
     for c in 2..12u16 {
         let l = col_l(c);
-        wform(
+        wform_hist(
             ws,
             22,
             c,
             &format!("=Debt_Equity_Financing!{l}25"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.interest_income),
         )?;
-        wform(
+        wform_hist(
             ws,
             23,
             c,
             &format!("=Debt_Equity_Financing!{l}24"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.interest_expense),
         )?;
     }
     for j in 0..5 {
@@ -1772,7 +1859,12 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("={l}16+{l}23-{l}24+{l}25+{l}26"),
             &f_total(m, false),
-            cached_field(ctx, c, |s| s.pretax_income),
+            cached_field(ctx, c, |s| {
+                s.pretax_income.or(match (s.net_income, s.tax_expense) {
+                    (Some(n), Some(t)) => Some(n + t),
+                    _ => None,
+                })
+            }),
         )?;
         if c < 7 {
             let fy = ctx.hist_years[(c - 2) as usize];
@@ -1793,7 +1885,17 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("=IF({l}27=0,0,{l}28/{l}27)"),
             &f_formula_grey(PCT1),
-            cached_div(ctx, c, |s| s.tax_expense, |s| s.pretax_income),
+            cached_div(
+                ctx,
+                c,
+                |s| s.tax_expense,
+                |s| {
+                    s.pretax_income.or(match (s.net_income, s.tax_expense) {
+                        (Some(n), Some(t)) => Some(n + t),
+                        _ => None,
+                    })
+                },
+            ),
         )?;
         wform_hist(
             ws,
@@ -1874,19 +1976,37 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     label(ws, 38, "Payout", "%", true)?;
     for c in 2..12u16 {
         let l = col_l(c);
-        wform(
-            ws,
-            35,
-            c,
-            "=Assumptions_Drivers!$C$38",
-            &f_formula_green("#,##0.00"),
-        )?;
-        wform(
+        if c < 7 {
+            let fy = ctx.hist_years[(c - 2) as usize];
+            let sh = st(ctx, fy)
+                .and_then(|s| s.shares_outstanding)
+                .map(|x| x / 1e6);
+            winput(ws, 35, c, sh, &f_in_hist("#,##0.00"))?;
+        } else {
+            wform(
+                ws,
+                35,
+                c,
+                "=Assumptions_Drivers!$C$38",
+                &f_formula_green("#,##0.00"),
+            )?;
+        }
+        let eps_cached = if c < 7 {
+            let fy = ctx.hist_years[(c - 2) as usize];
+            st(ctx, fy).and_then(|s| match (s.net_income, s.shares_outstanding) {
+                (Some(n), Some(sh)) if sh != 0.0 => Some(n / sh),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        wform_hist(
             ws,
             36,
             c,
             &format!("=IF({l}36=0,0,{l}33/{l}36)"),
             &f_formula(&ctx.eps_fmt),
+            eps_cached,
         )?;
         wform(
             ws,
@@ -1926,49 +2046,91 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     for c in 3..12u16 {
         let l = col_l(c);
         let p = col_l(c - 1);
-        wform(
+        let fy = if c < 7 {
+            ctx.hist_years[(c - 2) as usize]
+        } else {
+            0
+        };
+        let cur = hist_st(ctx, c);
+        let prev = if c < 7 { prior_stmt(ctx, fy) } else { None };
+        let growth_of = |f: fn(&FinancialStatement) -> Option<f64>| -> Option<f64> {
+            match (cur.and_then(f), prev.and_then(f)) {
+                (Some(a), Some(b)) if b != 0.0 => Some(a / b - 1.0),
+                _ => None,
+            }
+        };
+        let c41 = growth_of(rev_of);
+        let c42 = growth_of(|s| {
+            s.operating_income
+                .map(|o| o + s.other_income.unwrap_or(0.0))
+        });
+        let c43 = growth_of(|s| s.net_income);
+        let (c44, c45, c46) = if c < 7 {
+            let r = ratio_at(ctx, fy);
+            (
+                r.and_then(|x| x.roe),
+                r.and_then(|x| x.roic),
+                r.and_then(|x| x.asset_turnover),
+            )
+        } else {
+            (None, None, None)
+        };
+        let c47 = match (cur, prev) {
+            (Some(a), Some(b)) => match (
+                a.total_assets,
+                a.total_equity,
+                b.total_assets,
+                b.total_equity,
+            ) {
+                (Some(ta), Some(ea), Some(tb), Some(eb)) if ea + eb != 0.0 => {
+                    Some(((ta + tb) / 2.0) / ((ea + eb) / 2.0))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        wform_hist(
             ws,
             41,
             c,
             &format!("=IF({p}7=0,0,{l}7/{p}7-1)"),
             &f_formula_grey(PCT1),
+            c41,
         )?;
-        wform(
+        wform_hist(
             ws,
             42,
             c,
             &format!("=IF({p}16=0,0,{l}16/{p}16-1)"),
             &f_formula_grey(PCT1),
+            c42,
         )?;
-        wform(
+        wform_hist(
             ws,
             43,
             c,
             &format!("=IF({p}33=0,0,{l}33/{p}33-1)"),
             &f_formula_grey(PCT1),
+            c43,
         )?;
-        wform(
+        wform_hist(
             ws,
             44,
             c,
             &format!("=IFERROR({l}30/AVERAGE(Balance_Sheet!{p}36,{l}36),0)"),
             &f_formula_grey(PCT1),
+            c44,
         )?;
-        wform(
-            ws,
-            45,
-            c,
-            &format!("=IFERROR({l}16*(1-Assumptions_Drivers!$F$28)/AVERAGE(Balance_Sheet!{p}45,{l}45),0)"),
-            &f_formula_grey(PCT1),
-        )?;
-        wform(
+        wform_hist(ws, 45, c, &format!("=IFERROR({l}16*(1-Assumptions_Drivers!$F$28)/AVERAGE(Balance_Sheet!{p}45,{l}45),0)"), &f_formula_grey(PCT1), c45)?;
+        wform_hist(
             ws,
             46,
             c,
             &format!("=IFERROR({l}7/AVERAGE(Balance_Sheet!{p}20,{l}20),0)"),
             &f_formula_grey(MULT),
+            c46,
         )?;
-        wform(
+        wform_hist(
             ws,
             47,
             c,
@@ -1976,6 +2138,7 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
                 "=IFERROR(AVERAGE(Balance_Sheet!{p}20,{l}20)/AVERAGE(Balance_Sheet!{p}36,{l}36),0)"
             ),
             &f_formula_grey(MULT),
+            c47,
         )?;
     }
     // First hist column returns: hardcoded from ratios (template convention)
@@ -2015,22 +2178,31 @@ fn bs_components(
     let inv = s.and_then(|x| mn(x.inventory)).unwrap_or(0.0);
     let recv_v = recv.unwrap_or(0.0);
     let pay_v = pay.unwrap_or(0.0);
-    let other_ca = s
-        .and_then(|x| x.current_assets)
-        .map(|ca| ca / 1e6 - cash - recv_v - inv);
-    let ca_total = cash + recv_v + inv + other_ca.unwrap_or(0.0);
     let fixed = s.and_then(|x| mn(x.net_ppe)).unwrap_or(0.0);
-    let other_nca = s
-        .and_then(|x| x.total_assets)
-        .map(|ta| ta / 1e6 - ca_total - fixed);
+    let total_assets_mn = s.and_then(|x| mn(x.total_assets));
+    // Banks (and some reporters) publish no current/non-current split:
+    // derive Other CA as the residual to reported total assets so the
+    // balance sheet still ties, instead of leaving plugs blank.
+    let other_ca = match s.and_then(|x| x.current_assets) {
+        Some(ca) => Some(ca / 1e6 - cash - recv_v - inv),
+        None => total_assets_mn.map(|ta| (ta - cash - recv_v - inv - fixed).max(0.0)),
+    };
+    let ca_total = cash + recv_v + inv + other_ca.unwrap_or(0.0);
+    let other_nca = match s.and_then(|x| x.current_assets) {
+        Some(_) => total_assets_mn.map(|ta| ta - ca_total - fixed),
+        None => Some(0.0),
+    };
     let lt_debt = s.and_then(|x| mn(x.total_debt)).unwrap_or(0.0);
-    let other_cl = s
-        .and_then(|x| x.current_liabilities)
-        .map(|cl| cl / 1e6 - pay_v);
+    let total_liab_mn = s.and_then(|x| mn(x.total_liabilities));
+    let other_cl = match s.and_then(|x| x.current_liabilities) {
+        Some(cl) => Some(cl / 1e6 - pay_v),
+        None => total_liab_mn.map(|tl| (tl - pay_v - lt_debt).max(0.0)),
+    };
     let cl_total = pay_v + other_cl.unwrap_or(0.0);
-    let other_ncl = s
-        .and_then(|x| x.total_liabilities)
-        .map(|tl| tl / 1e6 - cl_total - lt_debt);
+    let other_ncl = match s.and_then(|x| x.current_liabilities) {
+        Some(_) => total_liab_mn.map(|tl| tl - cl_total - lt_debt),
+        None => Some(0.0),
+    };
     (other_ca, other_nca, other_cl, other_ncl, recv, pay)
 }
 
@@ -2116,61 +2288,69 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     // links all years
     for c in 2..12u16 {
         let l = col_l(c);
-        wform(
+        wform_hist(
             ws,
             9,
             c,
             &format!("=Working_Capital!{l}17"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.receivables.or(s.loans)),
         )?;
-        wform(
+        wform_hist(
             ws,
             10,
             c,
             &format!("=Working_Capital!{l}18"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.inventory),
         )?;
-        wform(
+        wform_hist(
             ws,
             14,
             c,
             &format!("=Capex_Depreciation!{l}18"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.net_ppe),
         )?;
-        wform(
+        wform_hist(
             ws,
             22,
             c,
             &format!("=Debt_Equity_Financing!{l}14"),
             &f_formula_green(m),
+            Some(0.0),
         )?;
-        wform(
+        wform_hist(
             ws,
             23,
             c,
             &format!("=Working_Capital!{l}19"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.payables),
         )?;
-        wform(
+        wform_hist(
             ws,
             27,
             c,
             &format!("=Debt_Equity_Financing!{l}15"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.total_debt),
         )?;
-        wform(
+        wform_hist(
             ws,
             33,
             c,
             &format!("=Debt_Equity_Financing!{l}37"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.total_equity),
         )?;
-        wform(
+        wform_hist(
             ws,
             34,
             c,
             &format!("=Debt_Equity_Financing!{l}44"),
             &f_formula_green(m),
+            Some(0.0),
         )?;
     }
     // forecast: cash link + carry-forwards
@@ -2205,7 +2385,13 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("=SUM({l}8:{l}12)"),
             &f_total(m, false),
-            cached_field(ctx, c, |s| s.current_assets),
+            hist_st(ctx, c).map(|s| {
+                let (oca, _, _, _, _, _) = bs_components(ctx, s.fiscal_year);
+                mn(s.cash).unwrap_or(0.0)
+                    + mn(s.receivables.or(s.loans)).unwrap_or(0.0)
+                    + mn(s.inventory).unwrap_or(0.0)
+                    + oca.unwrap_or(0.0)
+            }),
         )?;
         wform_hist(
             ws,
@@ -2213,7 +2399,10 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("=SUM({l}15:{l}18)"),
             &f_total(m, false),
-            cached_sub(ctx, c, |s| s.total_assets, |s| s.current_assets),
+            hist_st(ctx, c).map(|s| {
+                let (_, onca, _, _, _, _) = bs_components(ctx, s.fiscal_year);
+                mn(s.net_ppe).unwrap_or(0.0) + onca.unwrap_or(0.0)
+            }),
         )?;
         wform_hist(
             ws,
@@ -2229,7 +2418,10 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("=SUM({l}23:{l}25)"),
             &f_total(m, false),
-            cached_field(ctx, c, |s| s.current_liabilities),
+            hist_st(ctx, c).map(|s| {
+                let (_, _, ocl, _, _, pay) = bs_components(ctx, s.fiscal_year);
+                pay.unwrap_or(0.0) + ocl.unwrap_or(0.0)
+            }),
         )?;
         wform_hist(
             ws,
@@ -2237,7 +2429,10 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             c,
             &format!("=SUM({l}28:{l}29)"),
             &f_total(m, false),
-            cached_sub(ctx, c, |s| s.total_liabilities, |s| s.current_liabilities),
+            hist_st(ctx, c).map(|s| {
+                let (_, _, _, oncl, _, _) = bs_components(ctx, s.fiscal_year);
+                mn(s.total_debt).unwrap_or(0.0) + oncl.unwrap_or(0.0)
+            }),
         )?;
         wform_hist(
             ws,
@@ -2337,26 +2532,41 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
                 |s| s.total_equity,
             ),
         )?;
-        wform(
+        wform_hist(
             ws,
             45,
             c,
             &format!("=IF({l}26=0,0,{l}13/{l}26)"),
             &f_formula_grey(MULT),
+            if c < 7 {
+                ratio_at(ctx, ctx.hist_years[(c - 2) as usize]).and_then(|x| x.current_ratio)
+            } else {
+                None
+            },
         )?;
-        wform(
+        wform_hist(
             ws,
             46,
             c,
             &format!("=IF({l}36=0,0,{l}43/{l}36)"),
             &f_formula_grey(MULT),
+            if c < 7 {
+                ratio_at(ctx, ctx.hist_years[(c - 2) as usize]).and_then(|x| x.debt_to_equity)
+            } else {
+                None
+            },
         )?;
-        wform(
+        wform_hist(
             ws,
             47,
             c,
             &format!("=IFERROR({l}44/Income_Statement!{l}20,0)"),
             &f_formula_grey(MULT),
+            if c < 7 {
+                ratio_at(ctx, ctx.hist_years[(c - 2) as usize]).and_then(|x| x.net_debt_ebitda)
+            } else {
+                None
+            },
         )?;
     }
     Ok(())
@@ -2487,40 +2697,57 @@ fn build_cashflow(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     }
     for c in 2..12u16 {
         let l = col_l(c);
-        wform(
+        wform_hist(
             ws,
             7,
             c,
             &format!("=Income_Statement!{l}30"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.net_income),
         )?;
-        wform(
+        wform_hist(
             ws,
             8,
             c,
             &format!("=Capex_Depreciation!{l}24"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.depreciation),
         )?;
-        wform(
+        wform_hist(
             ws,
             9,
             c,
             &format!("=Working_Capital!{l}25"),
             &f_formula_green(m),
+            if c < 7 {
+                Some(wc_impacts(ctx.hist_years[(c - 2) as usize]).0)
+            } else {
+                None
+            },
         )?;
-        wform(
+        wform_hist(
             ws,
             10,
             c,
             &format!("=Working_Capital!{l}26"),
             &f_formula_green(m),
+            if c < 7 {
+                Some(wc_impacts(ctx.hist_years[(c - 2) as usize]).1)
+            } else {
+                None
+            },
         )?;
-        wform(
+        wform_hist(
             ws,
             11,
             c,
             &format!("=Working_Capital!{l}27"),
             &f_formula_green(m),
+            if c < 7 {
+                Some(wc_impacts(ctx.hist_years[(c - 2) as usize]).2)
+            } else {
+                None
+            },
         )?;
         wform_hist(
             ws,
@@ -2530,12 +2757,13 @@ fn build_cashflow(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &f_total(m, false),
             cached_field(ctx, c, |s| s.cfo),
         )?;
-        wform(
+        wform_hist(
             ws,
             16,
             c,
             &format!("=-Capex_Depreciation!{l}13"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.capex).map(|v| -v.abs()),
         )?;
         wform_hist(
             ws,
@@ -2545,26 +2773,38 @@ fn build_cashflow(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &f_total(m, false),
             cached_field(ctx, c, |s| s.capex).map(|v| -v.abs()),
         )?;
-        wform(
+        wform_hist(
             ws,
             21,
             c,
             &format!("=Debt_Equity_Financing!{l}9+Debt_Equity_Financing!{l}10"),
             &f_formula_green(m),
+            hist_st(ctx, c)
+                .zip(if c < 7 {
+                    prior_stmt(ctx, ctx.hist_years[(c - 2) as usize])
+                } else {
+                    None
+                })
+                .and_then(|(s, p)| match (s.total_debt, p.total_debt) {
+                    (Some(a), Some(b)) => Some((a - b) / 1e6),
+                    _ => None,
+                }),
         )?;
-        wform(
+        wform_hist(
             ws,
             22,
             c,
             &format!("=-Debt_Equity_Financing!{l}35"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.dividends_paid).map(|v| -v.abs()),
         )?;
-        wform(
+        wform_hist(
             ws,
             23,
             c,
             &format!("=-Debt_Equity_Financing!{l}42"),
             &f_formula_green(m),
+            Some(0.0),
         )?;
         wform_hist(
             ws,
@@ -2624,19 +2864,28 @@ fn build_cashflow(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
                 .zip(cached_field(ctx, c, |s| s.capex))
                 .map(|(o, x)| o - x.abs()),
         )?;
-        wform(
+        wform_hist(
             ws,
             36,
             c,
             &format!("=IFERROR({l}36/Income_Statement!{l}7,0)"),
             &f_formula_grey(PCT1),
+            match (
+                cached_field(ctx, c, |s| s.cfo).zip(cached_field(ctx, c, |s| s.capex)),
+                hist_st(ctx, c).and_then(rev_of),
+            ) {
+                (Some((o, k)), Some(r)) if r != 0.0 => Some((o - k.abs()) / (r / 1e6)),
+                (Some((o, _)), Some(r)) if r != 0.0 => Some(o / (r / 1e6)),
+                _ => None,
+            },
         )?;
-        wform(
+        wform_hist(
             ws,
             37,
             c,
             &format!("=Income_Statement!{l}16*(1-Assumptions_Drivers!$F$28)"),
             &f_formula(m),
+            cached_ebit(ctx, c).map(|e| e * (1.0 - ctx.assumptions.tax_rate)),
         )?;
         wform(
             ws,
@@ -2691,19 +2940,21 @@ fn build_working_capital(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     label_total_row(ws, 27, "Total WC Cash Flow", unit, true)?;
     for c in 2..12u16 {
         let l = col_l(c);
-        wform(
+        wform_hist(
             ws,
             6,
             c,
             &format!("=Income_Statement!{l}7"),
             &f_formula_green(m),
+            cached_rev(ctx, c),
         )?;
-        wform(
+        wform_hist(
             ws,
             7,
             c,
             &format!("=Income_Statement!{l}8"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.cogs.or(s.interest_expense)),
         )?;
     }
     // hist balances
@@ -2742,15 +2993,6 @@ fn build_working_capital(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             let i = s.inventory.unwrap_or(0.0);
             let p = s.payables.unwrap_or(0.0);
             Some(r + i - p)
-        })
-        .map(|x| {
-            let prev_nwc = prior_stmt(ctx, ctx.hist_years[0])
-                .map(|s| {
-                    s.receivables.or(s.loans).unwrap_or(0.0) + s.inventory.unwrap_or(0.0)
-                        - s.payables.unwrap_or(0.0)
-                })
-                .unwrap_or(0.0);
-            x - prev_nwc
         }),
         &f_in_hist(m),
     )?;
@@ -2816,7 +3058,18 @@ fn build_working_capital(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             wform(ws, 17, c, &format!("={l}8*{l}12/365"), &f_formula(m))?;
             wform(ws, 18, c, &format!("={l}8*{l}13/365"), &f_formula(m))?;
         }
-        wform(ws, 19, c, &format!("={l}17+{l}18-{l}19"), &f_total(m, true))?;
+        wform_hist(
+            ws,
+            19,
+            c,
+            &format!("={l}17+{l}18-{l}19"),
+            &f_total(m, true),
+            hist_st(ctx, c).map(|s| {
+                (s.receivables.or(s.loans).unwrap_or(0.0) + s.inventory.unwrap_or(0.0)
+                    - s.payables.unwrap_or(0.0))
+                    / 1e6
+            }),
+        )?;
         if c > 2 {
             let p = col_l(c - 1);
             wform(ws, 20, c, &format!("={l}20-{p}20"), &f_formula(m))?;
@@ -2867,12 +3120,13 @@ fn build_capex(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     label_total_row(ws, 23, "Total D&A", unit, true)?;
     for c in 2..12u16 {
         let l = col_l(c);
-        wform(
+        wform_hist(
             ws,
             6,
             c,
             &format!("=Income_Statement!{l}7"),
             &f_formula_green(m),
+            cached_rev(ctx, c),
         )?;
     }
     // hist inputs: capex row13(0idx12), D&A split row21(0idx20)=total, 22/23=0
@@ -2973,16 +3227,31 @@ fn build_capex(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &f_formula_grey(m),
         )?;
         wform(ws, 14, c, &format!("={l}13-{l}14"), &f_formula(m))?;
-        wform(ws, 15, c, &format!("=-{l}24"), &f_formula(m))?;
-        wform(
+        wform_hist(
+            ws,
+            15,
+            c,
+            &format!("=-{l}24"),
+            &f_formula(m),
+            cached_field(ctx, c, |s| s.depreciation).map(|v| -v.abs()),
+        )?;
+        wform_hist(
             ws,
             17,
             c,
             &format!("={l}12+{l}13+{l}16+{l}17"),
             &f_total(m, true),
+            cached_field(ctx, c, |s| s.net_ppe),
         )?;
         if c < 7 {
-            wform(ws, 23, c, &format!("=SUM({l}21:{l}23)"), &f_total(m, true))?;
+            wform_hist(
+                ws,
+                23,
+                c,
+                &format!("=SUM({l}21:{l}23)"),
+                &f_total(m, true),
+                cached_field(ctx, c, |s| s.depreciation),
+            )?;
         } else {
             let p = col_l(c - 1);
             wform(ws, 21, c, &format!("={p}22"), &f_formula(m))?;
@@ -3067,7 +3336,9 @@ fn build_debt(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             ws,
             21,
             c,
-            hist(ctx, fy, |s| s.interest_expense),
+            hist(ctx, fy, |s| {
+                s.interest_expense.filter(|v| v.abs() >= 1e9).or(s.cogs)
+            }),
             &f_in_hist(m),
         )?;
         winput(ws, 22, c, Some(0.0), &f_in_hist(m))?;
@@ -3120,6 +3391,16 @@ fn build_debt(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         if c > 2 {
             let p = col_l(c - 1);
             wform(ws, 7, c, &format!("={p}12"), &f_formula(m))?;
+            if c < 7 {
+                wform_hist(
+                    ws,
+                    18,
+                    c,
+                    &format!("=Balance_Sheet!{p}8"),
+                    &f_formula_green(m),
+                    cached_field(ctx, c - 1, |s| s.cash),
+                )?;
+            }
             wform(ws, 32, c, &format!("={p}37"), &f_formula(m))?;
             wform(ws, 39, c, &format!("={p}44"), &f_formula(m))?;
         }
@@ -3128,7 +3409,14 @@ fn build_debt(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             let p = col_l(c - 1);
             wform(ws, 13, c, &format!("={p}14"), &f_formula(m))?;
         }
-        wform(ws, 11, c, &format!("=SUM({l}8:{l}11)"), &f_total(m, true))?;
+        wform_hist(
+            ws,
+            11,
+            c,
+            &format!("=SUM({l}8:{l}11)"),
+            &f_total(m, true),
+            cached_field(ctx, c, |s| s.total_debt),
+        )?;
         wform(ws, 14, c, &format!("={l}12-{l}14"), &f_formula(m))?;
         wform(
             ws,
@@ -3179,35 +3467,60 @@ fn build_debt(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             wform(ws, 21, c, &format!("={l}8*{l}20"), &f_formula(m))?;
             wform(ws, 24, c, &format!("={l}19*{l}21"), &f_formula(m))?;
         }
-        wform(ws, 23, c, &format!("={l}22+{l}23"), &f_total(m, false))?;
-        wform(
+        wform_hist(
+            ws,
+            23,
+            c,
+            &format!("={l}22+{l}23"),
+            &f_total(m, false),
+            cached_field(ctx, c, |s| {
+                s.interest_expense.filter(|v| v.abs() >= 1e9).or(s.cogs)
+            }),
+        )?;
+        wform_hist(
             ws,
             26,
             c,
             &format!("={l}12-Balance_Sheet!{l}8-Balance_Sheet!{l}9"),
             &f_formula_grey(m),
+            hist_st(ctx, c).map(|s| (s.total_debt.unwrap_or(0.0) - s.cash.unwrap_or(0.0)) / 1e6),
         )?;
-        wform(
+        wform_hist(
             ws,
             27,
             c,
             &format!("=IFERROR({l}27/Income_Statement!{l}20,0)"),
             &f_formula_grey(MULT),
+            if c < 7 {
+                ratio_at(ctx, ctx.hist_years[(c - 2) as usize]).and_then(|x| x.net_debt_ebitda)
+            } else {
+                None
+            },
         )?;
-        wform(
+        wform_hist(
             ws,
             28,
             c,
             &format!("=IFERROR(Income_Statement!{l}16/{l}22,0)"),
             &f_formula_grey(MULT),
+            match (
+                cached_ebit(ctx, c),
+                cached_field(ctx, c, |s| {
+                    s.interest_expense.filter(|v| v.abs() >= 1e9).or(s.cogs)
+                }),
+            ) {
+                (Some(e), Some(i)) if i != 0.0 => Some(e / i),
+                _ => None,
+            },
         )?;
         // equity links
-        wform(
+        wform_hist(
             ws,
             33,
             c,
             &format!("=Income_Statement!{l}33"),
             &f_formula_green(m),
+            cached_field(ctx, c, |s| s.net_income),
         )?;
         if c >= 7 {
             wform(
@@ -3219,28 +3532,38 @@ fn build_debt(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             )?;
             wform(ws, 41, c, "=Assumptions_Drivers!$F$30", &f_formula(m))?;
         }
-        wform(
+        wform_hist(
             ws,
             36,
             c,
             &format!("={l}33+{l}34-{l}35+{l}36"),
             &f_total(m, true),
+            cached_field(ctx, c, |s| s.total_equity),
         )?;
-        wform(
+        wform_hist(
             ws,
             40,
             c,
             &format!("=Income_Statement!{l}32"),
             &f_formula_green(m),
+            Some(0.0),
         )?;
-        wform(
+        wform_hist(
             ws,
             43,
             c,
             &format!("={l}40+{l}41-{l}42+{l}43"),
             &f_total(m, true),
+            Some(0.0),
         )?;
-        wform(ws, 45, c, &format!("={l}37+{l}44"), &f_total(m, false))?;
+        wform_hist(
+            ws,
+            45,
+            c,
+            &format!("={l}37+{l}44"),
+            &f_total(m, false),
+            cached_field(ctx, c, |s| s.total_equity),
+        )?;
         wform(ws, 46, c, &format!("={l}35+{l}42"), &f_formula(m))?;
     }
     // Section 4: global bond schedule (ICBP template tranches; generic note otherwise)
@@ -3370,6 +3693,36 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         wstr(ws, 4, 1, "Unit", &f_colhead())?;
         wstr(ws, 4, 2, "Value", &f_colhead())?;
         wstr(ws, 4, 3, "Notes", &f_colhead_l())?;
+        let asm_b = ctx.assumptions;
+        let bvps_b = latest_hist(ctx).and_then(|x| match (x.total_equity, x.shares_outstanding) {
+            (Some(e), Some(sh)) if sh > 0.0 => Some(e / sh),
+            _ => None,
+        });
+        let roe_b = latest_hist(ctx).and_then(|x| match (x.net_income, x.total_equity) {
+            (Some(n), Some(e)) if e != 0.0 => Some(n / e),
+            _ => None,
+        });
+        let coe_b = asm_b.risk_free + asm_b.beta * asm_b.erp;
+        let g_b = asm_b.terminal_growth.min(coe_b - 0.01);
+        let pbv_b = roe_b.map(|r| (r - g_b) / (coe_b - g_b));
+        let value_b = bvps_b.zip(pbv_b).map(|(b, p)| b * p);
+        let price_b = ctx.valuation.current_price.unwrap_or(0.0);
+        let upside_b = value_b.zip(ctx.valuation.current_price).and_then(|(v, p)| {
+            if p != 0.0 {
+                Some(v / p - 1.0)
+            } else {
+                None
+            }
+        });
+        let rec_b = match upside_b {
+            Some(u) if u >= 0.15 => "BUY",
+            Some(u) if u <= -0.10 => "SELL",
+            _ => "HOLD",
+        };
+        let fmt_b = |v: Option<f64>| -> String {
+            v.map(|x| format!("{x:.6}"))
+                .unwrap_or_else(|| "0".to_string())
+        };
         let vrows: [(&str, &str, &str, &str); 9] = [
             (
                 "Book Value / Share",
@@ -3450,7 +3803,18 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             } else {
                 fmt
             };
-            wform(ws, r, 2, formula, &fmt)?;
+            let cached_b: String = match i {
+                0 => fmt_b(bvps_b),
+                1 => fmt_b(roe_b),
+                2 => fmt_b(Some(coe_b)),
+                3 => fmt_b(Some(g_b)),
+                4 => fmt_b(pbv_b),
+                5 => fmt_b(value_b),
+                6 => fmt_b(Some(price_b)),
+                7 => fmt_b(upside_b),
+                _ => rec_b.to_string(),
+            };
+            wform_cached(ws, r, 2, formula, &fmt, &cached_b)?;
             wstr(ws, r, 3, note, &f_label_grey())?;
         }
     } else {
@@ -3629,9 +3993,61 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         }
     }
     if ctx.is_bank {
-        wform(ws, 17, 2, "=C11", &f_formula(m))?;
+        let asm_b2 = ctx.assumptions;
+        let bvps_b2 = latest_hist(ctx).and_then(|x| match (x.total_equity, x.shares_outstanding) {
+            (Some(e), Some(sh)) if sh > 0.0 => Some(e / sh),
+            _ => None,
+        });
+        let roe_b2 = latest_hist(ctx).and_then(|x| match (x.net_income, x.total_equity) {
+            (Some(n), Some(e)) if e != 0.0 => Some(n / e),
+            _ => None,
+        });
+        let coe_b2 = asm_b2.risk_free + asm_b2.beta * asm_b2.erp;
+        let g_b2 = asm_b2.terminal_growth.min(coe_b2 - 0.01);
+        let value_b2 = bvps_b2
+            .zip(roe_b2)
+            .map(|(b, r)| b * (r - g_b2) / (coe_b2 - g_b2));
+        let nd_b2 = latest_hist(ctx)
+            .map(|x| (x.total_debt.unwrap_or(0.0) - x.cash.unwrap_or(0.0)) / 1e6)
+            .unwrap_or(0.0);
+        let eq_b2 = value_b2.map(|v| v * ctx.shares_mn).unwrap_or(0.0);
+        wform_cached(
+            ws,
+            17,
+            2,
+            "=C11",
+            &f_formula(m),
+            &value_b2
+                .map(|v| format!("{v:.6}"))
+                .unwrap_or_else(|| "0".to_string()),
+        )?;
         wstr(ws, 17, 3, "", &f_formula(PCT1))?;
-        wform(ws, 19, 2, "=C18", &f_total(m, true))?;
+        wnum(ws, 18, 2, 0.0, &f_formula(m))?;
+        wform_cached(
+            ws,
+            19,
+            2,
+            "=C22+Balance_Sheet!G44",
+            &f_total(m, true),
+            &format!("{:.6}", eq_b2 + nd_b2),
+        )?;
+        wform_cached(
+            ws,
+            20,
+            2,
+            "=-Balance_Sheet!G44",
+            &f_formula(m),
+            &format!("{:.6}", -nd_b2),
+        )?;
+        wnum(ws, 21, 2, 0.0, &f_formula(m))?;
+        wform_cached(
+            ws,
+            22,
+            2,
+            "=C11*C24",
+            &f_total(m, false),
+            &format!("{:.6}", eq_b2),
+        )?;
         wform_cached(
             ws,
             24,
@@ -3644,12 +4060,61 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
                 .unwrap_or_default(),
         )?;
     } else {
-        wform(ws, 17, 2, "=SUM(C14:G14)", &f_formula(m))?;
-        wform(ws, 18, 2, "=H14", &f_formula(m))?;
-        wform(ws, 19, 2, "=SUM(C18:C19)", &f_total(m, true))?;
-        wform(ws, 20, 2, "=-Balance_Sheet!G44", &f_formula(m))?;
-        wform(ws, 21, 2, "=-Balance_Sheet!G35", &f_formula(m))?;
-        wform(ws, 22, 2, "=SUM(C20:C22)", &f_total(m, false))?;
+        let pv_explicit: f64 = ctx
+            .valuation
+            .forecast
+            .iter()
+            .map(|f| f.pv_fcff)
+            .sum::<f64>()
+            / 1e6;
+        let ev_dcf = ctx
+            .valuation
+            .enterprise_value
+            .map(|v| v / 1e6)
+            .unwrap_or(pv_explicit);
+        let pv_tv = ev_dcf - pv_explicit;
+        let nd_dcf = latest_hist(ctx)
+            .map(|x| (x.total_debt.unwrap_or(0.0) - x.cash.unwrap_or(0.0)) / 1e6)
+            .unwrap_or(0.0);
+        let eq_dcf = ctx
+            .valuation
+            .base_value
+            .map(|v| v * ctx.shares_mn)
+            .unwrap_or(ev_dcf - nd_dcf);
+        wform_cached(
+            ws,
+            17,
+            2,
+            "=SUM(C14:G14)",
+            &f_formula(m),
+            &format!("{pv_explicit:.6}"),
+        )?;
+        wform_cached(ws, 18, 2, "=H14", &f_formula(m), &format!("{pv_tv:.6}"))?;
+        wform_cached(
+            ws,
+            19,
+            2,
+            "=SUM(C18:C19)",
+            &f_total(m, true),
+            &format!("{ev_dcf:.6}"),
+        )?;
+        wform_cached(
+            ws,
+            20,
+            2,
+            "=-Balance_Sheet!G44",
+            &f_formula(m),
+            &format!("{:.6}", -nd_dcf),
+        )?;
+        wform_cached(ws, 21, 2, "=-Balance_Sheet!G35", &f_formula(m), "0")?;
+        wform_cached(
+            ws,
+            22,
+            2,
+            "=SUM(C20:C22)",
+            &f_total(m, false),
+            &format!("{eq_dcf:.6}"),
+        )?;
         wform_cached(
             ws,
             24,
@@ -3670,21 +4135,23 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     wform(ws, 17, 3, "=IFERROR(C18/$C$20,0)", &f_formula(PCT1))?;
     wform(ws, 18, 3, "=IFERROR(C19/$C$20,0)", &f_formula(PCT1))?;
     wform(ws, 19, 3, "=IF($C$20=0,0,1)", &f_formula(PCT1))?;
-    wform(
+    wform_cached(
         ws,
         23,
         2,
         "=Assumptions_Drivers!$C$38",
         &f_formula_green("#,##0.00"),
+        &format!("{:.6}", ctx.shares_mn),
     )?;
     // rows 20-22 (% of EV) already; shares row24 in 0idx = excel25 is target - fix mapping:
     // Our bridge rows: 0idx17..27 = excel18..28. Shares is i=6 -> 0idx23 (excel24) ✓ C24 target is i=7 -> 0idx24 ✓
-    wform(
+    wform_cached(
         ws,
         25,
         2,
         "=Assumptions_Drivers!$C$37",
         &f_formula_green(&ctx.eps_fmt),
+        &format!("{:.6}", ctx.valuation.current_price.unwrap_or(0.0)),
     )?;
     let upside_cached = ctx
         .valuation
@@ -3987,7 +4454,7 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         ws,
         self_row,
         11,
-        "=Income_Statement!G17",
+        "=Income_Statement!G31",
         &f_formula_green(PCT1),
     )?;
     for (i, p) in ctx.peers.iter().take(4).enumerate() {
@@ -4338,7 +4805,14 @@ fn build_dashboard(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     for (i, (label, scope, formula, _status_formula)) in checks.iter().enumerate() {
         let r = 7 + i as u32;
         wstr(ws, r, 0, label, &f_label())?;
-        wstr(ws, r, 1, scope, &f_unit())?;
+        let scope_s: String = match i {
+            0 => format!("BS {}-{}E", ctx.hist_years[0], ctx.fcst_years[4]),
+            1 => format!("CF {}-{}E", ctx.hist_years[0], ctx.fcst_years[4]),
+            4 => format!("IS FY{}E-FY{}E", ctx.fcst_years[0], ctx.fcst_years[4]),
+            5 => format!("Debt {}-{}E", ctx.hist_years[0], ctx.fcst_years[4]),
+            _ => scope.to_string(),
+        };
+        wstr(ws, r, 1, &scope_s, &f_unit())?;
         let fmt = if num_is_money[i] { MN2 } else { "#,##0" };
         wform(ws, r, 2, formula, &f_formula(fmt))?;
         let status_formula = match i {
@@ -4439,15 +4913,140 @@ fn build_dashboard(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             13 | 14 => f_formula_green(MULT),
             _ => fmt1,
         };
-        wform(ws, *r, 8, f1, &left_fmt)?;
+        let asm_d = ctx.assumptions;
+        let latest_d = latest_hist(ctx);
+        let base_wacc_d = (1.0 - asm_d.debt_weight) * (asm_d.risk_free + asm_d.beta * asm_d.erp)
+            + asm_d.debt_weight * (asm_d.cost_of_debt * (1.0 - asm_d.tax_rate));
+        let rec_d = match ctx.valuation.upside_pct {
+            Some(u) if u >= 0.15 => "BUY",
+            Some(u) if u <= -0.10 => "SELL",
+            _ => "HOLD",
+        };
+        let netdebt_latest = latest_d
+            .and_then(|x| match (x.total_debt, x.cash) {
+                (Some(d), Some(cc)) => Some((d - cc) / 1e12),
+                (Some(d), None) => Some(d / 1e12),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        let (lc, rc): (String, String) = match *r {
+            7 => ("Base Case".to_string(), format!("{:.6}", asm_d.wacc)),
+            8 => (
+                format!("{:.0}", ctx.valuation.current_price.unwrap_or(0.0)),
+                format!("{:.6}", base_wacc_d),
+            ),
+            9 => (
+                format!("{:.0}", ctx.valuation.base_value.unwrap_or(0.0)),
+                format!("{:.6}", ctx.valuation.upside_pct.unwrap_or(0.0)),
+            ),
+            10 => (
+                rec_d.to_string(),
+                latest_d
+                    .and_then(|x| match (x.net_income, x.shares_outstanding) {
+                        (Some(n), Some(sh)) if sh != 0.0 => Some(n / sh),
+                        _ => None,
+                    })
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_default(),
+            ),
+            11 => (
+                format!(
+                    "{:.4}",
+                    latest_d
+                        .and_then(|x| x.revenue.or(x.interest_income))
+                        .map(|rev| rev * (1.0 + asm_d.revenue_growth) / 1e12)
+                        .unwrap_or(0.0)
+                ),
+                format!("{netdebt_latest:.4}"),
+            ),
+            12 => (
+                format!(
+                    "{:.6}",
+                    latest_d
+                        .and_then(
+                            |x| match (x.operating_income, x.revenue.or(x.interest_income)) {
+                                (Some(o), Some(r)) if r != 0.0 => Some(o / r),
+                                _ => None,
+                            }
+                        )
+                        .unwrap_or(0.0)
+                ),
+                format!(
+                    "{:.4}",
+                    latest_d
+                        .and_then(|x| match (x.total_debt, x.cash, x.ebitda) {
+                            (Some(d), Some(cc), Some(e)) if e != 0.0 => Some((d - cc) / e),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0)
+                ),
+            ),
+            13 => (
+                format!(
+                    "{:.4}",
+                    latest_d
+                        .and_then(|x| match (x.total_debt, x.total_equity) {
+                            (Some(d), Some(e)) if e != 0.0 => Some(d / e),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0)
+                ),
+                format!(
+                    "{:.4}",
+                    latest_d
+                        .and_then(|x| match (x.current_assets, x.current_liabilities) {
+                            (Some(a), Some(l)) if l != 0.0 => Some(a / l),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0)
+                ),
+            ),
+            _ => (
+                format!(
+                    "{:.4}",
+                    latest_d
+                        .and_then(|x| match (x.cfo, x.capex) {
+                            (Some(c), Some(k)) => Some((c - k.abs()) / 1e12),
+                            (Some(c), None) => Some(c / 1e12),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0)
+                ),
+                format!(
+                    "{:.6}",
+                    ratio_at(ctx, ctx.hist_years[4])
+                        .and_then(|x| x.roic)
+                        .unwrap_or(0.0)
+                ),
+            ),
+        };
+        wform_cached(ws, *r, 8, f1, &left_fmt, &lc)?;
         wstr(ws, *r, 9, l2, &f_label())?;
         wblank(ws, *r, 10, &f_label())?;
         let right_fmt = match *fmt_kind {
             "EPS" => f_formula_green(&ctx.eps_fmt),
             _ => f_formula_green(fmt_kind),
         };
-        wform(ws, *r, 11, f2, &right_fmt)?;
+        wform_cached(ws, *r, 11, f2, &right_fmt, &rc)?;
     }
+    wstr(
+        ws,
+        11,
+        6,
+        &format!(
+            "FY{}E Sales ({} T)",
+            ctx.fcst_years[0],
+            if ctx.currency == "USD" { "USD" } else { "Rp" }
+        ),
+        &f_label(),
+    )?;
+    wstr(
+        ws,
+        12,
+        6,
+        &format!("FY{}E EBIT Margin", ctx.fcst_years[0]),
+        &f_label(),
+    )?;
     // KPI summary section
     section_row(ws, 16, "2. TEN-YEAR EXECUTIVE KPI SUMMARY (LINKED)", 12)?;
     for c in 0..12u16 {
