@@ -3,6 +3,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
+#[derive(Clone)]
 pub struct Db {
     pub path: PathBuf,
 }
