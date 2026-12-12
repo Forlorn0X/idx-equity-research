@@ -56,7 +56,7 @@ pub fn compute(s: &FinancialStatement, prev: Option<&FinancialStatement>) -> Rat
         _ => None,
     };
     r.net_debt_ebitda = div(net_debt, s.ebitda.or(s.operating_income));
-    r.interest_coverage = div(s.operating_income, s.interest_expense);
+    r.interest_coverage = div(s.operating_income, s.interest_expense.map(|v| v.abs()));
     r.asset_turnover = div(s.revenue, avg_assets);
     r.receivable_days = div(s.receivables, s.revenue).map(|x| x * 365.0);
     r.inventory_days = div(s.inventory, s.cogs.or(s.revenue)).map(|x| x * 365.0);
