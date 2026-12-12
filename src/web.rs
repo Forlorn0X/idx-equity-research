@@ -138,6 +138,31 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
     let act_market = if title == "Market" { " active" } else { "" };
     let act_comps = if title == "Comps" { " active" } else { "" };
     let act_settings = if title == "Settings" { " active" } else { "" };
+    let layer1_href = if is_stock {
+        "#financials".to_string()
+    } else {
+        format!("/stock/BBCA?market=IDX&lang={}#financials", lang_s)
+    };
+    let layer2_href = if is_stock {
+        "#layer2".to_string()
+    } else {
+        format!("/stock/BBCA?market=IDX&lang={}#layer2", lang_s)
+    };
+    let layer3_href = if is_stock {
+        "#layer3".to_string()
+    } else {
+        format!("/stock/BBCA?market=IDX&lang={}#layer3", lang_s)
+    };
+    let watch_href = if is_stock {
+        "#watchlist".to_string()
+    } else {
+        "/#watchlist".to_string()
+    };
+    let ai_href = if is_stock {
+        "#ai-assistant".to_string()
+    } else {
+        "/#ai-assistant".to_string()
+    };
     let crumb = match title {
         "Market" => "Market / IDX".to_string(),
         "Comps" => "Research / Comps".to_string(),
@@ -195,15 +220,15 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
     </div>
     <div class="nav-group">
       <div class="nav-group-title">Research layers</div>
-      <a class="nav-item" href="#financials"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span>1. Financial baseline</span></a>
-      <a class="nav-item" href="#layer2"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span>2. Annual reports</span></a>
-      <a class="nav-item" href="#layer3"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>3. ESG stress test</span></a>
+      <a class="nav-item" href="{layer1_href}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span>1. Financial baseline</span></a>
+      <a class="nav-item" href="{layer2_href}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span>2. Annual reports</span></a>
+      <a class="nav-item" href="{layer3_href}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>3. ESG stress test</span></a>
     </div>
     <div class="nav-group">
       <div class="nav-group-title">Tools</div>
       <a class="nav-item" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,ICBP&amp;lang={lang_s}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4Z"/></svg><span>Portfolio</span></a>
-      <a class="nav-item" href="#watchlist"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span>Watchlist</span></a>
-      <a class="nav-item" href="#ai-assistant"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg><span>AI assistant</span></a>
+      <a class="nav-item" href="{watch_href}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span>Watchlist</span></a>
+      <a class="nav-item" href="{ai_href}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg><span>AI assistant</span></a>
     </div>
     <div class="nav-group">
       <div class="nav-group-title">System</div>
@@ -672,13 +697,15 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
         for &i in idxs.iter().take(4) {
             let t = &liquid_idx()[i];
             if let Ok(qv) = &quotes[i] {
+                let spark = sparkline(&qv.closes, 180.0, 30.0);
+                let vol_s = format!("Vol {}", fmt_money(qv.volume, ""));
                 s.push_str(&format!(
                     r##"<div class="tile"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><a class="ticker" href="/stock/{t}?market=IDX&lang={}">{t}</a>{}</div><div class="tprice stat-nums">{}</div><div class="tmeta"><span class="muted small">{}</span></div>{}</div>"##,
                     lang.as_str(),
                     pct_html(qv.change_pct),
                     fmt_num(qv.price, 0),
-                    format!("Vol {}", fmt_money(qv.volume, "")),
-                    sparkline(&qv.closes, 180.0, 30.0)
+                    vol_s,
+                    spark
                 ));
             }
         }
@@ -858,7 +885,11 @@ fn deterministic_qa(
         .pe
         .map(|x| format!("{x:.1}x"))
         .unwrap_or_else(|| "n/a".into());
-    if q.contains("valu") || q.contains("pe") || q.contains("murah") || q.contains("mahal") {
+    if (q.contains("valu") || q.contains("p/e") || q.contains("murah") || q.contains("mahal"))
+        && !q.contains("peer")
+        && !q.contains("compar")
+        && !q.contains("comps")
+    {
         return format!(
             "{ticker} trades at P/E {pe_s} vs peer median {peer_pe}. PBV {}, dividend yield {}, EV/EBITDA {}. See the valuation panel for the full multiple set and the downloadable report for DCF/DCF-for-banks scenarios.",
             consensus.and_then(|c| c.pbv).map(|x| format!("{x:.2}x")).unwrap_or_else(|| "n/a".into()),
@@ -1499,8 +1530,89 @@ async fn stock_page(
         })
         .collect::<String>();
 
-    // news rail
-    let news_html = if news_items.is_empty() {
+    let news_scored: Vec<(NewsItem, u32, u32)> = news_items
+        .iter()
+        .map(|n| {
+            let title_l = n.title.to_lowercase();
+            let mut rel: i64 = 0;
+            if title_l.contains(&info.ticker.to_lowercase()) {
+                rel += 55;
+            }
+            for a in &info.aliases {
+                if title_l.contains(&a.to_lowercase()) {
+                    rel += 30;
+                    break;
+                }
+            }
+            if n.official {
+                rel += 15;
+            }
+            let age_h = chrono::DateTime::parse_from_rfc2822(&n.published)
+                .ok()
+                .map(|dt| (chrono::Utc::now().timestamp() - dt.timestamp()) / 3600);
+            rel += match age_h {
+                Some(h) if h < 24 => 15,
+                Some(h) if h < 72 => 10,
+                Some(h) if h < 168 => 5,
+                _ => 0,
+            };
+            let rel = rel.clamp(5, 99) as u32;
+            let src_l = n.source.to_lowercase();
+            let conf: u32 = if n.official {
+                95
+            } else if [
+                "kontan",
+                "cnbc",
+                "bisnis",
+                "investing",
+                "bloomberg",
+                "reuters",
+                "marketwatch",
+                "yahoo finance",
+                "jakarta post",
+                "detik",
+                "kompas",
+                "ajaib",
+                "idx",
+            ]
+            .iter()
+            .any(|s| src_l.contains(s))
+            {
+                85
+            } else {
+                65
+            };
+            (n.clone(), rel, conf)
+        })
+        .collect();
+    let news_avg_rel: u32 = if news_scored.is_empty() {
+        0
+    } else {
+        news_scored.iter().map(|x| x.1).sum::<u32>() / news_scored.len() as u32
+    };
+    let news_official_count = news_scored.iter().filter(|x| x.0.official).count();
+    let news_latest_age: String = news_scored
+        .iter()
+        .filter_map(|(n, _, _)| chrono::DateTime::parse_from_rfc2822(&n.published).ok())
+        .max()
+        .map(|dt| {
+            let h = (chrono::Utc::now().timestamp() - dt.timestamp()) / 3600;
+            if h < 1 {
+                "<1h".to_string()
+            } else if h < 48 {
+                format!("{h}h")
+            } else {
+                format!("{}d", h / 24)
+            }
+        })
+        .unwrap_or_else(|| "n/a".to_string());
+    let news_metrics_html = format!(
+        r##"<div class="news-metrics"><span>Avg relevance <strong>{}%</strong></span><span>Official filings <strong>{}</strong></span><span>Latest <strong>{}</strong></span></div>"##,
+        news_avg_rel,
+        news_official_count,
+        esc(&news_latest_age)
+    );
+    let news_html = if news_scored.is_empty() {
         format!(
             r##"<p class="muted small">{}</p>"##,
             pick(
@@ -1511,7 +1623,7 @@ async fn stock_page(
         )
     } else {
         let mut s = String::new();
-        for n in news_items.iter().take(10) {
+        for (n, rel, conf) in news_scored.iter().take(12) {
             let tags: String = n
                 .tags
                 .iter()
@@ -1523,7 +1635,7 @@ async fn stock_page(
                 ""
             };
             s.push_str(&format!(
-                r##"<article class="news-item"><a class="title" href="{}" target="_blank" rel="noopener">{}</a><div class="news-meta"><span>{}</span><span>{}</span>{}{}</div>{}</article>"##,
+                r##"<article class="news-item"><a class="title" href="{}" target="_blank" rel="noopener">{}</a><div class="news-meta"><span>{}</span><span>{}</span>{}{}<span class="scorechip" title="Relevance score">{rel}% match</span><span class="scorechip ghost" title="Source confidence">{conf}% conf</span></div>{}</article>"##,
                 esc(&n.link),
                 esc(&n.title),
                 esc(&n.source),
@@ -1613,13 +1725,168 @@ async fn stock_page(
         String::new()
     };
 
+    let fin_conf: u32 = if statements.is_empty() {
+        0
+    } else {
+        let mut sc: u32 = 35;
+        sc += match statements.len() {
+            n if n >= 5 => 30,
+            n if n >= 3 => 22,
+            _ => 12,
+        };
+        let last = statements.last().unwrap();
+        if last.total_assets.is_some() && last.total_equity.is_some() {
+            sc += 15;
+        }
+        if last.cfo.is_some() {
+            sc += 10;
+        }
+        if last.source.contains("PDF") {
+            sc += 5;
+        } else {
+            sc += 3;
+        }
+        sc.min(98)
+    };
+    let annual_conf: u32 = if mda_text.trim().is_empty() {
+        0
+    } else {
+        let mut sc: u32 = 40;
+        sc += match claims.len() {
+            n if n >= 3 => 25,
+            n if n >= 1 => 15,
+            _ => 5,
+        };
+        let verified = claims.iter().filter(|c| c.status == "verified").count() as u32;
+        if !claims.is_empty() {
+            sc += verified * 20 / claims.len() as u32;
+        }
+        if !risk_text.trim().is_empty() {
+            sc += 10;
+        }
+        sc.min(98)
+    };
+    let esg_conf: u32 = if sustainability_text.trim().is_empty() {
+        0
+    } else {
+        let total = esg_issues.len().max(1) as u32;
+        let disclosed = esg_issues.iter().filter(|e| e.traffic != "grey").count() as u32;
+        let mut sc: u32 = 40 + disclosed * 35 / total;
+        if esg_issues
+            .iter()
+            .any(|e| e.evidence.chars().any(|c| c.is_ascii_digit()))
+        {
+            sc += 10;
+        }
+        if esg_issues.len() >= 4 {
+            sc += 10;
+        } else {
+            sc += 5;
+        }
+        sc.min(98)
+    };
+    let fin_summary: String = if statements.len() >= 2 {
+        let first = &statements[0];
+        let last = statements.last().unwrap();
+        let span = (last.fiscal_year - first.fiscal_year).max(1) as f64;
+        let cagr = match (
+            first.revenue.or(first.interest_income),
+            last.revenue.or(last.interest_income),
+        ) {
+            (Some(a), Some(b)) if a > 0.0 && b > 0.0 => (b / a).powf(1.0 / span) - 1.0,
+            _ => 0.0,
+        };
+        let avg_roe = {
+            let vals: Vec<f64> = ratios_all.iter().filter_map(|r| r.roe).collect();
+            if vals.is_empty() {
+                0.0
+            } else {
+                vals.iter().sum::<f64>() / vals.len() as f64
+            }
+        };
+        let cum_fcf: f64 = statements
+            .iter()
+            .filter_map(|s| match (s.cfo, s.capex) {
+                (Some(c), Some(k)) => Some(c - k.abs()),
+                (Some(c), None) => Some(c),
+                _ => None,
+            })
+            .sum();
+        let nd = latest_r.net_debt_ebitda;
+        let fy_span = format!("FY{}–FY{}", first.fiscal_year, last.fiscal_year);
+        pick(
+            &format!(
+                "Revenue CAGR {:.1}% ({}) · Avg ROE {:.1}% · Cumulative FCF {} · Net debt/EBITDA {}",
+                cagr * 100.0,
+                fy_span,
+                avg_roe * 100.0,
+                fmt_money(Some(cum_fcf), &last.currency),
+                fmt_num(nd, 2)
+            ),
+            &format!(
+                "CAGR pendapatan {:.1}% ({}) · ROE rata-rata {:.1}% · Total FCF {} · Utang neto/EBITDA {}",
+                cagr * 100.0,
+                fy_span,
+                avg_roe * 100.0,
+                fmt_money(Some(cum_fcf), &last.currency),
+                fmt_num(nd, 2)
+            ),
+            lang,
+        )
+    } else {
+        String::new()
+    };
+    let layer2_summary: String = if claims.is_empty() {
+        String::new()
+    } else {
+        let first = &claims[0].claim;
+        let snippet: String = first.chars().take(170).collect();
+        pick(
+            &format!(
+                "Top driver: '{}' · {} quantified claims checked",
+                snippet,
+                claims.len()
+            ),
+            &format!(
+                "Pendorong utama: '{}' · {} klaim kuantitatif diperiksa",
+                snippet,
+                claims.len()
+            ),
+            lang,
+        )
+    };
+    let layer3_summary: String = if esg_issues.is_empty() {
+        String::new()
+    } else {
+        let red = esg_issues.iter().filter(|e| e.traffic == "red").count();
+        let amber = esg_issues.iter().filter(|e| e.traffic == "amber").count();
+        let grey = esg_issues.iter().filter(|e| e.traffic == "grey").count();
+        pick(
+            &format!(
+                "{} red · {} amber · {} undisclosed material ESG issues",
+                red, amber, grey
+            ),
+            &format!(
+                "{} merah · {} kuning · {} isu ESG material belum diungkap",
+                red, amber, grey
+            ),
+            lang,
+        )
+    };
+    let upload_btn_label = if l1_done || l2_done || l3_done {
+        pick("Analyze", "Analisis", lang)
+    } else {
+        pick("Upload and analyze", "Unggah dan analisis", lang)
+    };
+
     let job_panel_html = match &q.job {
         Some(job_id) if !job_id.is_empty() => format!(
             r##"<section class="panel" id="jobPanel" data-job-id="{}">
       <div class="panel-head"><h2>Analyzing filings</h2><span class="small muted" id="jobStage">Starting…</span></div>
       <div class="progress-track"><div class="progress-bar" id="jobBar" style="width:5%"></div></div>
+      <ul class="job-stages"><li data-min="20">Statements</li><li data-min="45">Balance data</li><li data-min="65">Annual report &amp; ESG</li><li data-min="85">Analyzing</li><li data-min="100">Done</li></ul>
       <p class="small muted" id="jobNote" style="margin-top:8px">Downloading and extracting documents — large annual reports can take a minute.</p>
-      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done — refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable — refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
+      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});if(panel)panel.scrollIntoView({{block:'start'}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';document.querySelectorAll('#jobPanel .job-stages li').forEach(function(li){{var min=+li.dataset.min;li.classList.toggle('is-done',!!s.done||s.pct>min);li.classList.toggle('is-active',!s.done&&s.pct>=min);}});if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done — refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable — refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
     </section>"##,
             esc(job_id)
         ),
@@ -1686,6 +1953,30 @@ async fn stock_page(
         )
     };
 
+    let fin_summary_html = if fin_summary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r##"<p class="small muted layer-summary">{}</p>"##,
+            esc(&fin_summary)
+        )
+    };
+    let layer2_summary_html = if layer2_summary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r##"<p class="small muted layer-summary">{}</p>"##,
+            esc(&layer2_summary)
+        )
+    };
+    let layer3_summary_html = if layer3_summary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r##"<p class="small muted layer-summary">{}</p>"##,
+            esc(&layer3_summary)
+        )
+    };
     let body = format!(
         r##"{err_banner}{uploaded_banner}{job_panel_html}
 {bench_strip}
@@ -1721,7 +2012,8 @@ async fn stock_page(
     </section>
     <div class="analytics-row">
       <section class="panel" id="financials">
-        <div class="panel-head"><h2>Financials and ratios ({fin_years})</h2><span class="segmented">{years_group}</span></div>
+        <div class="panel-head"><h2>Financials and ratios ({fin_years})</h2><span class="head-right"><span class="confchip" title="Statement coverage confidence">{fin_conf}%</span><span class="segmented">{years_group}</span></span></div>
+        {fin_summary_html}
         {fin_html}
         <p class="small muted" style="margin-top:8px">{fin_note}</p>
       </section>
@@ -1732,11 +2024,13 @@ async fn stock_page(
       </section>
     </div>
     <section class="panel" id="layer2">
-      <div class="panel-head"><h2>2. Annual reports</h2><span class="small muted">MD&amp;A claims vs statements</span></div>
+      <div class="panel-head"><h2>2. Annual reports</h2><span class="head-right"><span class="confchip" title="MD&A evidence confidence">{annual_conf}%</span><span class="small muted">MD&amp;A claims vs statements</span></span></div>
+      {layer2_summary_html}
       {layer2_html}
     </section>
     <section class="panel" id="layer3">
-      <div class="panel-head"><h2>3. ESG stress test</h2><span class="small muted">Sustainability disclosure</span></div>
+      <div class="panel-head"><h2>3. ESG stress test</h2><span class="head-right"><span class="confchip" title="ESG disclosure confidence">{esg_conf}%</span><span class="small muted">Sustainability disclosure</span></span></div>
+      {layer3_summary_html}
       {layer3_html}
     </section>
   </div>
@@ -1773,7 +2067,7 @@ async fn stock_page(
           <div class="field"><label>Annual report PDF (optional)</label><input type="file" name="annual" accept=".pdf"></div>
           <div class="field"><label>Sustainability report PDF (optional)</label><input type="file" name="esg" accept=".pdf"></div>
         </div>
-        <button type="submit" class="btn btn-primary" id="uploadSubmitBtn">Upload and analyze</button>
+        <button type="submit" class="btn btn-primary" id="uploadSubmitBtn">{upload_btn_label}</button>
       </form>
       <form method="post" action="/auto-download" style="margin-top:10px">
         <input type="hidden" name="ticker" value="{ticker}">
@@ -1785,6 +2079,7 @@ async fn stock_page(
     </section>
     <section class="panel" id="news">
       <div class="panel-head"><h2>Recent related news</h2><span class="badge">{news_count}</span></div>
+      {news_metrics}
       <div class="news-list">{news}</div>
     </section>
   </div>
@@ -1858,8 +2153,16 @@ async fn stock_page(
             lang,
         ),
         news = news_html,
+        news_metrics = news_metrics_html,
+        fin_conf = fin_conf,
+        annual_conf = annual_conf,
+        esg_conf = esg_conf,
+        fin_summary_html = fin_summary_html,
+        layer2_summary_html = layer2_summary_html,
+        layer3_summary_html = layer3_summary_html,
         news_count = news_items.len(),
         doc_status_html = doc_status_html,
+        upload_btn_label = upload_btn_label,
         job_panel_html = job_panel_html,
         model_btn_html = model_btn_html,
     );
@@ -2204,14 +2507,39 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         fmt_pct(med(&|p| p.revenue_growth)),
     ));
 
+    let m_idx = if market.as_str() == "IDX" {
+        " selected"
+    } else {
+        ""
+    };
+    let m_us = if market.as_str() == "US" {
+        " selected"
+    } else {
+        ""
+    };
+    let l_en = if lang.as_str() == "en" {
+        " selected"
+    } else {
+        ""
+    };
+    let l_id = if lang.as_str() == "id" {
+        " selected"
+    } else {
+        ""
+    };
+    let l_bi = if lang.as_str() == "bilingual" {
+        " selected"
+    } else {
+        ""
+    };
     let body = format!(
         r##"<h1>{}</h1>
 <p class="sub">{}</p>
 <form method="get" action="/comps" class="card" style="margin:16px 0">
   <div class="form-grid">
     <div class="field"><label>{}</label><input name="tickers" value="{}"></div>
-    <div class="field"><label>{}</label><select name="market"><option value="IDX">IDX (Indonesia)</option><option value="US">US</option></selectcredit></div>
-    <div class="field"><label>{}</label><select name="lang"><option value="en">English</option><option value="id">Bahasa</option><option value="bilingual">EN + ID</option></select></div>
+    <div class="field"><label>{}</label><select name="market"><option value="IDX"{m_idx}>IDX (Indonesia)</option><option value="US"{m_us}>US</option></select></div>
+    <div class="field"><label>{}</label><select name="lang"><option value="en"{l_en}>English</option><option value="id"{l_id}>Bahasa</option><option value="bilingual"{l_bi}>EN + ID</option></select></div>
   </div>
   <p style="margin-top:10px"><button type="submit">{}</button></p>
 </form>
@@ -2228,13 +2556,13 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         pick("Ticker", "Ticker", lang),
         rows_html,
         pick("Grouped by market/currency — no cross-currency averaging. Median row is the peer benchmark.", "Dikelompokkan per pasar/mata uang — tanpa rata-rata lintas mata uang. Baris median adalah benchmark peer.", lang),
+        m_idx = m_idx,
+        m_us = m_us,
+        l_en = l_en,
+        l_id = l_id,
+        l_bi = l_bi,
     );
-    // fix select typo guard (defensive string replace not needed; template is literal)
-    Html(page(
-        "Comps",
-        lang,
-        &body.replace("</selectcredit>", "</select>"),
-    ))
+    Html(page("Comps", lang, &body))
 }
 
 async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<String> {
@@ -2260,6 +2588,45 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
     } else {
         String::new()
     };
+    let sp_opts = [
+        ("llm-native", "LLM-native / none"),
+        ("tavily", "Tavily"),
+        ("brave", "Brave Search"),
+    ]
+    .iter()
+    .map(|(v, label)| {
+        let sel = if s.search_provider == *v {
+            " selected"
+        } else {
+            ""
+        };
+        format!(r##"<option value="{v}"{sel}>{label}</option>"##)
+    })
+    .collect::<String>();
+    let key_url = s.provider.key_help_url();
+    let key_help_label = pick("Get a key", "Dapatkan kunci", lang);
+    let key_none_text = pick(
+        "No key needed — local/custom endpoint",
+        "Tidak perlu kunci — endpoint lokal/kustom",
+        lang,
+    );
+    let key_help_html = format!(
+        r##"<div class="hint" id="keyHelpHint">{}: <a id="keyHelpLink" href="{}" target="_blank" rel="noopener"{}>{}</a><span id="keyHelpNone"{}>{}</span></div>"##,
+        key_help_label,
+        key_url,
+        if key_url.is_empty() {
+            " style=\"display:none\""
+        } else {
+            ""
+        },
+        key_help_label,
+        if key_url.is_empty() {
+            ""
+        } else {
+            " style=\"display:none\""
+        },
+        key_none_text,
+    );
     let opts = [
         "gemini",
         "openai",
@@ -2284,16 +2651,15 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
 <form method="post" action="/settings/save" class="card">
  <input type="hidden" name="lang" value="{}">
  <div class="form-grid">
-  <div class="field"><label>{}</label><select name="provider">{opts}</select>
-    <div class="hint">{}: <a href="{}" target="_blank" rel="noopener">{}</a></div></div>
+  <div class="field"><label>{}</label><select name="provider" id="providerSelect">{opts}</select>
+    {key_help_html}</div>
   <div class="field"><label>{}</label><input name="model" value="{}">
     <div class="hint">{}</div></div>
   <div class="field"><label>{}</label><input name="base_url" value="{}" placeholder="https://api.openai.com/v1">
     <div class="hint">{}</div></div>
   <div class="field"><label>{}</label><input name="api_key" type="password" autocomplete="off" placeholder="{}">
     <div class="hint">{}: {}</div></div>
-  <div class="field"><label>{}</label><select name="search_provider">
-      <option value="llm-native">LLM-native / none</option><option value="tavily">Tavily</option><option value="brave">Brave Search</option></select>
+  <div class="field"><label>{}</label><select name="search_provider">{sp_opts}</select>
     <div class="hint">{}</div></div>
   <div class="field"><label>{}</label><input name="search_key" type="password" autocomplete="off" placeholder="{}"></div>
  </div>
@@ -2303,15 +2669,13 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
    <button class="secondary" type="submit" formaction="/settings/test">{}</button>
  </p>
 </form>
+<script>(function(){{var sel=document.getElementById('providerSelect');var a=document.getElementById('keyHelpLink');var n=document.getElementById('keyHelpNone');if(!sel||!a)return;var urls={{gemini:'https://aistudio.google.com/apikey',openai:'https://platform.openai.com/api-keys',anthropic:'https://console.anthropic.com/settings/keys',openrouter:'https://openrouter.ai/keys'}};function upd(){{var u=urls[sel.value];if(u){{a.href=u;a.style.display='';if(n)n.style.display='none';}}else{{a.style.display='none';if(n)n.style.display='';}}}}sel.addEventListener('change',upd);upd();}})();</script>
 <div class="notice" style="margin-top:16px"><strong>{}</strong><br>{}</div>"##,
         pick("Settings — API keys (BYOK)", "Pengaturan — Kunci API (BYOK)", lang),
         pick("Bring your own key: paste a Gemini, OpenAI, Claude, OpenRouter or local-model key. It is used only to call that provider from this machine, shown masked, and never committed to git. You can also set env vars (GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY…) or use `idxresearch config`.",
              "Bawa kunci Anda sendiri: tempel kunci Gemini, OpenAI, Claude, OpenRouter, atau model lokal. Kunci hanya dipakai untuk memanggil provider tersebut dari mesin ini, ditampilkan tersamarkan, dan tidak pernah masuk ke git. Anda juga dapat memakai variabel lingkungan atau perintah `idxresearch config`.", lang),
         lang.as_str(),
         pick("LLM provider", "Provider LLM", lang),
-        pick("Get a key", "Dapatkan kunci", lang),
-        s.provider.key_help_url(),
-        s.provider.key_help_url(),
         pick("Model", "Model", lang),
         esc(&s.model),
         pick("Fast defaults are pre-filled; edit for larger/quality models.", "Default cepat sudah terisi; ubah untuk model yang lebih besar/berkualitas.", lang),
@@ -2331,6 +2695,8 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
         pick("Test connection", "Uji koneksi", lang),
         pick("How keys are resolved:", "Urutan resolusi kunci:", lang),
         pick("Settings page (this session) → environment variable → .env file. Test with a tiny prompt; cost is negligible.", "Halaman pengaturan (sesi ini) → variabel lingkungan → berkas .env. Uji memakai prompt kecil; biayanya sangat kecil.", lang),
+        sp_opts = sp_opts,
+        key_help_html = key_help_html,
     );
     Html(page("Settings", lang, &body))
 }

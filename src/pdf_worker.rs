@@ -192,8 +192,7 @@ pub async fn fetch_idx_bundle(ticker: &str, outdir: &std::path::Path) -> Result<
                         "{} exited {}: {}",
                         py,
                         out.status,
-                        String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                            .to_string()
+                        &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
                     );
                 }
                 Err(e) => last_err = format!("{py}: {e}"),
