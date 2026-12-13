@@ -428,7 +428,7 @@ def fetch_idx_bundle(ticker, outdir):
                 continue
             cls, cover_year = classified
             # Real reports are hundreds of KB+; cover letters are ~50KB but
-            # may carry a newer date — size tier wins over cover year.
+            # may carry a newer date; size tier wins over cover year.
             rank = (1 if size >= 200_000 else 0, cover_year, size)
             if cls in chosen and (cls not in best_rank or rank > best_rank[cls]):
                 best_rank[cls] = rank
@@ -445,7 +445,7 @@ def fetch_idx_bundle(ticker, outdir):
             result["error"] = (
                 "IDX announcements unavailable"
                 + (f" (HTTP {last_status})" if last_status else "")
-                + " — idx.co.id may be blocking this network (Cloudflare)"
+                + ": idx.co.id may be blocking this network (Cloudflare)"
             )
         elif (
             result["financial"] is None
