@@ -4,12 +4,6 @@
 /* waive: 24b spacing scale — mockup uses a 14px content gap and 10px panel rhythm throughout, kept verbatim */
 /* waive: F7 pill radius on segmented/search controls — interactive controls per the mockup */
 @font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter-var.woff2") format("woff2");
-  font-weight: 100 900;
-  font-display: swap;
-}
-@font-face {
   font-family: "IBM Plex Sans";
   src: url("/fonts/plex-sans-var.woff2") format("woff2");
   font-weight: 100 900;
@@ -35,7 +29,7 @@
 }
 :root {
   color-scheme: dark;
-  --font-sans: "Inter", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --bg: #07090c;
@@ -47,7 +41,7 @@
   --border-strong: #404f63;
   --ink: #eef2f6;
   --ink-secondary: #a6b2c0;
-  --ink-muted: #788596;
+  --ink-muted: #8fa1b3;
   --accent: #21cf9e;
   --accent-hover: #29d4a0;
   --accent-soft: #123528;
@@ -103,7 +97,6 @@ html { overflow-x: clip; scroll-behavior: smooth; }
 body {
   margin: 0; padding: 0;
   overflow-x: clip;
-  background-image: radial-gradient(1000px 520px at 72% -12%, var(--accent-soft), transparent 62%);
   background-color: var(--bg);
   color: var(--ink);
   font-family: var(--font-sans);
@@ -231,16 +224,11 @@ p { margin: 0; }
   display: flex; flex-direction: column; gap: 4px;
   color: var(--ink-muted); font-size: 12px; line-height: 1.5;
 }
-@keyframes rise-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
-.content > * { animation: rise-in 360ms var(--ease-out) both; }
-.content > *:nth-child(2) { animation-delay: 40ms; }
-.content > *:nth-child(3) { animation-delay: 80ms; }
-.content > *:nth-child(n+4) { animation-delay: 120ms; }
 
 /* ---------- controls ---------- */
 .btn, button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  height: 32px; padding: 0 12px;
+  min-height: 36px; padding: 6px 12px;
   border: 1px solid var(--border-strong); border-radius: 6px;
   background-color: var(--surface-elevated); color: var(--ink);
   font-family: var(--font-sans); font-size: 13px; font-weight: 500; cursor: pointer;
@@ -577,17 +565,6 @@ pre.report {
 #layer3 .badge { margin-right: 8px; vertical-align: 2px; }
 
 /* bolder pass 2: decisive accent solids + ambient terminal backdrop */
-body {
-  background-image:
-    radial-gradient(900px 420px at 85% -120px, var(--accent-soft), transparent 60%),
-    radial-gradient(700px 420px at -10% 110%, var(--accent-soft), transparent 55%);
-}
-.content {
-  background-image:
-    linear-gradient(color-mix(in srgb, var(--border) 45%, transparent) 1px, transparent 1px),
-    linear-gradient(90deg, color-mix(in srgb, var(--border) 45%, transparent) 1px, transparent 1px);
-  background-size: 44px 44px;
-}
 .panel { box-shadow: 0 14px 34px -20px rgba(0, 0, 0, 0.7); }
 [data-theme="light"] .panel { box-shadow: 0 14px 34px -22px rgba(15, 23, 32, 0.25); }
 .nav-item[aria-current="page"], .nav-item.active { background-color: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 700; }
@@ -607,3 +584,11 @@ thead th { color: var(--accent-ink); text-transform: uppercase; letter-spacing: 
 #financials tbody tr:nth-child(even) td:first-child { background-color: color-mix(in srgb, var(--surface-hover) 65%, var(--surface)); }
 #financials tbody tr:hover td { background-color: var(--surface-hover); }
 .delta .up, .delta .down, .delta .flat { color: inherit; }
+
+/* touch targets: controls reach 44px on small screens */
+@media (max-width: 680px) {
+  .btn, button, .btn-sm { min-height: 44px; }
+  .seg-btn, .rangepills a, .seg a, .chip-btn { min-height: 44px; display: inline-flex; align-items: center; }
+  .watch-pill { min-height: 44px; }
+  .nav-item { min-height: 44px; }
+}

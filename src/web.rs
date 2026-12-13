@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const CSS: &str = include_str!("../assets/style.css");
-const FONT_INTER: &[u8] = include_bytes!("../assets/fonts/inter-var.woff2");
 const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/plex-sans-var.woff2");
 const FONT_MONO_400: &[u8] = include_bytes!("../assets/fonts/plex-mono-400.woff2");
 const FONT_MONO_500: &[u8] = include_bytes!("../assets/fonts/plex-mono-500.woff2");
@@ -202,7 +201,7 @@ fn page(title: &str, lang: Lang, body: &str) -> String {
         r##"<!DOCTYPE html>
 <html lang="{lang_attr}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0">
-<title>IDX Equity Research — {h1text}</title>
+<title>IDX Equity Research | {h1text}</title>
 <style>{CSS}</style></head>
 <body>
 <a class="skip-link" href="#main-content">{skip_text}</a>
@@ -782,8 +781,8 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
     let bench_title = pick("Benchmarks and sources", "Benchmark dan sumber", lang);
     let sum_title = pick("Fast equity summarizer", "Perangkum ekuitas cepat", lang);
     let sum_text = pick(
-        "Snapshot comps, filing & news synthesis verified against primary filings, consensus vs actuals, and bull/bear drivers — in one stock workspace.",
-        "Perbandingan snapshot, sintesis filing & berita yang terverifikasi ke filing primer, konsensus vs aktual, dan pendorong bull/bear — dalam satu workspace saham.",
+        "Snapshot comps, filing & news synthesis verified against primary filings, consensus vs actuals, and bull/bear drivers, in one stock workspace.",
+        "Perbandingan snapshot, sintesis filing & berita yang terverifikasi ke filing primer, konsensus vs aktual, dan pendorong bull/bear, dalam satu workspace saham.",
         lang,
     );
     let open_comps = pick("Open comps dashboard", "Buka dashboard comps", lang);
@@ -1923,8 +1922,8 @@ async fn stock_page(
       <div class="panel-head"><h2>Analyzing filings</h2><span class="small muted" id="jobStage">Starting…</span></div>
       <div class="progress-track"><div class="progress-bar" id="jobBar" style="width:5%"></div></div>
       <ul class="job-stages"><li data-min="20">Statements</li><li data-min="45">Balance data</li><li data-min="65">Annual report &amp; ESG</li><li data-min="85">Analyzing</li><li data-min="100">Done</li></ul>
-      <p class="small muted" id="jobNote" style="margin-top:8px">Downloading and extracting documents — large annual reports can take a minute.</p>
-      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});if(panel)panel.scrollIntoView({{block:'start'}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';document.querySelectorAll('#jobPanel .job-stages li').forEach(function(li){{var min=+li.dataset.min;li.classList.toggle('is-done',!!s.done||s.pct>min);li.classList.toggle('is-active',!s.done&&s.pct>=min);}});if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done — refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');if(s.note)p.set('warn',s.note);setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable — refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
+      <p class="small muted" id="jobNote" style="margin-top:8px">Downloading and extracting documents. Large annual reports can take a minute.</p>
+      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});if(panel)panel.scrollIntoView({{block:'start'}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';document.querySelectorAll('#jobPanel .job-stages li').forEach(function(li){{var min=+li.dataset.min;li.classList.toggle('is-done',!!s.done||s.pct>min);li.classList.toggle('is-active',!s.done&&s.pct>=min);}});if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done, refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');if(s.note)p.set('warn',s.note);setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable. Refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
     </section>"##,
             esc(job_id)
         ),
@@ -2008,16 +2007,16 @@ async fn stock_page(
             )
         };
         let pending_detail = pick(
-            "Not downloaded yet — use Auto-download or upload below",
-            "Belum diunduh — gunakan Unduh otomatis atau unggah di bawah",
+            "Not downloaded yet. Use Auto-download or upload below",
+            "Belum diunduh. Gunakan Unduh otomatis atau unggah di bawah",
             lang,
         );
         // --- financial statements ---
         let (fin_detail, fin_files) = if statements.is_empty() {
             (
                 pick(
-                    "No statements yet — use Auto-download or upload a PDF",
-                    "Belum ada laporan — gunakan Unduh otomatis atau unggah PDF",
+                    "No statements yet. Use Auto-download or upload a PDF",
+                    "Belum ada laporan. Gunakan Unduh otomatis atau unggah PDF",
                     lang,
                 ),
                 String::new(),
@@ -2493,7 +2492,7 @@ async fn auto_download(
                 }
                 job_set(&state2, &job_id2, "Downloading annual report & sustainability…", 65);
                 // Bundle: audited PDFs from IDX disclosures via the Python
-                // worker (curl_cffi) — Layer 2/3 documents. Non-fatal.
+                // worker (curl_cffi): Layer 2/3 documents. Non-fatal.
                 let outdir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
                 let bundle = crate::pdf_worker::fetch_idx_bundle(&ticker, &outdir)
                     .await
@@ -2545,7 +2544,7 @@ async fn auto_download(
                 Ok(())
             } else {
                 let links = crate::idx::find_pdf_links(&ticker).await.context(
-                    "IDX disclosure search is unavailable right now (IDX bot protection often blocks automated requests). Upload the audited PDF in the panel above instead — it works for any ticker.",
+                    "IDX disclosure search is unavailable right now (IDX bot protection often blocks automated requests). Upload the audited PDF in the panel above instead. It works for any ticker.",
                 )?;
                 let chosen = links
                     .iter()
@@ -2746,7 +2745,7 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
 <table><thead><tr><th>{}</th><th class="num">Price</th><th class="num">P/E</th><th class="num">PBV</th><th class="num">EV/EBITDA</th><th class="num">Div%</th><th class="num">ROE</th><th class="num">Net margin</th><th class="num">Rev growth</th></tr></thead>
 <tbody>{}</tbody></table>
 <p class="muted">{}</p>"##,
-        pick("Snapshot comps — multi-asset dashboard", "Snapshot comps — dashboard multi-aset", lang),
+        pick("Snapshot comps: multi-asset dashboard", "Snapshot comps: dashboard multi-aset", lang),
         pick("Valuation multiples, growth and margins for several stocks in one view. Click a ticker for its full workspace and related news. Multiples: Yahoo; ROE/margins: filing-derived when available.", "Multiple valuasi, pertumbuhan, dan margin beberapa saham dalam satu tampilan. Klik ticker untuk workspace lengkap dan berita terkait. Multiple: Yahoo; ROE/margin: dari filing bila tersedia.", lang),
         pick("Tickers (comma-separated, max 12)", "Ticker (pisahkan koma, maks 12)", lang),
         esc(&tickers_raw),
@@ -2755,7 +2754,7 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         pick("Compare", "Bandingkan", lang),
         pick("Ticker", "Ticker", lang),
         rows_html,
-        pick("Grouped by market/currency — no cross-currency averaging. Median row is the peer benchmark.", "Dikelompokkan per pasar/mata uang — tanpa rata-rata lintas mata uang. Baris median adalah benchmark peer.", lang),
+        pick("Grouped by market/currency, no cross-currency averaging. Median row is the peer benchmark.", "Dikelompokkan per pasar/mata uang, tanpa rata-rata lintas mata uang. Baris median adalah benchmark peer.", lang),
         m_idx = m_idx,
         m_us = m_us,
         l_en = l_en,
@@ -2806,8 +2805,8 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
     let key_url = s.provider.key_help_url();
     let key_help_label = pick("Get a key", "Dapatkan kunci", lang);
     let key_none_text = pick(
-        "No key needed — local/custom endpoint",
-        "Tidak perlu kunci — endpoint lokal/kustom",
+        "No key needed (local/custom endpoint)",
+        "Tidak perlu kunci (endpoint lokal/kustom)",
         lang,
     );
     let key_help_html = format!(
@@ -2871,7 +2870,7 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
 </form>
 <script>(function(){{var sel=document.getElementById('providerSelect');var a=document.getElementById('keyHelpLink');var n=document.getElementById('keyHelpNone');if(!sel||!a)return;var urls={{gemini:'https://aistudio.google.com/apikey',openai:'https://platform.openai.com/api-keys',anthropic:'https://console.anthropic.com/settings/keys',openrouter:'https://openrouter.ai/keys'}};function upd(){{var u=urls[sel.value];if(u){{a.href=u;a.style.display='';if(n)n.style.display='none';}}else{{a.style.display='none';if(n)n.style.display='';}}}}sel.addEventListener('change',upd);upd();}})();</script>
 <div class="notice" style="margin-top:16px"><strong>{}</strong><br>{}</div>"##,
-        pick("Settings — API keys (BYOK)", "Pengaturan — Kunci API (BYOK)", lang),
+        pick("Settings: API keys (BYOK)", "Pengaturan: Kunci API (BYOK)", lang),
         pick("Bring your own key: paste a Gemini, OpenAI, Claude, OpenRouter or local-model key. It is used only to call that provider from this machine, shown masked, and never committed to git. You can also set env vars (GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY…) or use `idxresearch config`.",
              "Bawa kunci Anda sendiri: tempel kunci Gemini, OpenAI, Claude, OpenRouter, atau model lokal. Kunci hanya dipakai untuk memanggil provider tersebut dari mesin ini, ditampilkan tersamarkan, dan tidak pernah masuk ke git. Anda juga dapat memakai variabel lingkungan atau perintah `idxresearch config`.", lang),
         lang.as_str(),
@@ -3202,7 +3201,6 @@ async fn style_route() -> impl IntoResponse {
 
 async fn font_route(AxPath(file): AxPath<String>) -> Response {
     let bytes: &[u8] = match file.as_str() {
-        "inter-var.woff2" => FONT_INTER,
         "plex-sans-var.woff2" => FONT_SANS,
         "plex-mono-400.woff2" => FONT_MONO_400,
         "plex-mono-500.woff2" => FONT_MONO_500,
