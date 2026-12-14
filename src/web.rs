@@ -12386,30 +12386,8 @@ async fn font_route(AxPath(file): AxPath<String>) -> Response {
     ([(header::CONTENT_TYPE, "font/woff2")], bytes).into_response()
 }
 
-pub async fn serve(
-    db: Db,
-    settings: Settings,
-    host: String,
-    port: u16,
-    open_browser: bool,
-) -> Result<()> {
-    let state = Arc::new(AppState {
-        db,
-        settings: std::sync::RwLock::new(settings),
-        jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
-    });
-    // Background cache pre-warmer: makes first navigation & search instant
-    tokio::spawn(async {
-        let _ = tokio::join!(
-            crate::sec::ticker_map(),
-            crate::yahoo::fetch_quote_cached("^JKSE"),
-            crate::yahoo::fetch_quote_cached("^NYA"),
-            crate::yahoo::fetch_quote_cached("^GSPC"),
-            crate::yahoo::fetch_quote_cached("BBCA.JK"),
-            crate::yahoo::fetch_consensus_cached("BBCA.JK"),
-        );
-    });
-    let app = Router::new()
+pub fn app(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/", get(home))
         .route("/stock/{ticker}", get(stock_page))
         .route("/comps", get(comps_page))
@@ -12444,7 +12422,33 @@ pub async fn serve(
         .route("/fonts/{file}", get(font_route))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(middleware::from_fn(security_headers))
-        .with_state(state);
+        .with_state(state)
+}
+
+pub async fn serve(
+    db: Db,
+    settings: Settings,
+    host: String,
+    port: u16,
+    open_browser: bool,
+) -> Result<()> {
+    let state = Arc::new(AppState {
+        db,
+        settings: std::sync::RwLock::new(settings),
+        jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+    });
+    // Background cache pre-warmer: makes first navigation & search instant
+    tokio::spawn(async {
+        let _ = tokio::join!(
+            crate::sec::ticker_map(),
+            crate::yahoo::fetch_quote_cached("^JKSE"),
+            crate::yahoo::fetch_quote_cached("^NYA"),
+            crate::yahoo::fetch_quote_cached("^GSPC"),
+            crate::yahoo::fetch_quote_cached("BBCA.JK"),
+            crate::yahoo::fetch_consensus_cached("BBCA.JK"),
+        );
+    });
+    let app = app(state);
 
     let mut candidates: Vec<u16> = Vec::with_capacity(48);
     candidates.push(port);
