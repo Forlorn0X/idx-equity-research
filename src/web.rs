@@ -74,6 +74,26 @@ fn job_set(state: &AppState, id: &str, stage: &str, pct: u8) {
     }
 }
 
+/// Log the full error server-side and return only a generic message to the browser.
+fn internal_error(context: &str, err: impl std::fmt::Display) -> Response {
+    eprintln!("[web] {context}: {err}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Something went wrong while preparing the file. Please try again.",
+    )
+        .into_response()
+}
+
+/// Like [`internal_error`], but for analysis failures the user can retry or fix.
+fn analysis_error(context: &str, err: impl std::fmt::Display) -> Response {
+    eprintln!("[web] {context}: {err}");
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Analysis failed. Check the ticker and try again.",
+    )
+        .into_response()
+}
+
 fn job_set_note(state: &AppState, id: &str, note: &str) {
     if let Ok(mut map) = state.jobs.lock() {
         if let Some(j) = map.get_mut(id) {
@@ -11125,11 +11145,7 @@ async fn report_dl(
             );
             (StatusCode::OK, headers, md).into_response()
         }
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Analysis failed: {e}"),
-        )
-            .into_response(),
+        Err(e) => analysis_error("report markdown", e),
     }
 }
 
@@ -11215,11 +11231,7 @@ async fn report_pdf_dl(
                     "ai_narrative": a.ai_narrative_en,
                 });
                 if let Err(e) = crate::pdf_worker::render_filing_pdf(&payload, &out_pdf).await {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Could not render report PDF: {e}"),
-                    )
-                        .into_response();
+                    return internal_error("render report PDF", e);
                 }
             }
             match tokio::fs::read(&out_pdf).await {
@@ -11241,14 +11253,10 @@ async fn report_pdf_dl(
                     );
                     (StatusCode::OK, headers, bytes).into_response()
                 }
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+                Err(e) => internal_error("read report PDF", e),
             }
         }
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Report generation failed: {e}"),
-        )
-            .into_response(),
+        Err(e) => analysis_error("report PDF analysis", e),
     }
 }
 
@@ -11330,16 +11338,12 @@ async fn model_dl(
                         );
                         (StatusCode::OK, headers, bytes).into_response()
                     }
-                    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+                    Err(e) => internal_error("read Excel model", e),
                 },
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+                Err(e) => internal_error("write Excel model", e),
             }
         }
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Analysis failed: {e}"),
-        )
-            .into_response(),
+        Err(e) => analysis_error("Excel model analysis", e),
     }
 }
 
@@ -12455,5 +12459,31 @@ fn open_url(url: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    async fn body_text(resp: Response) -> String {
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn error_helpers_hide_internal_details() {
+        let resp = internal_error("test op", "secret path /home/u/db.sqlite");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(resp).await;
+        assert!(!text.contains("secret path"), "body leaked: {text}");
+        assert!(!text.contains("db.sqlite"), "body leaked: {text}");
+
+        let resp = analysis_error("test analysis", "upstream timeout at 1.2.3.4");
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = body_text(resp).await;
+        assert!(!text.contains("upstream timeout"), "body leaked: {text}");
+        assert!(!text.contains("1.2.3.4"), "body leaked: {text}");
     }
 }
