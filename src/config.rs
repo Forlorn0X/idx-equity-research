@@ -144,19 +144,17 @@ pub fn env_or_dotenv(name: &str) -> Option<String> {
 impl Settings {
     pub fn load() -> Self {
         let mut s = Settings::default();
-        if let Ok(p) = std::env::var("IDXRESEARCH_LLM_PROVIDER") {
+        if let Some(p) = env_or_dotenv("IDXRESEARCH_LLM_PROVIDER") {
             s.provider = LlmProvider::parse(&p);
             s.model = s.provider.default_model().to_string();
         }
-        if let Ok(m) = std::env::var("IDXRESEARCH_LLM_MODEL") {
-            if !m.trim().is_empty() {
-                s.model = m;
-            }
+        if let Some(m) = env_or_dotenv("IDXRESEARCH_LLM_MODEL") {
+            s.model = m;
         }
-        if let Ok(b) = std::env::var("IDXRESEARCH_LLM_BASE_URL") {
+        if let Some(b) = env_or_dotenv("IDXRESEARCH_LLM_BASE_URL") {
             s.base_url = b;
         }
-        if let Ok(sp) = std::env::var("IDXRESEARCH_SEARCH_PROVIDER") {
+        if let Some(sp) = env_or_dotenv("IDXRESEARCH_SEARCH_PROVIDER") {
             s.search_provider = sp;
         }
         s
@@ -279,6 +277,48 @@ mod tests {
         std::fs::write(&p, "# comment\nOPENAI_API_KEY=\"sk-test-9\"\nOTHER=1\n").unwrap();
         let map = parse_dotenv(&p);
         assert_eq!(map.get("OPENAI_API_KEY").unwrap(), "sk-test-9");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_picks_up_llm_settings_from_dotenv() {
+        let dir = std::env::temp_dir().join(format!("idxresearch-load-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(".env");
+        std::fs::write(
+            &p,
+            "IDXRESEARCH_LLM_PROVIDER=openai\n\
+             IDXRESEARCH_LLM_MODEL=gpt-test\n\
+             IDXRESEARCH_LLM_BASE_URL=https://example.test/v1\n\
+             IDXRESEARCH_SEARCH_PROVIDER=tavily\n",
+        )
+        .unwrap();
+
+        let keys = [
+            "IDXRESEARCH_ENV",
+            "IDXRESEARCH_LLM_PROVIDER",
+            "IDXRESEARCH_LLM_MODEL",
+            "IDXRESEARCH_LLM_BASE_URL",
+            "IDXRESEARCH_SEARCH_PROVIDER",
+        ];
+        let saved: Vec<Option<String>> = keys.iter().map(|k| std::env::var(k).ok()).collect();
+        for k in &keys[1..] {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("IDXRESEARCH_ENV", &p);
+
+        let s = Settings::load();
+        assert_eq!(s.provider, LlmProvider::OpenAi);
+        assert_eq!(s.model, "gpt-test");
+        assert_eq!(s.base_url, "https://example.test/v1");
+        assert_eq!(s.search_provider, "tavily");
+
+        for (k, v) in keys.iter().zip(saved) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
