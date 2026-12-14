@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -63,6 +64,10 @@ pub struct FinancialStatement {
     pub currency: String,
     pub is_bank: bool,
     pub source: String,
+    /// Field name -> provider label for every field taken from a merge source
+    /// (e.g. "SEC", "Yahoo", "upload:financial_2023.pdf"). Empty for legacy rows.
+    #[serde(default)]
+    pub field_sources: BTreeMap<String, String>,
     #[serde(default)]
     pub revenue: Option<f64>,
     #[serde(default)]
@@ -128,6 +133,80 @@ pub struct FinancialStatement {
     pub car: Option<f64>,
     #[serde(default)]
     pub npl_gross: Option<f64>,
+}
+
+/// Every numeric statement field, in one place: a new field is one edit.
+macro_rules! statement_fields {
+    ($m:ident) => {
+        $m!(revenue);
+        $m!(cogs);
+        $m!(gross_profit);
+        $m!(operating_income);
+        $m!(ebitda);
+        $m!(depreciation);
+        $m!(interest_expense);
+        $m!(interest_income);
+        $m!(tax_expense);
+        $m!(pretax_income);
+        $m!(net_income);
+        $m!(other_income);
+        $m!(total_assets);
+        $m!(total_liabilities);
+        $m!(total_equity);
+        $m!(cash);
+        $m!(receivables);
+        $m!(inventory);
+        $m!(payables);
+        $m!(total_debt);
+        $m!(current_assets);
+        $m!(current_liabilities);
+        $m!(capex);
+        $m!(cfo);
+        $m!(dividends_paid);
+        $m!(shares_outstanding);
+        $m!(net_ppe);
+        $m!(loans);
+        $m!(deposits);
+        $m!(operating_expense);
+        $m!(car);
+        $m!(npl_gross);
+    };
+}
+
+/// The project-wide statement merge rule: never overwrite a known non-zero
+/// value, treat 0.0 as missing, and record `label` as the source of every
+/// field that is taken. `is_bank` is OR-ed; metadata is filled only when empty.
+pub fn merge_statement(dst: &mut FinancialStatement, src: &FinancialStatement, label: &str) {
+    macro_rules! merge_field {
+        ($f:ident) => {
+            let take = dst.$f.is_none()
+                || (dst.$f == Some(0.0) && src.$f.is_some() && src.$f != Some(0.0));
+            if take {
+                if let Some(v) = src.$f {
+                    dst.$f = Some(v);
+                    dst.field_sources
+                        .insert(stringify!($f).to_string(), label.to_string());
+                }
+            }
+        };
+    }
+    statement_fields!(merge_field);
+    dst.is_bank |= src.is_bank;
+    if dst.ticker.is_empty() {
+        dst.ticker = src.ticker.clone();
+    }
+    if dst.company_name.is_empty() {
+        dst.company_name = src.company_name.clone();
+    }
+    if dst.period_end.is_empty() {
+        dst.period_end = src.period_end.clone();
+    }
+    if dst.currency.is_empty() {
+        dst.currency = src.currency.clone();
+    }
+    if dst.source.is_empty() {
+        dst.source = src.source.clone();
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -318,5 +397,47 @@ pub fn avg2(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_statement_keeps_nonzero_and_records_sources() {
+        let mut dst = FinancialStatement {
+            ticker: "AAPL".into(),
+            source: "SEC".into(),
+            revenue: Some(100.0),
+            net_income: Some(0.0),
+            ..Default::default()
+        };
+        let src = FinancialStatement {
+            ticker: "AAPL".into(),
+            source: "upload:q4.pdf".into(),
+            revenue: Some(999.0),   // must not overwrite a known non-zero value
+            net_income: Some(42.0), // 0.0 counts as missing
+            cash: Some(7.0),        // None counts as missing
+            is_bank: true,
+            currency: "USD".into(),
+            ..Default::default()
+        };
+        merge_statement(&mut dst, &src, &src.source);
+        assert_eq!(dst.revenue, Some(100.0));
+        assert_eq!(dst.net_income, Some(42.0));
+        assert_eq!(dst.cash, Some(7.0));
+        assert!(dst.is_bank);
+        assert_eq!(dst.currency, "USD");
+        assert_eq!(dst.source, "SEC", "existing source string is kept");
+        assert_eq!(
+            dst.field_sources.get("net_income").map(String::as_str),
+            Some("upload:q4.pdf")
+        );
+        assert_eq!(
+            dst.field_sources.get("cash").map(String::as_str),
+            Some("upload:q4.pdf")
+        );
+        assert!(!dst.field_sources.contains_key("revenue"));
     }
 }

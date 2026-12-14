@@ -1,4 +1,4 @@
-use crate::models::{FinancialStatement, Market, NewsItem};
+use crate::models::{merge_statement, FinancialStatement, Market, NewsItem};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
@@ -207,51 +207,24 @@ impl Db {
 
     pub fn upsert_statement(&self, s: &FinancialStatement) -> Result<()> {
         let c = self.conn()?;
-        // Merge-fill: never overwrite a known field with null. Yahoo's IDX
-        // statements carry income only; an uploaded PDF may have supplied
-        // balance-sheet fields for the same period (and vice versa).
-        let payload = {
-            let new_val = serde_json::to_value(s)?;
-            let existing: Option<String> = c
-                .query_row(
-                    "SELECT payload FROM statements WHERE ticker=?1 AND market=?2 AND period_end=?3",
-                    params![s.ticker, s.market.as_str(), s.period_end],
-                    |r| r.get(0),
-                )
-                .ok();
-            let merged = match existing {
-                Some(old_str) => {
-                    let mut merged = new_val.clone();
-                    if let (Some(m), Some(old)) = (
-                        merged.as_object_mut(),
-                        serde_json::from_str::<serde_json::Value>(&old_str).ok(),
-                    ) {
-                        if let Some(old_obj) = old.as_object() {
-                            for (k, v) in old_obj {
-                                let cur = m.get(k);
-                                // Treat null AND numeric 0.0 as missing: a 0
-                                // revenue/asset value from a mis-parsed cover
-                                // table must not overwrite a real figure.
-                                let cur_missing = match cur {
-                                    None | Some(serde_json::Value::Null) => true,
-                                    Some(serde_json::Value::Number(n)) => {
-                                        n.as_f64() == Some(0.0)
-                                            && matches!(v, serde_json::Value::Number(on) if on.as_f64() != Some(0.0))
-                                    }
-                                    _ => false,
-                                };
-                                if cur_missing && !v.is_null() {
-                                    m.insert(k.clone(), v.clone());
-                                }
-                            }
-                        }
-                    }
-                    serde_json::to_string(&merged)?
-                }
-                None => serde_json::to_string(&new_val)?,
-            };
-            merged
+        // Merge-fill: never overwrite a known field with null or 0.0, and keep
+        // per-field provenance (each figure records its provider and fetch source).
+        let existing: Option<String> = c
+            .query_row(
+                "SELECT payload FROM statements WHERE ticker=?1 AND market=?2 AND period_end=?3",
+                params![s.ticker, s.market.as_str(), s.period_end],
+                |r| r.get(0),
+            )
+            .ok();
+        let merged = match existing.and_then(|old| serde_json::from_str::<FinancialStatement>(&old).ok())
+        {
+            Some(mut old) => {
+                merge_statement(&mut old, s, &s.source);
+                old
+            }
+            None => s.clone(),
         };
+        let payload = serde_json::to_string(&merged)?;
         c.execute(
             "INSERT INTO statements(ticker,market,period_end,payload,updated_at)
              VALUES(?1,?2,?3,?4,datetime('now'))
