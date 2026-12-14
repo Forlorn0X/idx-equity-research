@@ -216,14 +216,14 @@ impl Db {
                 |r| r.get(0),
             )
             .ok();
-        let merged = match existing.and_then(|old| serde_json::from_str::<FinancialStatement>(&old).ok())
-        {
-            Some(mut old) => {
-                merge_statement(&mut old, s, &s.source);
-                old
-            }
-            None => s.clone(),
-        };
+        let merged =
+            match existing.and_then(|old| serde_json::from_str::<FinancialStatement>(&old).ok()) {
+                Some(mut old) => {
+                    merge_statement(&mut old, s, &s.source);
+                    old
+                }
+                None => s.clone(),
+            };
         let payload = serde_json::to_string(&merged)?;
         c.execute(
             "INSERT INTO statements(ticker,market,period_end,payload,updated_at)
