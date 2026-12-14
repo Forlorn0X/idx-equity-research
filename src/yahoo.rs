@@ -77,6 +77,7 @@ async fn get_json(url: &str) -> Result<Value> {
     serde_json::from_str(&body).with_context(|| format!("parse Yahoo JSON {url}"))
 }
 
+#[allow(dead_code)]
 pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
     fetch_quote_range(symbol, "1y").await
 }
@@ -1000,6 +1001,7 @@ pub async fn fetch_news(symbol: &str) -> Result<Vec<NewsItem>> {
     Ok(items)
 }
 
+#[allow(dead_code)]
 pub async fn fetch_google_news(query: &str) -> Result<Vec<NewsItem>> {
     fetch_google_news_lang(query, true).await
 }

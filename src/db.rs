@@ -4,6 +4,7 @@ use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct FilingBrief {
     pub ticker: String,
     pub market: String,

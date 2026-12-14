@@ -468,6 +468,7 @@ fn render_chat_md(input: &str) -> String {
 }
 
 #[allow(clippy::redundant_locals)]
+#[allow(dead_code)]
 fn page(title: &str, lang: Lang, body: &str) -> String {
     page_with_settings(title, lang, None, body)
 }

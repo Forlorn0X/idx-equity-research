@@ -43,6 +43,7 @@ async fn idx_get(endpoint: &str, params: &[(&str, String)]) -> Result<Value> {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct IdxSnapshot {
     pub pe: Option<f64>,
     pub pbv: Option<f64>,
@@ -90,12 +91,14 @@ pub async fn financial_ratios(ticker: &str, year: i64) -> Result<Option<IdxSnaps
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct IdxIndex {
     pub code: String,
     pub current: Option<f64>,
     pub change_pct: Option<f64>,
 }
 
+#[allow(dead_code)]
 pub async fn index_list() -> Result<Vec<IdxIndex>> {
     let v = idx_get("home/GetIndexList", &[]).await?;
     let arr = v.as_array().cloned().unwrap_or_default();
@@ -263,6 +266,7 @@ pub async fn download_url(url: &str, dest: &std::path::Path) -> Result<()> {
 /// (ihsg.midoriresearch.com, MIT). Runs only if the user installed it:
 ///   idx -o json stocks quote BBCA
 /// Returns raw JSON value or an error explaining how to install.
+#[allow(dead_code)]
 pub async fn midori_quote(ticker: &str) -> Result<Value> {
     let exe = std::env::var("IDX_MIDORI_CLI").unwrap_or_else(|_| "idx".to_string());
     let output = tokio::process::Command::new(&exe)
