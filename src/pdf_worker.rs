@@ -417,7 +417,9 @@ pub async fn extract_pdf_intel(pdf_path: &Path, kind: &str) -> Result<SectionsOu
         .await
         .context("extract-sections worker task panicked")??;
     let text = String::from_utf8_lossy(&stdout).to_string();
-    let start = text.find('{').context("extract-sections produced no JSON")?;
+    let start = text
+        .find('{')
+        .context("extract-sections produced no JSON")?;
     let parsed: SectionsOutput =
         serde_json::from_str(&text[start..]).context("parsing extract-sections JSON")?;
     Ok(parsed)
@@ -492,7 +494,9 @@ pub async fn render_filing_pdf(payload: &serde_json::Value, out_pdf: &Path) -> R
     let res = tokio::task::spawn_blocking(move || run(worker, is_frozen)).await;
     let _ = tokio::fs::remove_file(&json_path).await;
     let _stdout = res.context("render-pdf task panicked")??;
-    let bytes = tokio::fs::read(out_pdf).await.context("reading rendered PDF")?;
+    let bytes = tokio::fs::read(out_pdf)
+        .await
+        .context("reading rendered PDF")?;
     if !bytes.starts_with(b"%PDF") {
         anyhow::bail!("rendered file is not a valid PDF");
     }

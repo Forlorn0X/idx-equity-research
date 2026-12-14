@@ -468,10 +468,11 @@ fn finance_expense_of(s: &FinancialStatement, is_bank: bool) -> Option<f64> {
     }
 }
 fn target_pretax_of(s: &FinancialStatement) -> Option<f64> {
-    s.pretax_income.or_else(|| match (s.net_income, s.tax_expense) {
-        (Some(n), Some(t)) => Some(n + t),
-        _ => s.net_income,
-    })
+    s.pretax_income
+        .or_else(|| match (s.net_income, s.tax_expense) {
+            (Some(n), Some(t)) => Some(n + t),
+            _ => s.net_income,
+        })
 }
 fn target_ebit_of(s: &FinancialStatement, is_bank: bool) -> Option<f64> {
     if let Some(o) = s.operating_income {
@@ -496,7 +497,11 @@ fn opex_split_mn(s: &FinancialStatement, is_bank: bool) -> (Option<f64>, Option<
         Some(ebit) => {
             let gross_opex = gp_mn + other_raw_mn - ebit;
             if gross_opex >= 0.0 {
-                (Some(gross_opex * 0.7), Some(gross_opex * 0.3), Some(other_raw_mn))
+                (
+                    Some(gross_opex * 0.7),
+                    Some(gross_opex * 0.3),
+                    Some(other_raw_mn),
+                )
             } else {
                 // Keep S&D and G&A non-negative; absorb excess into other operating income
                 (Some(0.0), Some(0.0), Some(ebit - gp_mn))
@@ -515,10 +520,11 @@ fn non_op_plug_mn(s: &FinancialStatement, is_bank: bool) -> Option<f64> {
     Some(pt - (ebit_eval + fi - fe))
 }
 fn tax_input_of(s: &FinancialStatement) -> Option<f64> {
-    s.tax_expense.or_else(|| match (target_pretax_of(s), s.net_income) {
-        (Some(p), Some(n)) => Some(p - n),
-        _ => None,
-    })
+    s.tax_expense
+        .or_else(|| match (target_pretax_of(s), s.net_income) {
+            (Some(p), Some(n)) => Some(p - n),
+            _ => None,
+        })
 }
 fn consolidated_ni_of(s: &FinancialStatement) -> Option<f64> {
     match (target_pretax_of(s), tax_input_of(s)) {
@@ -551,7 +557,11 @@ fn model_bridge_eval(ctx: &Ctx) -> (f64, f64, f64, f64, f64, f64, f64, &'static 
         let target = bvps * (roe - g) / (coe - g);
         let eq = target * ctx.shares_mn;
         let ev = eq + nd_mn;
-        let upside = if price > 0.0 { target / price - 1.0 } else { 0.0 };
+        let upside = if price > 0.0 {
+            target / price - 1.0
+        } else {
+            0.0
+        };
         let rec = if upside >= 0.15 {
             "BUY"
         } else if upside <= -0.10 {
@@ -577,7 +587,11 @@ fn model_bridge_eval(ctx: &Ctx) -> (f64, f64, f64, f64, f64, f64, f64, &'static 
         } else {
             0.0
         };
-        let upside = if price > 0.0 { target / price - 1.0 } else { 0.0 };
+        let upside = if price > 0.0 {
+            target / price - 1.0
+        } else {
+            0.0
+        };
         let rec = if upside >= 0.15 {
             "BUY"
         } else if upside <= -0.10 {
@@ -1510,13 +1524,12 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             bear: asm.cost_of_debt,
             fmt: PCT2,
             shock: None,
-            hist: hist3(&|s| match (
-                finance_expense_of(s, ctx.is_bank),
-                s.total_debt,
-            ) {
-                (Some(i), Some(d)) if d > 0.0 => Some(i / d),
-                _ => None,
-            }),
+            hist: hist3(
+                &|s| match (finance_expense_of(s, ctx.is_bank), s.total_debt) {
+                    (Some(i), Some(d)) if d > 0.0 => Some(i / d),
+                    _ => None,
+                },
+            ),
             basis: "Interest expense / total debt",
         },
         Driver {
@@ -1677,13 +1690,7 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         &format!("NCI Dividends ({})", ctx.unit),
         &f_label(),
     )?;
-    wstr(
-        ws,
-        30,
-        0,
-        &format!("Associates ({})", ctx.unit),
-        &f_label(),
-    )?;
+    wstr(ws, 30, 0, &format!("Associates ({})", ctx.unit), &f_label())?;
     wstr(
         ws,
         32,
@@ -1794,7 +1801,13 @@ fn build_assumptions(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     wstr(ws, 47, 0, "Exit EV/EBIT Multiple", &f_label())?;
     wstr(ws, 47, 1, "x", &f_unit())?;
     wnum(ws, 47, 2, ctx.exit_mult, &f_in_cream(MULT))?;
-    wstr(ws, 47, 3, "Terminal EV/EBIT exit multiple (edit freely)", &f_label_grey())?;
+    wstr(
+        ws,
+        47,
+        3,
+        "Terminal EV/EBIT exit multiple (edit freely)",
+        &f_label_grey(),
+    )?;
     wstr(ws, 48, 0, "Perpetuity Growth (memo)", &f_label())?;
     wstr(ws, 48, 1, "%", &f_unit())?;
     wnum(ws, 48, 2, asm.terminal_growth, &f_in_cream(PCT1))?;
@@ -1914,7 +1927,17 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         )?;
     }
     // Row 8 COGS (always positive cost so GP = Rev - COGS)
-    label(ws, 7, if ctx.is_bank { "Interest Expense" } else { "COGS" }, unit, false)?;
+    label(
+        ws,
+        7,
+        if ctx.is_bank {
+            "Interest Expense"
+        } else {
+            "COGS"
+        },
+        unit,
+        false,
+    )?;
     for j in 0..5 {
         let v = st(ctx, ctx.hist_years[j])
             .and_then(cogs_of)
@@ -2320,7 +2343,14 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             }
         };
         let c41 = growth_of(rev_of);
-        let c42 = match (cached_ebit(ctx, c), if c > 2 && c < 7 { cached_ebit(ctx, c - 1) } else { None }) {
+        let c42 = match (
+            cached_ebit(ctx, c),
+            if c > 2 && c < 7 {
+                cached_ebit(ctx, c - 1)
+            } else {
+                None
+            },
+        ) {
             (Some(a), Some(b)) if b != 0.0 => Some(a / b - 1.0),
             _ => None,
         };
@@ -4542,7 +4572,10 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     };
     let blume = asm.beta * 0.67 + 0.33;
     let (rf_50, rf_100) = if ctx.currency == "USD" {
-        ("US 10Y +50 bps".to_string(), "US 10Y / ERP +100 bps".to_string())
+        (
+            "US 10Y +50 bps".to_string(),
+            "US 10Y / ERP +100 bps".to_string(),
+        )
     } else {
         ("SBN +50 bps".to_string(), "SBN / MSCI +100 bps".to_string())
     };
@@ -4640,9 +4673,21 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     };
     let scen_headers = [
         "Scenario Case".to_string(),
-        if ctx.is_bank { "Assumed ROE".to_string() } else { "Sales CAGR".to_string() },
-        if ctx.is_bank { "Cost of Equity".to_string() } else { "Gross Margin".to_string() },
-        if ctx.is_bank { "Justified PBV (x)".to_string() } else { scen_col4_lbl },
+        if ctx.is_bank {
+            "Assumed ROE".to_string()
+        } else {
+            "Sales CAGR".to_string()
+        },
+        if ctx.is_bank {
+            "Cost of Equity".to_string()
+        } else {
+            "Gross Margin".to_string()
+        },
+        if ctx.is_bank {
+            "Justified PBV (x)".to_string()
+        } else {
+            scen_col4_lbl
+        },
         scen_col5_lbl,
         "Upside vs Price".to_string(),
     ];
@@ -4696,7 +4741,13 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     // peers right block rows 40.. (self + peers)
     let self_row = 40u32;
     wstr(ws, self_row, 7, &ctx.ticker, &f_label())?;
-    wform(ws, self_row, 8, &format!("=K21/{bdiv}"), &f_formula_green(MN2))?;
+    wform(
+        ws,
+        self_row,
+        8,
+        &format!("=K21/{bdiv}"),
+        &f_formula_green(MN2),
+    )?;
     wform(ws, self_row, 9, "=J25", &f_formula_green(MULT))?;
     wform(ws, self_row, 10, "=K23", &f_formula_green(MULT))?;
     wform(
@@ -4709,7 +4760,13 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     for (i, p) in ctx.peers.iter().take(4).enumerate() {
         let r = 41 + i as u32;
         wstr(ws, r, 7, &p.ticker, &f_label())?;
-        winput(ws, r, 8, p.market_cap.map(|v| v / ctx.big_div_raw), &f_in_cream(MN2))?;
+        winput(
+            ws,
+            r,
+            8,
+            p.market_cap.map(|v| v / ctx.big_div_raw),
+            &f_in_cream(MN2),
+        )?;
         winput(ws, r, 9, p.pe, &f_in_cream(MULT))?;
         winput(ws, r, 10, p.ev_ebitda, &f_in_cream(MULT))?;
         winput(ws, r, 11, p.net_margin, &f_in_cream(PCT1))?;
@@ -4801,7 +4858,13 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             wnum(ws, r, 5, bvps * pbv_at(0.02), &f_in_cream(&ctx.eps_fmt))?;
             wnum(ws, r, 6, bvps * pbv_mid, &f_in_cream(&ctx.eps_fmt))?;
             wnum(ws, r, 7, bvps * pbv_at(0.04), &f_in_cream(&ctx.eps_fmt))?;
-            wnum(ws, r, 8, net_debt_latest_mn / ctx.big_div_mn, &f_in_cream(MN2))?;
+            wnum(
+                ws,
+                r,
+                8,
+                net_debt_latest_mn / ctx.big_div_mn,
+                &f_in_cream(MN2),
+            )?;
             let excel_r = r + 1;
             wform(
                 ws,
@@ -4828,7 +4891,13 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &format!("=Balance_Sheet!L44/{bdiv}"),
             &f_formula_green(MN2),
         )?;
-        wform(ws, r, 9, "=IFERROR(G54/$C$26-1,0)", &f_formula_green(SIGNEDPCT))?;
+        wform(
+            ws,
+            r,
+            9,
+            "=IFERROR(G54/$C$26-1,0)",
+            &f_formula_green(SIGNEDPCT),
+        )?;
     } else {
         let scen_asm = |dg: f64, dm: f64, dw: f64| -> Assumptions {
             let mut a = asm.clone();
@@ -4880,7 +4949,13 @@ fn build_valuation(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             wnum(ws, r, 5, tgt(m_base - 1.0), &f_in_cream(&ctx.eps_fmt))?;
             wnum(ws, r, 6, tgt(m_base), &f_in_cream(&ctx.eps_fmt))?;
             wnum(ws, r, 7, tgt(m_base + 1.0), &f_in_cream(&ctx.eps_fmt))?;
-            wnum(ws, r, 8, net_debt_latest_mn / ctx.big_div_mn, &f_in_cream(MN2))?;
+            wnum(
+                ws,
+                r,
+                8,
+                net_debt_latest_mn / ctx.big_div_mn,
+                &f_in_cream(MN2),
+            )?;
             let excel_r = r + 1;
             wform(
                 ws,
@@ -5206,14 +5281,7 @@ fn build_dashboard(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             "=Income_Statement!G37",
             "EPS",
         ),
-        (
-            11,
-            &fy1_sales_lbl,
-            &fy1_sales_f,
-            &nd_lbl,
-            &nd_f,
-            MN2,
-        ),
+        (11, &fy1_sales_lbl, &fy1_sales_f, &nd_lbl, &nd_f, MN2),
         (
             12,
             &fy1_ebit_lbl,
@@ -5271,16 +5339,10 @@ fn build_dashboard(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         let (lc, rc): (String, String) = match *r {
             7 => ("Base Case".to_string(), format!("{:.6}", asm_d.wacc)),
             8 => (
-                format!(
-                    "{:.2}",
-                    ctx.valuation.current_price.unwrap_or(0.0)
-                ),
+                format!("{:.2}", ctx.valuation.current_price.unwrap_or(0.0)),
                 format!("{:.6}", base_wacc_d),
             ),
-            9 => (
-                target_cached.clone(),
-                upside_cached.clone(),
-            ),
+            9 => (target_cached.clone(), upside_cached.clone()),
             10 => (
                 rec_cached.to_string(),
                 latest_d
@@ -5534,12 +5596,7 @@ fn build_dashboard(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             wform_hist(ws, r, c, &formula, &f, cached_kpi)?;
         }
     }
-    section_row(
-        ws,
-        36,
-        "3. FULL RESEARCH WORKBOOK NAVIGATION",
-        12,
-    )?;
+    section_row(ws, 36, "3. FULL RESEARCH WORKBOOK NAVIGATION", 12)?;
     let note = base(9.0)
         .set_italic()
         .set_font_color(rgb("595959"))
@@ -5566,11 +5623,19 @@ fn f_wrap() -> Format {
     hair(base(10.0).set_align(XlsxAlign::Left).set_text_wrap())
 }
 fn f_wrap_bold() -> Format {
-    hair(base(10.0).set_bold().set_align(XlsxAlign::Left).set_text_wrap())
+    hair(
+        base(10.0)
+            .set_bold()
+            .set_align(XlsxAlign::Left)
+            .set_text_wrap(),
+    )
 }
 fn f_status_badge(status: &str) -> Format {
     let st = status.to_lowercase();
-    let (fg, bg) = if matches!(st.as_str(), "verified" | "green" | "buy" | "pass" | "ok" | "loaded") {
+    let (fg, bg) = if matches!(
+        st.as_str(),
+        "verified" | "green" | "buy" | "pass" | "ok" | "loaded"
+    ) {
         ("1E6B34", "E2EFDA")
     } else if matches!(st.as_str(), "contradicted" | "red" | "sell" | "fail") {
         ("C00000", "FCE4D6")
@@ -5617,7 +5682,9 @@ fn split_excel_chunks(raw: &str, max_total_chars: usize, chunk_chars: usize) -> 
 }
 
 fn est_wrap_height(text: &str, col_chars: usize) -> f64 {
-    let lines = (text.chars().count() as f64 / col_chars.max(20) as f64).ceil().max(1.0);
+    let lines = (text.chars().count() as f64 / col_chars.max(20) as f64)
+        .ceil()
+        .max(1.0);
     (lines * 14.8 + 8.0).clamp(20.0, 220.0)
 }
 
@@ -5637,13 +5704,22 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     )?;
     let a = ctx.extras.analysis;
     let sector = a.map(|x| x.info.sector.as_str()).unwrap_or("general");
-    let market_s = a.map(|x| x.info.market.as_str()).unwrap_or(if ctx.currency == "USD" { "US" } else { "IDX" });
+    let market_s = a
+        .map(|x| x.info.market.as_str())
+        .unwrap_or(if ctx.currency == "USD" { "US" } else { "IDX" });
     let l1_ok = !ctx.statements.is_empty();
-    let l2_ok = a.map(|x| x.layer2_available).unwrap_or(!ctx.extras.mda_text.is_empty());
-    let l3_ok = a.map(|x| x.layer3_available).unwrap_or(!ctx.extras.esg_text.is_empty());
+    let l2_ok = a
+        .map(|x| x.layer2_available)
+        .unwrap_or(!ctx.extras.mda_text.is_empty());
+    let l3_ok = a
+        .map(|x| x.layer3_available)
+        .unwrap_or(!ctx.extras.esg_text.is_empty());
     title_block(
         ws,
-        &format!("{} ({}) — Executive Research Summary", ctx.company, ctx.ticker),
+        &format!(
+            "{} ({}) — Executive Research Summary",
+            ctx.company, ctx.ticker
+        ),
         &format!(
             "3-Layer Institutional Synthesis ({market_s} · {sector} · {}) · Generated {}",
             ctx.currency,
@@ -5653,7 +5729,12 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     )?;
 
     // Section 1: Company Profile, Technicals & 3-Layer Coverage
-    section_row(ws, 3, "1. COMPANY SNAPSHOT, TECHNICALS & RESEARCH COVERAGE", 6)?;
+    section_row(
+        ws,
+        3,
+        "1. COMPANY SNAPSHOT, TECHNICALS & RESEARCH COVERAGE",
+        6,
+    )?;
     let bu = ctx.big_unit.as_str();
     let bdiv = ctx.big_div_str;
     let tech = a.map(|x| &x.technicals);
@@ -5671,10 +5752,34 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     wstr(ws, 4, 5, "Status & Source", &f_colhead_l())?;
 
     let profile_rows: [(u32, &str, &str, &str); 6] = [
-        (5, "Ticker / Exchange", &format!("{} ({})", ctx.ticker, market_s), "Layer 1 — Financial Statements"),
-        (6, "Sector / Industry", sector, "Layer 2 — Annual Report & MD&A"),
-        (7, "Reporting Currency / Scale", &format!("{} (Statements in {})", ctx.currency, ctx.unit), "Layer 3 — Sustainability & ESG"),
-        (8, "Latest Fiscal Year", &format!("FY{} ({} yrs loaded)", ctx.hist_years[4], ctx.statements.len()), "Model Valuation Method"),
+        (
+            5,
+            "Ticker / Exchange",
+            &format!("{} ({})", ctx.ticker, market_s),
+            "Layer 1 — Financial Statements",
+        ),
+        (
+            6,
+            "Sector / Industry",
+            sector,
+            "Layer 2 — Annual Report & MD&A",
+        ),
+        (
+            7,
+            "Reporting Currency / Scale",
+            &format!("{} (Statements in {})", ctx.currency, ctx.unit),
+            "Layer 3 — Sustainability & ESG",
+        ),
+        (
+            8,
+            "Latest Fiscal Year",
+            &format!(
+                "FY{} ({} yrs loaded)",
+                ctx.hist_years[4],
+                ctx.statements.len()
+            ),
+            "Model Valuation Method",
+        ),
         (9, "Shares Outstanding (mn)", "", "Industry Peer Group"),
         (10, &format!("Market Cap ({bu})"), "", "Technical Signal"),
     ];
@@ -5685,14 +5790,38 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         }
         wstr(ws, r, 4, l3, &f_label())?;
     }
-    wform(ws, 9, 1, "=Assumptions_Drivers!C38", &f_formula_green("#,##0.00"))?;
-    wform(ws, 10, 1, &format!("=Valuation_Sensitivity!J18/{bdiv}"), &f_formula_green(MN2))?;
+    wform(
+        ws,
+        9,
+        1,
+        "=Assumptions_Drivers!C38",
+        &f_formula_green("#,##0.00"),
+    )?;
+    wform(
+        ws,
+        10,
+        1,
+        &format!("=Valuation_Sensitivity!J18/{bdiv}"),
+        &f_formula_green(MN2),
+    )?;
 
     // Cols C-D: Technicals & Consensus
     wstr(ws, 5, 2, "Current Share Price", &f_label())?;
-    wform(ws, 5, 3, "=Assumptions_Drivers!C37", &f_formula_green(&ctx.eps_fmt))?;
+    wform(
+        ws,
+        5,
+        3,
+        "=Assumptions_Drivers!C37",
+        &f_formula_green(&ctx.eps_fmt),
+    )?;
     wstr(ws, 6, 2, "Daily Price Change %", &f_label())?;
-    winput(ws, 6, 3, quote.and_then(|q| q.change_pct), &f_in_hist(SIGNEDPCT))?;
+    winput(
+        ws,
+        6,
+        3,
+        quote.and_then(|q| q.change_pct),
+        &f_in_hist(SIGNEDPCT),
+    )?;
     wstr(ws, 7, 2, "RSI (14-Day)", &f_label())?;
     winput(ws, 7, 3, tech.and_then(|t| t.rsi14), &f_in_hist("0.0"))?;
     wstr(ws, 8, 2, "SMA 20 / SMA 50", &f_label())?;
@@ -5703,21 +5832,101 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     };
     wstr(ws, 8, 3, &sma_s, &f_label())?;
     wstr(ws, 9, 2, "SMA 200", &f_label())?;
-    winput(ws, 9, 3, tech.and_then(|t| t.sma200), &f_in_hist(&ctx.eps_fmt))?;
+    winput(
+        ws,
+        9,
+        3,
+        tech.and_then(|t| t.sma200),
+        &f_in_hist(&ctx.eps_fmt),
+    )?;
     wstr(ws, 10, 2, "Consensus Target (Mean)", &f_label())?;
-    winput(ws, 10, 3, cons.and_then(|c| c.target_mean), &f_in_hist(&ctx.eps_fmt))?;
+    winput(
+        ws,
+        10,
+        3,
+        cons.and_then(|c| c.target_mean),
+        &f_in_hist(&ctx.eps_fmt),
+    )?;
 
     // Col F: Layer statuses
-    let l1_src = latest_hist(ctx).map(|s| s.source.as_str()).unwrap_or("Pending");
-    wstr(ws, 5, 5, &format!("{} — {} statements ({})", if l1_ok { "LOADED" } else { "PENDING" }, ctx.statements.len(), l1_src), &f_status_badge(if l1_ok { "loaded" } else { "pending" }))?;
+    let l1_src = latest_hist(ctx)
+        .map(|s| s.source.as_str())
+        .unwrap_or("Pending");
+    wstr(
+        ws,
+        5,
+        5,
+        &format!(
+            "{} — {} statements ({})",
+            if l1_ok { "LOADED" } else { "PENDING" },
+            ctx.statements.len(),
+            l1_src
+        ),
+        &f_status_badge(if l1_ok { "loaded" } else { "pending" }),
+    )?;
     let claims_cnt = a.map(|x| x.claims.len()).unwrap_or(0);
-    wstr(ws, 6, 5, &format!("{} — {} quantified claims checked · MD&A {} chars", if l2_ok { "LOADED" } else { "PENDING" }, claims_cnt, ctx.extras.mda_text.len()), &f_status_badge(if l2_ok { "loaded" } else { "amber" }))?;
+    wstr(
+        ws,
+        6,
+        5,
+        &format!(
+            "{} — {} quantified claims checked · MD&A {} chars",
+            if l2_ok { "LOADED" } else { "PENDING" },
+            claims_cnt,
+            ctx.extras.mda_text.len()
+        ),
+        &f_status_badge(if l2_ok { "loaded" } else { "amber" }),
+    )?;
     let esg_cnt = a.map(|x| x.esg.len()).unwrap_or(0);
-    wstr(ws, 7, 5, &format!("{} — {} material issues evaluated · ESG {} chars", if l3_ok { "LOADED" } else { "SCREENED" }, esg_cnt, ctx.extras.esg_text.len()), &f_status_badge(if l3_ok { "loaded" } else { "amber" }))?;
-    wstr(ws, 8, 5, if ctx.is_bank { "Justified Price-to-Book (Banks: (ROE - g)/(CoE - g))" } else { "5-Year Unlevered FCFF DCF + Terminal Exit Multiple" }, &f_label())?;
-    let peer_names: String = ctx.peers.iter().map(|p| p.ticker.as_str()).collect::<Vec<_>>().join(", ");
-    wstr(ws, 9, 5, if peer_names.is_empty() { "No peers loaded" } else { &peer_names }, &f_label())?;
-    wstr(ws, 10, 5, tech.map(|t| t.signal.as_str()).filter(|s| !s.is_empty()).unwrap_or("Neutral"), &f_label())?;
+    wstr(
+        ws,
+        7,
+        5,
+        &format!(
+            "{} — {} material issues evaluated · ESG {} chars",
+            if l3_ok { "LOADED" } else { "SCREENED" },
+            esg_cnt,
+            ctx.extras.esg_text.len()
+        ),
+        &f_status_badge(if l3_ok { "loaded" } else { "amber" }),
+    )?;
+    wstr(
+        ws,
+        8,
+        5,
+        if ctx.is_bank {
+            "Justified Price-to-Book (Banks: (ROE - g)/(CoE - g))"
+        } else {
+            "5-Year Unlevered FCFF DCF + Terminal Exit Multiple"
+        },
+        &f_label(),
+    )?;
+    let peer_names: String = ctx
+        .peers
+        .iter()
+        .map(|p| p.ticker.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    wstr(
+        ws,
+        9,
+        5,
+        if peer_names.is_empty() {
+            "No peers loaded"
+        } else {
+            &peer_names
+        },
+        &f_label(),
+    )?;
+    wstr(
+        ws,
+        10,
+        5,
+        tech.map(|t| t.signal.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Neutral"),
+        &f_label(),
+    )?;
 
     // Section 2: Live Valuation Summary (Bear / Base / Bull / Weighted)
     section_row(ws, 12, "2. LIVE VALUATION SUMMARY & SCENARIO VERDICT", 6)?;
@@ -5735,39 +5944,133 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         wstr(ws, 13, c, h, &f_colhead())?;
     }
     wstr(ws, 14, 0, "Current Market Price", &f_label())?;
-    wform(ws, 14, 1, "=Valuation_Sensitivity!C26", &f_formula_green(&ctx.eps_fmt))?;
+    wform(
+        ws,
+        14,
+        1,
+        "=Valuation_Sensitivity!C26",
+        &f_formula_green(&ctx.eps_fmt),
+    )?;
     wnum(ws, 14, 2, 0.0, &f_formula_grey(SIGNEDPCT))?;
     wstr(ws, 14, 3, "Active WACC / CoE", &f_label())?;
-    wform(ws, 14, 4, if ctx.is_bank { "=Assumptions_Drivers!C42" } else { "=Assumptions_Drivers!C47" }, &f_formula_green(PCT2))?;
-    wstr(ws, 14, 5, "Live link to Assumptions_Drivers", &f_label_grey())?;
+    wform(
+        ws,
+        14,
+        4,
+        if ctx.is_bank {
+            "=Assumptions_Drivers!C42"
+        } else {
+            "=Assumptions_Drivers!C47"
+        },
+        &f_formula_green(PCT2),
+    )?;
+    wstr(
+        ws,
+        14,
+        5,
+        "Live link to Assumptions_Drivers",
+        &f_label_grey(),
+    )?;
 
     wstr(ws, 15, 0, "Bear Case Fair Value", &f_label())?;
-    wform(ws, 15, 1, "=Valuation_Sensitivity!E41", &f_formula_green(&ctx.eps_fmt))?;
+    wform(
+        ws,
+        15,
+        1,
+        "=Valuation_Sensitivity!E41",
+        &f_formula_green(&ctx.eps_fmt),
+    )?;
     wform(ws, 15, 2, "=IFERROR(B16/$B$15-1,0)", &f_formula(SIGNEDPCT))?;
     wstr(ws, 15, 3, "Terminal Growth (g)", &f_label())?;
-    wform(ws, 15, 4, "=Assumptions_Drivers!C49", &f_formula_green(PCT1))?;
-    wstr(ws, 15, 5, "Downside stress (growth/margin/rate shock)", &f_label_grey())?;
+    wform(
+        ws,
+        15,
+        4,
+        "=Assumptions_Drivers!C49",
+        &f_formula_green(PCT1),
+    )?;
+    wstr(
+        ws,
+        15,
+        5,
+        "Downside stress (growth/margin/rate shock)",
+        &f_label_grey(),
+    )?;
 
     wstr(ws, 16, 0, "Base Case Fair Value", &f_label_total(true))?;
-    wform(ws, 16, 1, "=Valuation_Sensitivity!C25", &f_total(&ctx.eps_fmt, true))?;
-    wform(ws, 16, 2, "=Valuation_Sensitivity!C27", &f_total(SIGNEDPCT, true))?;
+    wform(
+        ws,
+        16,
+        1,
+        "=Valuation_Sensitivity!C25",
+        &f_total(&ctx.eps_fmt, true),
+    )?;
+    wform(
+        ws,
+        16,
+        2,
+        "=Valuation_Sensitivity!C27",
+        &f_total(SIGNEDPCT, true),
+    )?;
     wstr(ws, 16, 3, "Base Revenue Growth", &f_label())?;
-    wform(ws, 16, 4, "=Assumptions_Drivers!F34", &f_formula_green(PCT1))?;
-    wstr(ws, 16, 5, "Active scenario live model valuation", &f_label_grey())?;
+    wform(
+        ws,
+        16,
+        4,
+        "=Assumptions_Drivers!F34",
+        &f_formula_green(PCT1),
+    )?;
+    wstr(
+        ws,
+        16,
+        5,
+        "Active scenario live model valuation",
+        &f_label_grey(),
+    )?;
 
     wstr(ws, 17, 0, "Bull Case Fair Value", &f_label())?;
-    wform(ws, 17, 1, "=Valuation_Sensitivity!E43", &f_formula_green(&ctx.eps_fmt))?;
+    wform(
+        ws,
+        17,
+        1,
+        "=Valuation_Sensitivity!E43",
+        &f_formula_green(&ctx.eps_fmt),
+    )?;
     wform(ws, 17, 2, "=IFERROR(B18/$B$15-1,0)", &f_formula(SIGNEDPCT))?;
     wstr(ws, 17, 3, "Exit EV/EBIT Multiple", &f_label())?;
-    wform(ws, 17, 4, "=Assumptions_Drivers!C48", &f_formula_green(MULT))?;
+    wform(
+        ws,
+        17,
+        4,
+        "=Assumptions_Drivers!C48",
+        &f_formula_green(MULT),
+    )?;
     wstr(ws, 17, 5, "Upside execution scenario", &f_label_grey())?;
 
-    wstr(ws, 18, 0, "Probability-Weighted Value (25/50/25)", &f_label_total(false))?;
-    wform(ws, 18, 1, "=0.25*B16+0.5*B17+0.25*B18", &f_total(&ctx.eps_fmt, false))?;
+    wstr(
+        ws,
+        18,
+        0,
+        "Probability-Weighted Value (25/50/25)",
+        &f_label_total(false),
+    )?;
+    wform(
+        ws,
+        18,
+        1,
+        "=0.25*B16+0.5*B17+0.25*B18",
+        &f_total(&ctx.eps_fmt, false),
+    )?;
     wform(ws, 18, 2, "=IFERROR(B19/$B$15-1,0)", &f_formula(SIGNEDPCT))?;
     wstr(ws, 18, 3, "Margin of Safety (20% Disc)", &f_label())?;
     wform(ws, 18, 4, "=B17*0.8", &f_formula(&ctx.eps_fmt))?;
-    wstr(ws, 18, 5, "Suggested entry discipline at 20% discount to Base", &f_label_grey())?;
+    wstr(
+        ws,
+        18,
+        5,
+        "Suggested entry discipline at 20% discount to Base",
+        &f_label_grey(),
+    )?;
 
     wstr(ws, 19, 0, "Model Recommendation", &f_label_total(false))?;
     wform(ws, 19, 1, "=Valuation_Sensitivity!C28", &f_amber_black("@"))?;
@@ -5783,7 +6086,12 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     ws.set_row_height(19, est_wrap_height(verdict_s, 50))?;
 
     // Section 3: 3-Layer Narrative Synthesis
-    section_row(ws, 21, "3. THREE-LAYER RESEARCH SYNTHESIS (FINANCIALS + ANNUAL REPORT + ESG)", 6)?;
+    section_row(
+        ws,
+        21,
+        "3. THREE-LAYER RESEARCH SYNTHESIS (FINANCIALS + ANNUAL REPORT + ESG)",
+        6,
+    )?;
     let latest_s = latest_hist(ctx);
     let first_s = ctx.statements.first();
     let rev_cagr = match (
@@ -5812,10 +6120,18 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     );
     let l2_synth = if let Some(an) = a {
         let ver = an.claims.iter().filter(|c| c.status == "verified").count();
-        let con = an.claims.iter().filter(|c| c.status == "contradicted").count();
+        let con = an
+            .claims
+            .iter()
+            .filter(|c| c.status == "contradicted")
+            .count();
         let unv = an.claims.len().saturating_sub(ver + con);
         if an.layer2_available {
-            let lead = an.claims.first().map(|c| c.claim.chars().take(160).collect::<String>()).unwrap_or_default();
+            let lead = an
+                .claims
+                .first()
+                .map(|c| c.claim.chars().take(160).collect::<String>())
+                .unwrap_or_default();
             format!("Annual report / 10-K loaded (MD&A {} chars, Risk Factors {} chars). Audited {} quantified management claims: {} verified, {} contradicted, {} requiring footnote check.{}", ctx.extras.mda_text.len(), ctx.extras.risk_text.len(), an.claims.len(), ver, con, unv, if lead.is_empty() { String::new() } else { format!(" Top claim: \"{}\"", lead) })
         } else {
             "Layer 2 Annual Report / 10-K not loaded yet. Use Auto-download or upload the Annual Report PDF to verify management claims against audited statements.".to_string()
@@ -5842,8 +6158,48 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     {
         let r = 22 + idx as u32;
         wstr(ws, r, 0, lbl, &f_wrap_bold())?;
-        wstr(ws, r, 1, if idx == 0 { "Audited Statements" } else if idx == 1 { "MD&A & Claims" } else { "Materiality Screen" }, &f_label_grey())?;
-        wstr(ws, r, 2, if idx == 0 { if l1_ok { "COMPLETE" } else { "PENDING" } } else if idx == 1 { if l2_ok { "COMPLETE" } else { "PENDING" } } else if l3_ok { "COMPLETE" } else { "SCREENED" }, &f_status_badge(if (idx == 0 && l1_ok) || (idx == 1 && l2_ok) || (idx == 2 && l3_ok) { "loaded" } else { "amber" }))?;
+        wstr(
+            ws,
+            r,
+            1,
+            if idx == 0 {
+                "Audited Statements"
+            } else if idx == 1 {
+                "MD&A & Claims"
+            } else {
+                "Materiality Screen"
+            },
+            &f_label_grey(),
+        )?;
+        wstr(
+            ws,
+            r,
+            2,
+            if idx == 0 {
+                if l1_ok {
+                    "COMPLETE"
+                } else {
+                    "PENDING"
+                }
+            } else if idx == 1 {
+                if l2_ok {
+                    "COMPLETE"
+                } else {
+                    "PENDING"
+                }
+            } else if l3_ok {
+                "COMPLETE"
+            } else {
+                "SCREENED"
+            },
+            &f_status_badge(
+                if (idx == 0 && l1_ok) || (idx == 1 && l2_ok) || (idx == 2 && l3_ok) {
+                    "loaded"
+                } else {
+                    "amber"
+                },
+            ),
+        )?;
         wblank(ws, r, 3, &f_label())?;
         wblank(ws, r, 4, &f_label())?;
         wstr(ws, r, 5, txt, &f_wrap())?;
@@ -5851,19 +6207,36 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     }
 
     // Section 4: Financial Quality Flags & Normalization Notes
-    section_row(ws, 26, "4. AUTOMATED FINANCIAL QUALITY FLAGS & NORMALIZATION NOTES", 6)?;
+    section_row(
+        ws,
+        26,
+        "4. AUTOMATED FINANCIAL QUALITY FLAGS & NORMALIZATION NOTES",
+        6,
+    )?;
     for c in 0..6u16 {
         wblank(ws, 27, c, &f_colhead())?;
     }
     wstr(ws, 27, 0, "Category / Code", &f_colhead_l())?;
     wstr(ws, 27, 1, "Severity", &f_colhead())?;
     wstr(ws, 27, 2, "Scope", &f_colhead())?;
-    wstr(ws, 27, 5, "Diagnostic Finding / Normalization Detail", &f_colhead_l())?;
+    wstr(
+        ws,
+        27,
+        5,
+        "Diagnostic Finding / Normalization Detail",
+        &f_colhead_l(),
+    )?;
     let mut row = 28u32;
     if let Some(an) = a {
         for fl in &an.flags {
             wstr(ws, row, 0, &fl.code, &f_wrap_bold())?;
-            wstr(ws, row, 1, &fl.severity.to_uppercase(), &f_status_badge(&fl.severity))?;
+            wstr(
+                ws,
+                row,
+                1,
+                &fl.severity.to_uppercase(),
+                &f_status_badge(&fl.severity),
+            )?;
             wstr(ws, row, 2, "Financial Flag", &f_unit())?;
             wstr(ws, row, 5, &fl.message_en, &f_wrap())?;
             ws.set_row_height(row, est_wrap_height(&fl.message_en, 50))?;
@@ -5879,7 +6252,13 @@ fn build_executive_summary(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         }
     }
     if row == 28 {
-        wstr(ws, row, 0, "No red/amber quality flags triggered.", &f_label_grey())?;
+        wstr(
+            ws,
+            row,
+            0,
+            "No red/amber quality flags triggered.",
+            &f_label_grey(),
+        )?;
         wstr(ws, row, 1, "CLEAN", &f_status_badge("green"))?;
     }
     Ok(())
@@ -5907,20 +6286,34 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     )?;
     title_block(
         ws,
-        &format!("{} ({}) — Historical Ratios, DuPont ROE & Industry Peer Comps", ctx.company, ctx.ticker),
+        &format!(
+            "{} ({}) — Historical Ratios, DuPont ROE & Industry Peer Comps",
+            ctx.company, ctx.ticker
+        ),
         "All 5-year ratios and peer benchmark medians/premiums are live Excel formulas",
         12,
     )?;
 
     // Section 1: 5-Year Historical Ratios & DuPont ROE
-    section_row(ws, 3, "1. FIVE-YEAR HISTORICAL RATIOS & 3-FACTOR DUPONT ROE (LIVE FORMULAS)", 12)?;
+    section_row(
+        ws,
+        3,
+        "1. FIVE-YEAR HISTORICAL RATIOS & 3-FACTOR DUPONT ROE (LIVE FORMULAS)",
+        12,
+    )?;
     for c in 0..12u16 {
         wblank(ws, 4, c, &f_colhead())?;
     }
     wstr(ws, 4, 0, "Financial Ratio", &f_colhead_l())?;
     wstr(ws, 4, 1, "Unit", &f_colhead())?;
     for j in 0..5 {
-        wstr(ws, 4, 2 + j as u16, &format!("{}A", ctx.hist_years[j]), &f_colhead())?;
+        wstr(
+            ws,
+            4,
+            2 + j as u16,
+            &format!("{}A", ctx.hist_years[j]),
+            &f_colhead(),
+        )?;
     }
     wstr(ws, 4, 7, "5Y Average", &f_colhead())?;
     wstr(ws, 4, 8, "Latest vs Avg", &f_colhead())?;
@@ -5935,29 +6328,169 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         formula_fn: fn(&str) -> String,
     }
     let ratio_rows: [RatioSpec; 20] = [
-        RatioSpec { name: "Gross Profit Margin", unit: "%", fmt: PCT1, cat: "Profitability", bold: false, formula_fn: |l| format!("=Income_Statement!{l}10") },
-        RatioSpec { name: "Operating Margin (EBIT)", unit: "%", fmt: PCT1, cat: "Profitability", bold: false, formula_fn: |l| format!("=Income_Statement!{l}17") },
-        RatioSpec { name: "EBITDA Margin", unit: "%", fmt: PCT1, cat: "Profitability", bold: false, formula_fn: |l| format!("=Income_Statement!{l}21") },
-        RatioSpec { name: "Net Profit Margin", unit: "%", fmt: PCT1, cat: "Profitability", bold: true, formula_fn: |l| format!("=Income_Statement!{l}31") },
-        RatioSpec { name: "Effective Tax Rate", unit: "%", fmt: PCT1, cat: "Profitability", bold: false, formula_fn: |l| format!("=Income_Statement!{l}29") },
+        RatioSpec {
+            name: "Gross Profit Margin",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Profitability",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}10"),
+        },
+        RatioSpec {
+            name: "Operating Margin (EBIT)",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Profitability",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}17"),
+        },
+        RatioSpec {
+            name: "EBITDA Margin",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Profitability",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}21"),
+        },
+        RatioSpec {
+            name: "Net Profit Margin",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Profitability",
+            bold: true,
+            formula_fn: |l| format!("=Income_Statement!{l}31"),
+        },
+        RatioSpec {
+            name: "Effective Tax Rate",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Profitability",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}29"),
+        },
         // DuPont 3-factor decomposition (excel rows 11..15)
-        RatioSpec { name: "DuPont: Net Margin", unit: "%", fmt: PCT1, cat: "DuPont ROE", bold: false, formula_fn: |l| format!("=Income_Statement!{l}31") },
-        RatioSpec { name: "DuPont: Asset Turnover", unit: "x", fmt: MULT, cat: "DuPont ROE", bold: false, formula_fn: |l| format!("=Income_Statement!{l}47") },
-        RatioSpec { name: "DuPont: Equity Multiplier", unit: "x", fmt: MULT, cat: "DuPont ROE", bold: false, formula_fn: |l| format!("=Income_Statement!{l}48") },
-        RatioSpec { name: "DuPont Implied ROE (NM x AT x EM)", unit: "%", fmt: PCT1, cat: "DuPont ROE", bold: true, formula_fn: |l| format!("={l}11*{l}12*{l}13") },
-        RatioSpec { name: "Reported ROE (Avg Equity)", unit: "%", fmt: PCT1, cat: "Returns", bold: true, formula_fn: |l| format!("=Income_Statement!{l}45") },
-        RatioSpec { name: "Return on Assets (ROA)", unit: "%", fmt: PCT1, cat: "Returns", bold: false, formula_fn: |l| format!("=IFERROR(Income_Statement!{l}30/Balance_Sheet!{l}20,0)") },
-        RatioSpec { name: "Return on Invested Capital (ROIC)", unit: "%", fmt: PCT1, cat: "Returns", bold: false, formula_fn: |l| format!("=Income_Statement!{l}46") },
+        RatioSpec {
+            name: "DuPont: Net Margin",
+            unit: "%",
+            fmt: PCT1,
+            cat: "DuPont ROE",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}31"),
+        },
+        RatioSpec {
+            name: "DuPont: Asset Turnover",
+            unit: "x",
+            fmt: MULT,
+            cat: "DuPont ROE",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}47"),
+        },
+        RatioSpec {
+            name: "DuPont: Equity Multiplier",
+            unit: "x",
+            fmt: MULT,
+            cat: "DuPont ROE",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}48"),
+        },
+        RatioSpec {
+            name: "DuPont Implied ROE (NM x AT x EM)",
+            unit: "%",
+            fmt: PCT1,
+            cat: "DuPont ROE",
+            bold: true,
+            formula_fn: |l| format!("={l}11*{l}12*{l}13"),
+        },
+        RatioSpec {
+            name: "Reported ROE (Avg Equity)",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Returns",
+            bold: true,
+            formula_fn: |l| format!("=Income_Statement!{l}45"),
+        },
+        RatioSpec {
+            name: "Return on Assets (ROA)",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Returns",
+            bold: false,
+            formula_fn: |l| format!("=IFERROR(Income_Statement!{l}30/Balance_Sheet!{l}20,0)"),
+        },
+        RatioSpec {
+            name: "Return on Invested Capital (ROIC)",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Returns",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}46"),
+        },
         // Liquidity & Solvency
-        RatioSpec { name: "Current Ratio", unit: "x", fmt: MULT, cat: "Liquidity", bold: false, formula_fn: |l| format!("=Balance_Sheet!{l}46") },
-        RatioSpec { name: "Debt / Equity", unit: "x", fmt: MULT, cat: "Leverage", bold: false, formula_fn: |l| format!("=Balance_Sheet!{l}47") },
-        RatioSpec { name: "Debt / Total Assets", unit: "%", fmt: PCT1, cat: "Leverage", bold: false, formula_fn: |l| format!("=IFERROR(Balance_Sheet!{l}43/Balance_Sheet!{l}20,0)") },
-        RatioSpec { name: "Net Debt / EBITDA", unit: "x", fmt: MULT, cat: "Leverage", bold: false, formula_fn: |l| format!("=Balance_Sheet!{l}48") },
-        RatioSpec { name: "EBIT Interest Coverage", unit: "x", fmt: MULT, cat: "Coverage", bold: false, formula_fn: |l| format!("=Debt_Equity_Financing!{l}29") },
+        RatioSpec {
+            name: "Current Ratio",
+            unit: "x",
+            fmt: MULT,
+            cat: "Liquidity",
+            bold: false,
+            formula_fn: |l| format!("=Balance_Sheet!{l}46"),
+        },
+        RatioSpec {
+            name: "Debt / Equity",
+            unit: "x",
+            fmt: MULT,
+            cat: "Leverage",
+            bold: false,
+            formula_fn: |l| format!("=Balance_Sheet!{l}47"),
+        },
+        RatioSpec {
+            name: "Debt / Total Assets",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Leverage",
+            bold: false,
+            formula_fn: |l| format!("=IFERROR(Balance_Sheet!{l}43/Balance_Sheet!{l}20,0)"),
+        },
+        RatioSpec {
+            name: "Net Debt / EBITDA",
+            unit: "x",
+            fmt: MULT,
+            cat: "Leverage",
+            bold: false,
+            formula_fn: |l| format!("=Balance_Sheet!{l}48"),
+        },
+        RatioSpec {
+            name: "EBIT Interest Coverage",
+            unit: "x",
+            fmt: MULT,
+            cat: "Coverage",
+            bold: false,
+            formula_fn: |l| format!("=Debt_Equity_Financing!{l}29"),
+        },
         // Cash Conversion & Growth
-        RatioSpec { name: "Free Cash Flow Margin", unit: "%", fmt: PCT1, cat: "Cash Quality", bold: false, formula_fn: |l| format!("=Cash_Flow!{l}37") },
-        RatioSpec { name: "CFO / Net Income (Cash Conversion)", unit: "x", fmt: MULT, cat: "Cash Quality", bold: false, formula_fn: |l| format!("=IFERROR(Cash_Flow!{l}14/Income_Statement!{l}30,0)") },
-        RatioSpec { name: "Revenue Growth (YoY)", unit: "%", fmt: PCT1, cat: "Growth", bold: false, formula_fn: |l| format!("=Income_Statement!{l}42") },
+        RatioSpec {
+            name: "Free Cash Flow Margin",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Cash Quality",
+            bold: false,
+            formula_fn: |l| format!("=Cash_Flow!{l}37"),
+        },
+        RatioSpec {
+            name: "CFO / Net Income (Cash Conversion)",
+            unit: "x",
+            fmt: MULT,
+            cat: "Cash Quality",
+            bold: false,
+            formula_fn: |l| format!("=IFERROR(Cash_Flow!{l}14/Income_Statement!{l}30,0)"),
+        },
+        RatioSpec {
+            name: "Revenue Growth (YoY)",
+            unit: "%",
+            fmt: PCT1,
+            cat: "Growth",
+            bold: false,
+            formula_fn: |l| format!("=Income_Statement!{l}42"),
+        },
     ];
     for (idx, spec) in ratio_rows.iter().enumerate() {
         let r = 5 + idx as u32; // Excel rows 6..25
@@ -5976,15 +6509,32 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             let l = col_l(c);
             wform(ws, r, c, &(spec.formula_fn)(l), &fmt_cell)?;
         }
-        wform(ws, r, 7, &format!("=IFERROR(AVERAGE(C{er}:G{er}),0)"), &f_formula(spec.fmt))?;
+        wform(
+            ws,
+            r,
+            7,
+            &format!("=IFERROR(AVERAGE(C{er}:G{er}),0)"),
+            &f_formula(spec.fmt),
+        )?;
         let diff_fmt = if spec.fmt == PCT1 { SIGNEDPCT } else { MN2 };
-        wform(ws, r, 8, &format!("=IFERROR(G{er}-H{er},0)"), &f_formula_grey(diff_fmt))?;
+        wform(
+            ws,
+            r,
+            8,
+            &format!("=IFERROR(G{er}-H{er},0)"),
+            &f_formula_grey(diff_fmt),
+        )?;
         wstr(ws, r, 9, spec.cat, &f_label_grey())?;
     }
 
     // Section 2: Full Industry Peer Comparables Matrix
     let p_sec = 27u32;
-    section_row(ws, p_sec, "2. INDUSTRY PEER COMPARABLES MATRIX (LIVE BENCHMARKS & RELATIVE VALUATION)", 12)?;
+    section_row(
+        ws,
+        p_sec,
+        "2. INDUSTRY PEER COMPARABLES MATRIX (LIVE BENCHMARKS & RELATIVE VALUATION)",
+        12,
+    )?;
     let bu = ctx.big_unit.as_str();
     let bdiv = ctx.big_div_str;
     let mcap_hdr = format!("MCap ({bu})");
@@ -6012,16 +6562,76 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     let quote = ctx.extras.analysis.and_then(|x| x.quote.as_ref());
     wstr(ws, subj_r, 0, &ctx.ticker, &f_label_total(false))?;
     wstr(ws, subj_r, 1, &ctx.company, &f_label_total(false))?;
-    wform(ws, subj_r, 2, "=Assumptions_Drivers!C37", &f_total(&ctx.eps_fmt, false))?;
-    winput(ws, subj_r, 3, quote.and_then(|q| q.change_pct), &f_in_hist(SIGNEDPCT))?;
-    wform(ws, subj_r, 4, &format!("=Valuation_Sensitivity!J18/{bdiv}"), &f_total(MN2, false))?;
-    wform(ws, subj_r, 5, "=Valuation_Sensitivity!J25", &f_total(MULT, false))?;
-    wform(ws, subj_r, 6, "=IFERROR(Assumptions_Drivers!C37/(Balance_Sheet!G36/Assumptions_Drivers!C38),0)", &f_total(MULT, false))?;
-    wform(ws, subj_r, 7, "=Valuation_Sensitivity!K23", &f_total(MULT, false))?;
-    wform(ws, subj_r, 8, "=Valuation_Sensitivity!K27", &f_total(PCT1, false))?;
-    wform(ws, subj_r, 9, "=Income_Statement!G45", &f_total(PCT1, false))?;
-    wform(ws, subj_r, 10, "=Income_Statement!G31", &f_total(PCT1, false))?;
-    wform(ws, subj_r, 11, "=Income_Statement!G42", &f_total(PCT1, false))?;
+    wform(
+        ws,
+        subj_r,
+        2,
+        "=Assumptions_Drivers!C37",
+        &f_total(&ctx.eps_fmt, false),
+    )?;
+    winput(
+        ws,
+        subj_r,
+        3,
+        quote.and_then(|q| q.change_pct),
+        &f_in_hist(SIGNEDPCT),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        4,
+        &format!("=Valuation_Sensitivity!J18/{bdiv}"),
+        &f_total(MN2, false),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        5,
+        "=Valuation_Sensitivity!J25",
+        &f_total(MULT, false),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        6,
+        "=IFERROR(Assumptions_Drivers!C37/(Balance_Sheet!G36/Assumptions_Drivers!C38),0)",
+        &f_total(MULT, false),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        7,
+        "=Valuation_Sensitivity!K23",
+        &f_total(MULT, false),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        8,
+        "=Valuation_Sensitivity!K27",
+        &f_total(PCT1, false),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        9,
+        "=Income_Statement!G45",
+        &f_total(PCT1, false),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        10,
+        "=Income_Statement!G31",
+        &f_total(PCT1, false),
+    )?;
+    wform(
+        ws,
+        subj_r,
+        11,
+        "=Income_Statement!G42",
+        &f_total(PCT1, false),
+    )?;
     let _ = cons;
 
     let peer_start_r = subj_r + 1; // 0-indexed 30 = Excel row 31
@@ -6032,7 +6642,13 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         wstr(ws, r, 1, &p.name, &f_label())?;
         winput(ws, r, 2, p.price, &f_in_cream(&ctx.eps_fmt))?;
         winput(ws, r, 3, p.change_pct, &f_in_cream(SIGNEDPCT))?;
-        winput(ws, r, 4, p.market_cap.map(|v| v / ctx.big_div_raw), &f_in_cream(MN2))?;
+        winput(
+            ws,
+            r,
+            4,
+            p.market_cap.map(|v| v / ctx.big_div_raw),
+            &f_in_cream(MN2),
+        )?;
         winput(ws, r, 5, p.pe, &f_in_cream(MULT))?;
         winput(ws, r, 6, p.pbv, &f_in_cream(MULT))?;
         winput(ws, r, 7, p.ev_ebitda, &f_in_cream(MULT))?;
@@ -6072,12 +6688,36 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     ];
     for (c, fmt, is_rel_ratio) in col_fmts {
         let l = col_l(c);
-        wform(ws, med_r, c, &format!("=IFERROR(MEDIAN({l}{peer_start_er}:{l}{peer_end_er}),0)"), &f_total(fmt, false))?;
-        wform(ws, avg_r, c, &format!("=IFERROR(AVERAGE({l}{peer_start_er}:{l}{peer_end_er}),0)"), &f_formula_grey(fmt))?;
+        wform(
+            ws,
+            med_r,
+            c,
+            &format!("=IFERROR(MEDIAN({l}{peer_start_er}:{l}{peer_end_er}),0)"),
+            &f_total(fmt, false),
+        )?;
+        wform(
+            ws,
+            avg_r,
+            c,
+            &format!("=IFERROR(AVERAGE({l}{peer_start_er}:{l}{peer_end_er}),0)"),
+            &f_formula_grey(fmt),
+        )?;
         if is_rel_ratio {
-            wform(ws, rel_r, c, &format!("=IFERROR({l}{subj_er}/{l}{med_er}-1,0)"), &f_total(SIGNEDPCT, true))?;
+            wform(
+                ws,
+                rel_r,
+                c,
+                &format!("=IFERROR({l}{subj_er}/{l}{med_er}-1,0)"),
+                &f_total(SIGNEDPCT, true),
+            )?;
         } else {
-            wform(ws, rel_r, c, &format!("=IFERROR({l}{subj_er}-{l}{med_er},0)"), &f_total(SIGNEDPCT, true))?;
+            wform(
+                ws,
+                rel_r,
+                c,
+                &format!("=IFERROR({l}{subj_er}-{l}{med_er},0)"),
+                &f_total(SIGNEDPCT, true),
+            )?;
         }
     }
     Ok(())
@@ -6088,13 +6728,7 @@ fn build_annual_mda(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     setup(
         ws,
         "Annual_Report_MDA",
-        &[
-            (0, 14.0),
-            (1, 16.0),
-            (2, 22.0),
-            (3, 56.0),
-            (4, 42.0),
-        ],
+        &[(0, 14.0), (1, 16.0), (2, 22.0), (3, 56.0), (4, 42.0)],
     )?;
     title_block(
         ws,
@@ -6103,7 +6737,11 @@ fn build_annual_mda(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         5,
     )?;
 
-    let claims = ctx.extras.analysis.map(|x| x.claims.as_slice()).unwrap_or(&[]);
+    let claims = ctx
+        .extras
+        .analysis
+        .map(|x| x.claims.as_slice())
+        .unwrap_or(&[]);
     section_row(ws, 3, "1. MANAGEMENT CLAIMS VERIFICATION SCORECARD", 5)?;
     let last_claim_er = 10 + claims.len().max(1) as u32;
     wstr(ws, 4, 0, "Total Claims", &f_colhead())?;
@@ -6112,9 +6750,27 @@ fn build_annual_mda(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     wstr(ws, 4, 3, "Unverified / Needs Footnote Check", &f_colhead())?;
     wstr(ws, 4, 4, "Loaded Narrative Size", &f_colhead())?;
     wform(ws, 5, 0, "=SUM(B6:D6)", &f_total("#,##0", false))?;
-    wform(ws, 5, 1, &format!("=COUNTIF(B11:B{last_claim_er},\"VERIFIED\")"), &f_status_badge("verified"))?;
-    wform(ws, 5, 2, &format!("=COUNTIF(B11:B{last_claim_er},\"CONTRADICTED\")"), &f_status_badge("contradicted"))?;
-    wform(ws, 5, 3, &format!("=COUNTIF(B11:B{last_claim_er},\"UNVERIFIED\")"), &f_status_badge("unverified"))?;
+    wform(
+        ws,
+        5,
+        1,
+        &format!("=COUNTIF(B11:B{last_claim_er},\"VERIFIED\")"),
+        &f_status_badge("verified"),
+    )?;
+    wform(
+        ws,
+        5,
+        2,
+        &format!("=COUNTIF(B11:B{last_claim_er},\"CONTRADICTED\")"),
+        &f_status_badge("contradicted"),
+    )?;
+    wform(
+        ws,
+        5,
+        3,
+        &format!("=COUNTIF(B11:B{last_claim_er},\"UNVERIFIED\")"),
+        &f_status_badge("unverified"),
+    )?;
     wstr(
         ws,
         5,
@@ -6127,7 +6783,12 @@ fn build_annual_mda(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         &f_label(),
     )?;
 
-    section_row(ws, 8, "2. QUANTIFIED MANAGEMENT CLAIMS VS. AUDITED FINANCIALS", 5)?;
+    section_row(
+        ws,
+        8,
+        "2. QUANTIFIED MANAGEMENT CLAIMS VS. AUDITED FINANCIALS",
+        5,
+    )?;
     for (c, h) in [
         (0u16, "Claim #"),
         (1, "Audit Status"),
@@ -6143,13 +6804,25 @@ fn build_annual_mda(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         wstr(ws, row, 1, "N/A", &f_status_badge("grey"))?;
         wstr(ws, row, 2, "Layer 2", &f_label_grey())?;
         wstr(ws, row, 3, "No quantified management claims detected yet. Run Auto-download or upload the Annual Report PDF.", &f_wrap())?;
-        wstr(ws, row, 4, "MD&A narrative excerpts appear below when loaded.", &f_wrap())?;
+        wstr(
+            ws,
+            row,
+            4,
+            "MD&A narrative excerpts appear below when loaded.",
+            &f_wrap(),
+        )?;
         ws.set_row_height(row, 32.0)?;
         row += 1;
     } else {
         for (i, c) in claims.iter().enumerate() {
             wstr(ws, row, 0, &format!("#{}", i + 1), &f_unit())?;
-            wstr(ws, row, 1, &c.status.to_uppercase(), &f_status_badge(&c.status))?;
+            wstr(
+                ws,
+                row,
+                1,
+                &c.status.to_uppercase(),
+                &f_status_badge(&c.status),
+            )?;
             wstr(ws, row, 2, &c.source_ref, &f_wrap())?;
             wstr(ws, row, 3, &c.claim, &f_wrap())?;
             wstr(ws, row, 4, &c.note, &f_wrap())?;
@@ -6161,12 +6834,23 @@ fn build_annual_mda(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
 
     // Section 3: MD&A Excerpts
     row += 1;
-    section_row(ws, row, "3. MANAGEMENT'S DISCUSSION & ANALYSIS (MD&A) — EXTRACTED EXCERPTS", 5)?;
+    section_row(
+        ws,
+        row,
+        "3. MANAGEMENT'S DISCUSSION & ANALYSIS (MD&A) — EXTRACTED EXCERPTS",
+        5,
+    )?;
     row += 1;
     let mda_chunks = split_excel_chunks(ctx.extras.mda_text, 15000, 520);
     if mda_chunks.is_empty() {
         wstr(ws, row, 0, "Pending", &f_status_badge("amber"))?;
-        wstr(ws, row, 3, "No MD&A text cached yet. Auto-download filings or upload the Annual Report PDF.", &f_wrap())?;
+        wstr(
+            ws,
+            row,
+            3,
+            "No MD&A text cached yet. Auto-download filings or upload the Annual Report PDF.",
+            &f_wrap(),
+        )?;
         ws.set_row_height(row, 26.0)?;
         row += 1;
     } else {
@@ -6180,7 +6864,12 @@ fn build_annual_mda(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
 
     // Section 4: Risk Factors
     row += 1;
-    section_row(ws, row, "4. RISK FACTORS (ITEM 1A / ANNUAL REPORT) — EXTRACTED EXCERPTS", 5)?;
+    section_row(
+        ws,
+        row,
+        "4. RISK FACTORS (ITEM 1A / ANNUAL REPORT) — EXTRACTED EXCERPTS",
+        5,
+    )?;
     row += 1;
     let risk_chunks = split_excel_chunks(ctx.extras.risk_text, 12000, 520);
     if risk_chunks.is_empty() {
@@ -6220,8 +6909,17 @@ fn build_esg_sustainability(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     )?;
 
     let esg = ctx.extras.analysis.map(|x| x.esg.as_slice()).unwrap_or(&[]);
-    let news = ctx.extras.analysis.map(|x| x.news.as_slice()).unwrap_or(&[]);
-    section_row(ws, 3, "1. MATERIAL ESG TRAFFIC-LIGHT SCORECARD (LIVE COUNTIF)", 6)?;
+    let news = ctx
+        .extras
+        .analysis
+        .map(|x| x.news.as_slice())
+        .unwrap_or(&[]);
+    section_row(
+        ws,
+        3,
+        "1. MATERIAL ESG TRAFFIC-LIGHT SCORECARD (LIVE COUNTIF)",
+        6,
+    )?;
     let last_esg_er = 10 + esg.len().max(1) as u32;
     for (c, h) in [
         (0u16, "Total Issues"),
@@ -6234,13 +6932,51 @@ fn build_esg_sustainability(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         wstr(ws, 4, c, h, &f_colhead())?;
     }
     wform(ws, 5, 0, "=SUM(B6:E6)", &f_total("#,##0", false))?;
-    wform(ws, 5, 1, &format!("=COUNTIF(B11:B{last_esg_er},\"RED\")"), &f_status_badge("red"))?;
-    wform(ws, 5, 2, &format!("=COUNTIF(B11:B{last_esg_er},\"AMBER\")"), &f_status_badge("amber"))?;
-    wform(ws, 5, 3, &format!("=COUNTIF(B11:B{last_esg_er},\"GREEN\")"), &f_status_badge("green"))?;
-    wform(ws, 5, 4, &format!("=COUNTIF(B11:B{last_esg_er},\"GREY\")"), &f_status_badge("grey"))?;
-    wstr(ws, 5, 5, &format!("{} characters extracted from sustainability report", ctx.extras.esg_text.len()), &f_label())?;
+    wform(
+        ws,
+        5,
+        1,
+        &format!("=COUNTIF(B11:B{last_esg_er},\"RED\")"),
+        &f_status_badge("red"),
+    )?;
+    wform(
+        ws,
+        5,
+        2,
+        &format!("=COUNTIF(B11:B{last_esg_er},\"AMBER\")"),
+        &f_status_badge("amber"),
+    )?;
+    wform(
+        ws,
+        5,
+        3,
+        &format!("=COUNTIF(B11:B{last_esg_er},\"GREEN\")"),
+        &f_status_badge("green"),
+    )?;
+    wform(
+        ws,
+        5,
+        4,
+        &format!("=COUNTIF(B11:B{last_esg_er},\"GREY\")"),
+        &f_status_badge("grey"),
+    )?;
+    wstr(
+        ws,
+        5,
+        5,
+        &format!(
+            "{} characters extracted from sustainability report",
+            ctx.extras.esg_text.len()
+        ),
+        &f_label(),
+    )?;
 
-    section_row(ws, 8, "2. MATERIAL ESG RISK MATRIX & VALUATION TRANSMISSION CHANNELS", 6)?;
+    section_row(
+        ws,
+        8,
+        "2. MATERIAL ESG RISK MATRIX & VALUATION TRANSMISSION CHANNELS",
+        6,
+    )?;
     for (c, h) in [
         (0u16, "Pillar"),
         (1, "Traffic Light"),
@@ -6256,7 +6992,13 @@ fn build_esg_sustainability(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         wstr(ws, row, 0, "ESG", &f_unit())?;
         wstr(ws, row, 1, "PENDING", &f_status_badge("amber"))?;
         wstr(ws, row, 2, "Medium", &f_unit())?;
-        wstr(ws, row, 3, "No sustainability report analyzed yet", &f_wrap())?;
+        wstr(
+            ws,
+            row,
+            3,
+            "No sustainability report analyzed yet",
+            &f_wrap(),
+        )?;
         wstr(ws, row, 4, "Upload Sustainability Report PDF or run Auto-download to evaluate ESG risk transmission.", &f_wrap())?;
         wstr(ws, row, 5, "Pending disclosure", &f_wrap())?;
         ws.set_row_height(row, 30.0)?;
@@ -6264,7 +7006,13 @@ fn build_esg_sustainability(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     } else {
         for e in esg {
             wstr(ws, row, 0, &e.dimension, &f_unit())?;
-            wstr(ws, row, 1, &e.traffic.to_uppercase(), &f_status_badge(&e.traffic))?;
+            wstr(
+                ws,
+                row,
+                1,
+                &e.traffic.to_uppercase(),
+                &f_status_badge(&e.traffic),
+            )?;
             wstr(ws, row, 2, &e.horizon, &f_unit())?;
             wstr(ws, row, 3, &e.issue, &f_wrap_bold())?;
             wstr(ws, row, 4, &e.transmission, &f_wrap())?;
@@ -6312,11 +7060,23 @@ fn build_esg_sustainability(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     }
     row += 1;
     if news.is_empty() {
-        wstr(ws, row, 4, "No recent news items cached for this run.", &f_label_grey())?;
+        wstr(
+            ws,
+            row,
+            4,
+            "No recent news items cached for this run.",
+            &f_label_grey(),
+        )?;
     } else {
         for n in news.iter().take(15) {
             let typ = if n.official { "FILING" } else { "NEWS" };
-            wstr(ws, row, 0, typ, &f_status_badge(if n.official { "verified" } else { "grey" }))?;
+            wstr(
+                ws,
+                row,
+                0,
+                typ,
+                &f_status_badge(if n.official { "verified" } else { "grey" }),
+            )?;
             wstr(ws, row, 1, &n.source, &f_label())?;
             wstr(ws, row, 2, &n.published, &f_label_grey())?;
             wstr(ws, row, 3, &n.tags.join(", "), &f_label_grey())?;

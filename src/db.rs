@@ -353,8 +353,7 @@ impl Db {
                 [],
             );
         }
-        let mut stmt =
-            c.prepare("SELECT ticker,market FROM watchlist ORDER BY rowid ASC")?;
+        let mut stmt = c.prepare("SELECT ticker,market FROM watchlist ORDER BY rowid ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for row in rows.flatten() {
@@ -382,7 +381,10 @@ impl Db {
             [],
         );
         // Remove any duplicate under opposite market so one ticker appears once
-        let _ = c.execute("DELETE FROM watchlist WHERE UPPER(ticker)=UPPER(?1)", params![&t]);
+        let _ = c.execute(
+            "DELETE FROM watchlist WHERE UPPER(ticker)=UPPER(?1)",
+            params![&t],
+        );
         c.execute(
             "INSERT OR IGNORE INTO watchlist(ticker,market,created_at) VALUES(?1,?2,datetime('now'))",
             params![&t, market.as_str()],
@@ -401,7 +403,10 @@ impl Db {
              ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at",
             [],
         );
-        c.execute("DELETE FROM watchlist WHERE UPPER(ticker)=UPPER(?1)", params![&t])?;
+        c.execute(
+            "DELETE FROM watchlist WHERE UPPER(ticker)=UPPER(?1)",
+            params![&t],
+        )?;
         Ok(())
     }
 
@@ -592,11 +597,56 @@ impl Db {
 
 fn build_fts_query(raw: &str) -> String {
     const STOP: &[&str] = &[
-        "the", "and", "for", "with", "from", "that", "this", "what", "when", "where", "which",
-        "does", "how", "are", "was", "were", "has", "have", "had", "can", "will", "about", "into",
-        "your", "their", "company", "stock", "share", "shares", "tell", "give", "show", "explain",
-        "summarize", "summary", "loaded", "filing", "filings", "report", "reports", "apa", "yang",
-        "dari", "untuk", "dengan", "pada", "adalah", "tentang", "bagaimana", "berapa",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "what",
+        "when",
+        "where",
+        "which",
+        "does",
+        "how",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "can",
+        "will",
+        "about",
+        "into",
+        "your",
+        "their",
+        "company",
+        "stock",
+        "share",
+        "shares",
+        "tell",
+        "give",
+        "show",
+        "explain",
+        "summarize",
+        "summary",
+        "loaded",
+        "filing",
+        "filings",
+        "report",
+        "reports",
+        "apa",
+        "yang",
+        "dari",
+        "untuk",
+        "dengan",
+        "pada",
+        "adalah",
+        "tentang",
+        "bagaimana",
+        "berapa",
     ];
     let mut terms: Vec<String> = Vec::new();
     for tok in raw
@@ -666,7 +716,12 @@ mod tests {
 
         assert_eq!(db.count_doc_chunks("TSM", Market::Us).unwrap(), 2);
         let hits = db
-            .search_doc_chunks("TSM", Market::Us, "What's TSMC's water reclamation rate (%)?", 2)
+            .search_doc_chunks(
+                "TSM",
+                Market::Us,
+                "What's TSMC's water reclamation rate (%)?",
+                2,
+            )
             .expect("search chunks");
         assert!(!hits.is_empty());
         assert_eq!(hits[0].page, 74);
@@ -674,8 +729,14 @@ mod tests {
         // Brief upsert + AI brief + source_hash invalidation
         db.upsert_local_brief("TSM", Market::Us, "hash_v1", "Local brief v1")
             .unwrap();
-        db.upsert_ai_brief("TSM", Market::Us, "hash_v1", "AI brief v1", "gemini-2.5-flash")
-            .unwrap();
+        db.upsert_ai_brief(
+            "TSM",
+            Market::Us,
+            "hash_v1",
+            "AI brief v1",
+            "gemini-2.5-flash",
+        )
+        .unwrap();
         let b1 = db.get_filing_brief("TSM", Market::Us).unwrap().unwrap();
         assert_eq!(b1.ai_brief, "AI brief v1");
 

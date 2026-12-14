@@ -111,10 +111,7 @@ fn collect_facts_from_ns(
                         if unit_key != want {
                             continue;
                         }
-                    } else if unit_key == "shares"
-                        || unit_key == "pure"
-                        || unit_key.contains('/')
-                    {
+                    } else if unit_key == "shares" || unit_key == "pure" || unit_key.contains('/') {
                         continue;
                     }
                     if let Some(items) = arr.as_array() {
@@ -281,10 +278,7 @@ const NETINC: &[&str] = &[
     "ProfitLoss",
 ];
 const GROSS: &[&str] = &["GrossProfit"];
-const OPINC: &[&str] = &[
-    "OperatingIncomeLoss",
-    "ProfitLossFromOperatingActivities",
-];
+const OPINC: &[&str] = &["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"];
 const COGS: &[&str] = &[
     "CostOfRevenue",
     "CostOfGoodsAndServicesSold",
@@ -358,11 +352,7 @@ const REC: &[&str] = &[
     "CurrentTradeReceivables",
     "TradeAndOtherCurrentReceivables",
 ];
-const INV: &[&str] = &[
-    "InventoryNet",
-    "InventoryFinishedGoods",
-    "Inventories",
-];
+const INV: &[&str] = &["InventoryNet", "InventoryFinishedGoods", "Inventories"];
 const PAY: &[&str] = &[
     "AccountsPayableCurrent",
     "AccruedLiabilitiesCurrent",
