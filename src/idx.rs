@@ -6,10 +6,19 @@ use serde_json::Value;
 /// They sit behind Cloudflare and may 403 from datacenter IPs; callers must
 /// treat failures as non-fatal and fall back to Yahoo Finance.
 fn idx_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?)
+    use std::sync::OnceLock;
+    static CL: OnceLock<reqwest::Client> = OnceLock::new();
+    Ok(CL
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+                .pool_max_idle_per_host(8)
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(4))
+                .build()
+                .expect("idx client")
+        })
+        .clone())
 }
 
 async fn idx_get(endpoint: &str, params: &[(&str, String)]) -> Result<Value> {

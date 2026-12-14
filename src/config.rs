@@ -210,6 +210,17 @@ pub fn mask_key(key: &str) -> String {
 /// Write/update KEY=VALUE in the .env file (created if missing). File is
 /// written with restricted permissions on Unix.
 pub fn write_dotenv_key(name: &str, value: &str) -> anyhow::Result<PathBuf> {
+    let clean_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if clean_name.is_empty() {
+        anyhow::bail!("Invalid environment variable name");
+    }
+    let clean_val: String = value
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect();
     let path = dotenv_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -222,10 +233,10 @@ pub fn write_dotenv_key(name: &str, value: &str) -> anyhow::Result<PathBuf> {
         if let Ok(content) = std::fs::read_to_string(&path) {
             for line in content.lines() {
                 let trimmed = line.trim();
-                if trimmed.starts_with(&format!("{}=", name))
-                    || trimmed.starts_with(&format!("export {}=", name))
+                if trimmed.starts_with(&format!("{}=", clean_name))
+                    || trimmed.starts_with(&format!("export {}=", clean_name))
                 {
-                    lines.push(format!("{}={}", name, value));
+                    lines.push(format!("{}={}", clean_name, clean_val));
                     found = true;
                 } else {
                     lines.push(line.to_string());
@@ -234,7 +245,7 @@ pub fn write_dotenv_key(name: &str, value: &str) -> anyhow::Result<PathBuf> {
         }
     }
     if !found {
-        lines.push(format!("{}={}", name, value));
+        lines.push(format!("{}={}", clean_name, clean_val));
     }
     std::fs::write(&path, lines.join("\n") + "\n")?;
     #[cfg(unix)]

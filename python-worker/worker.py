@@ -18,6 +18,7 @@ Stderr is for logs only. Values are RAW as printed (Rust applies `scale`,
 except shares_outstanding which is returned as an actual share count).
 """
 import json
+import os
 import re
 import sys
 
@@ -79,12 +80,18 @@ LABELS = {
 SECTION_KEYS = {
     "mda": ["analisis dan pembahasan manajemen", "pembahasan dan analisis manajemen",
             "management's discussion", "management discussion and analysis",
-            "diskusi dan analisis manajemen", "pembahasan manajemen",
-            "tinjauan keuangan", "kinerja keuangan"],
-    "risk": ["faktor risiko", "risk factors", "risiko usaha", "risk management", "manajemen risiko"],
+            "operating and financial review", "item 7.", "item 7 ", "item 5.", "item 5 ",
+            "results of operations", "diskusi dan analisis manajemen",
+            "pembahasan manajemen", "tinjauan keuangan", "kinerja keuangan", "financial review"],
+    "risk": ["faktor risiko", "risk factors", "item 1a", "item 3.d", "item 3d",
+             "risiko usaha", "risk management", "manajemen risiko"],
     "sustainability": ["keberlanjutan", "sustainability", "tanggung jawab sosial",
-                       "environmental, social", "lingkungan, sosial"],
-    "governance": ["tata kelola perusahaan", "corporate governance", "dewan komisaris"],
+                       "environmental, social", "lingkungan, sosial",
+                       "greenhouse gas", "scope 1", "scope 2", "net zero",
+                       "renewable energy", "climate change", "carbon emissions",
+                       "decarbonization", "water management", "esg"],
+    "governance": ["tata kelola perusahaan", "corporate governance", "dewan komisaris",
+                   "board of directors", "audit committee"],
 }
 
 STMT_TITLE_HINTS = [
@@ -221,9 +228,21 @@ def normalize_label(cell) -> str:
 
 def fetch_idx_bundle(ticker, outdir):
     """Download IDX disclosure PDFs (financial statements / annual report /
-    sustainability) via browser-impersonated session (curl_cffi), because
-    idx.co.id returns 403 to plain clients. Prints one JSON line."""
+    sustainability) via idx_harvester (structured GetFinancialReport rdf/arf/sr
+    + GetAllAnnouncement + SQLite manifest + PDF validation), falling back to
+    legacy announcement scan if needed. Prints one JSON line."""
     import os
+    from pathlib import Path
+
+    try:
+        import idx_harvester
+
+        harv = idx_harvester.harvest_idx_ticker(ticker, Path(outdir))
+        if harv.get("financial") or harv.get("annual") or harv.get("esg"):
+            print(json.dumps(harv))
+            return 0
+    except Exception as e:
+        print(f"idx_harvester fallback: {e}", file=sys.stderr)
 
     result = {"financial": None, "annual": None, "esg": None, "titles": {}}
     try:
@@ -459,11 +478,399 @@ def fetch_idx_bundle(ticker, outdir):
     return 0
 
 
+def fetch_us_bundle(ticker, cik, outdir, domain=None):
+    """Download real official US/ADR filings via us_harvester.py:
+    - 5 years of SEC EDGAR Audited Financial Statements PDFs
+    - Official Annual Report / Form ARS / 10-K / 20-F PDF
+    - Official Corporate Sustainability / ESG Report PDF
+    Prints one JSON line on stdout."""
+    import importlib.util
+    from pathlib import Path
+
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "us_harvester",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "us_harvester.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        harv = mod.harvest_us_ticker(
+            ticker,
+            cik,
+            Path(outdir),
+            domain=(domain.strip() if domain and domain.strip() else None),
+        )
+        print(json.dumps(harv, ensure_ascii=False))
+        return 0
+    except Exception as e:
+        print(
+            json.dumps(
+                {
+                    "financial": None,
+                    "financials": [],
+                    "annual": None,
+                    "esg": None,
+                    "titles": {},
+                    "warnings": [],
+                    "error": f"us_harvester error: {str(e)[:300]}",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+
+def extract_sections_fast(pdf_path, kind=""):
+    """Fast text-only section extraction via PyMuPDF (no slow table detection).
+    Designed for large 40p-600p Annual Reports and Sustainability Reports so
+    the AI Assistant, Layer 2 MD&A check, and Layer 3 ESG Stress Test read the
+    actual downloaded company PDFs in ~1-3 seconds."""
+    import pymupdf as fitz
+
+    try:
+        fitz.TOOLS.mupdf_display_errors(False)
+    except Exception:
+        pass
+
+    kind_l = (kind or "").strip().lower()
+    warnings = []
+    doc = fitz.open(pdf_path)
+    npages = len(doc)
+    pages_text = []
+    for page in doc:
+        try:
+            txt = page.get_text("text") or ""
+        except Exception:
+            txt = ""
+        pages_text.append(txt)
+    try:
+        toc = doc.get_toc() or []
+    except Exception:
+        toc = []
+    doc.close()
+
+    joined = re.sub(r"\s+", " ", "\n".join(pages_text))
+    low_all = joined.lower()
+
+    caps = {
+        "mda": 28000,
+        "risk": 24000,
+        "sustainability": 28000,
+        "governance": 12000,
+    }
+    scoring_by_sec = {
+        "mda": [
+            "revenue", "net sales", "gross margin", "operating income", "cash flow",
+            "liquidity", "growth", "results of operations", "segment", "outlook",
+            "pendapatan", "laba", "margin", "pertumbuhan", "arus kas", "kinerja",
+        ],
+        "risk": [
+            "risk", "adverse", "materially", "uncertainties", "regulation",
+            "competition", "supply chain", "cybersecurity", "geopolitical",
+            "risiko", "ketidakpastian", "regulasi", "persaingan",
+        ],
+        "sustainability": [
+            "scope 1", "scope 2", "scope 3", "greenhouse gas", "ghg", "emissions",
+            "renewable", "net zero", "carbon", "climate", "water", "waste",
+            "energy", "diversity", "safety", "governance", "tcfd", "gri", "sasb",
+            "keberlanjutan", "emisi", "energi", "terbarukan", "iklim", "lingkungan",
+            "sosial", "tata kelola", "limbah", "air",
+        ],
+        "governance": [
+            "board", "committee", "independent", "audit", "compensation",
+            "ethics", "compliance", "dewan", "komisaris", "direksi", "tata kelola",
+        ],
+    }
+
+    target_secs = list(SECTION_KEYS.keys())
+    if kind_l == "esg":
+        target_secs = ["sustainability", "governance"]
+    elif kind_l == "annual":
+        target_secs = ["mda", "risk", "governance", "sustainability"]
+
+    sections = {}
+    for sec in target_secs:
+        needles = SECTION_KEYS[sec]
+        cap = caps.get(sec, 20000)
+        swords = scoring_by_sec.get(sec, [])
+        snippet = None
+
+        # 1) Prefer PDF outline / bookmarks (exact chapter start)
+        for n in sorted(needles, key=len, reverse=True):
+            for _lvl, title, pg in toc:
+                if n in str(title).lower() and 1 <= pg <= npages:
+                    joined_pages = "\n".join(pages_text[pg - 1 : min(npages, pg + 18)])
+                    cand = re.sub(r"\s+", " ", joined_pages).strip()
+                    if len(cand) >= 400:
+                        snippet = cand[:cap]
+                        break
+            if snippet:
+                break
+
+        # 2) Best-scoring occurrence past front matter (skip TOC)
+        if not snippet:
+            best_pos, best_score = None, -1
+            threshold = int(len(joined) * (0.02 if kind_l == "esg" else 0.06))
+            for n in needles:
+                for m in re.finditer(re.escape(n), low_all):
+                    pos = m.start()
+                    if pos < threshold:
+                        continue
+                    window = low_all[pos : pos + 6000]
+                    score = sum(min(8, window.count(w)) for w in swords)
+                    if score > best_score:
+                        best_score, best_pos = score, pos
+            if best_pos is not None and best_score >= 2:
+                snippet = re.sub(r"\s+", " ", joined[best_pos : best_pos + cap]).strip()[:cap]
+
+        # 3) Dedicated ESG report smart aggregator: gather executive summary +
+        # top keyword-dense pages (Scope 1/2/3, Renewable Energy, Water, Targets, Governance)
+        if sec == "sustainability" and kind_l == "esg":
+            scored_pages = []
+            for i, pt in enumerate(pages_text):
+                pl = pt.lower()
+                if len(pl.strip()) < 150:
+                    continue
+                sc = sum(min(5, pl.count(w)) for w in scoring_by_sec["sustainability"])
+                # Bonus for quantitative metrics (%, tCO2e, GWh, MWh, target, 2030, 2040, 2050)
+                if re.search(r"\b(tco2|co2e|mwh|gwh|scope\s*[123]|net[\s-]zero|re100|2030|2040|2050)\b", pl):
+                    sc += 6
+                if i < 12 and sc >= 3:
+                    sc += 4  # executive highlights & CEO letter
+                if sc >= 3:
+                    scored_pages.append((sc, i, pt))
+            scored_pages.sort(key=lambda x: (-x[0], x[1]))
+            # Keep top informative pages sorted in reading order
+            chosen = sorted(scored_pages[:28], key=lambda x: x[1])
+            parts = []
+            total = 0
+            for _sc, idx, pt in chosen:
+                clean = re.sub(r"\s+", " ", pt).strip()
+                chunk = f"[p.{idx+1}] {clean}"
+                if total + len(chunk) + 2 > cap:
+                    rem = cap - total
+                    if rem > 200:
+                        parts.append(chunk[:rem])
+                    break
+                parts.append(chunk)
+                total += len(chunk) + 2
+            agg = "\n".join(parts).strip()
+            if len(agg) > len(snippet or ""):
+                snippet = agg[:cap]
+
+        # 4) Dedicated Annual report fallback if MDA wasn't matched by exact heading
+        if sec == "mda" and kind_l == "annual" and not snippet:
+            scored_pages = []
+            start_pg = min(4, npages)
+            for i in range(start_pg, npages):
+                pt = pages_text[i]
+                pl = pt.lower()
+                if len(pl.strip()) < 200:
+                    continue
+                sc = sum(min(4, pl.count(w)) for w in scoring_by_sec["mda"])
+                if sc >= 5:
+                    scored_pages.append((sc, i, pt))
+            scored_pages.sort(key=lambda x: (-x[0], x[1]))
+            chosen = sorted(scored_pages[:18], key=lambda x: x[1])
+            parts = []
+            total = 0
+            for _sc, idx, pt in chosen:
+                clean = re.sub(r"\s+", " ", pt).strip()
+                chunk = f"[p.{idx+1}] {clean}"
+                if total + len(chunk) + 2 > cap:
+                    break
+                parts.append(chunk)
+                total += len(chunk) + 2
+            if parts:
+                snippet = "\n".join(parts)[:cap]
+
+        if snippet and len(snippet.strip()) >= 120:
+            sections[sec] = snippet.strip()
+
+    # ---------- Clean page chunks (for SQLite FTS5) + page-cited Highlights ----------
+    doc_kind_norm = (
+        "esg" if kind_l == "esg"
+        else "annual" if kind_l == "annual"
+        else "financial" if kind_l == "financial"
+        else "filing"
+    )
+    # Detect recurring running headers/footers (lines appearing on >=25% of pages)
+    line_freq = {}
+    if npages >= 6:
+        for pt in pages_text:
+            seen_ln = set()
+            for ln in pt.splitlines():
+                s = re.sub(r"\s+", " ", ln).strip()
+                if 4 <= len(s) <= 90 and s not in seen_ln:
+                    seen_ln.add(s)
+                    line_freq[s] = line_freq.get(s, 0) + 1
+    hf_thresh = max(4, int(npages * 0.25))
+    boilerplate_lines = {k for k, v in line_freq.items() if v >= hf_thresh}
+
+    def clean_page(pt):
+        out_lns = []
+        for ln in pt.splitlines():
+            s = re.sub(r"\s+", " ", ln).strip()
+            if not s or s in boilerplate_lines:
+                continue
+            if re.fullmatch(r"\d{1,4}", s):
+                continue
+            out_lns.append(s)
+        return " ".join(out_lns)
+
+    def classify_page_sec(pl):
+        if doc_kind_norm == "esg":
+            if any(w in pl for w in ("board of directors", "audit committee", "corporate governance", "dewan komisaris")):
+                return "governance"
+            return "esg"
+        if doc_kind_norm == "financial":
+            if any(h in pl for h in STMT_TITLE_HINTS):
+                return "statements"
+            return "notes"
+        # Annual report / 10-K / 20-F
+        if any(w in pl for w in ("risk factors", "faktor risiko", "item 1a", "item 3.d", "materially and adversely")):
+            return "risk"
+        if any(w in pl for w in ("scope 1", "scope 2", "greenhouse gas", "sustainability", "keberlanjutan", "net zero")):
+            return "esg"
+        if any(w in pl for w in ("board of directors", "corporate governance", "tata kelola", "audit committee")):
+            return "governance"
+        if any(w in pl for w in ("results of operations", "management's discussion", "operating and financial review", "gross margin", "revenue", "pendapatan", "laba")):
+            return "mda"
+        return "general"
+
+    def is_toc_like(txt):
+        if len(txt) < 160:
+            return True
+        if txt.count("....") >= 3 or txt.count(". . .") >= 3:
+            return True
+        alpha = sum(1 for c in txt if c.isalpha())
+        return alpha < len(txt) * 0.35
+
+    raw_chunks = []  # (priority, page_no, section, text)
+    highlights_pool = {"drivers": [], "risks": [], "esg": [], "governance": []}
+
+    pat_num = re.compile(r"(\d+(?:[.,]\d+)?\s*(%|billion|million|trillion|tco2|co2e|mwh|gwh|mw|gw|usd|idr|rp|twd|b|m|t)\b)", re.I)
+    pat_driver = re.compile(r"\b(revenue|net sales|gross margin|operating|profit|earnings|cash flow|capex|capital expenditure|growth|segment|demand|guidance|outlook|dividend|pendapatan|laba|margin|pertumbuhan|kredit|dana pihak ketiga)\b", re.I)
+    pat_risk = re.compile(r"\b(risk|adverse|geopolitical|tariff|sanction|supply chain|concentration|cybersecurity|regulatory|litigation|foreign exchange|interest rate|inflation|default|risiko|ketidakpastian|regulasi)\b", re.I)
+    pat_esg = re.compile(r"\b(scope\s*[123]|net[\s-]zero|greenhouse gas|ghg|emissions|renewable|re100|carbon|climate|tcfd|ifrs\s*s2|water|waste|sustainability|keberlanjutan|emisi|energi terbarukan|iklim)\b", re.I)
+    pat_gov = re.compile(r"\b(board of directors|independent director|audit committee|corporate governance|whistleblowing|anti-corruption|shareholder|dewan komisaris|direksi|tata kelola)\b", re.I)
+
+    for idx, pt in enumerate(pages_text):
+        pno = idx + 1
+        cleaned = clean_page(pt)
+        if is_toc_like(cleaned):
+            continue
+        pl = cleaned.lower()
+        psec = classify_page_sec(pl)
+
+        # Slice page into ~780-char overlapping-free clean chunks at sentence boundaries
+        pos = 0
+        clen = len(cleaned)
+        while pos < clen:
+            end = min(clen, pos + 820)
+            if end < clen:
+                sp = cleaned.rfind(". ", pos + 450, end)
+                if sp > pos:
+                    end = sp + 1
+            seg = cleaned[pos:end].strip()
+            pos = end
+            if len(seg) < 120:
+                continue
+            segl = seg.lower()
+            prio = 1
+            if psec in ("mda", "risk", "esg", "statements", "governance"):
+                prio += 3
+            if pat_num.search(segl):
+                prio += 2
+            if pat_esg.search(segl) or pat_driver.search(segl) or pat_risk.search(segl):
+                prio += 2
+            raw_chunks.append((prio, pno, psec, seg))
+
+        # Extract candidate page-cited highlight sentences (keep fast: scan first 2600 chars/page)
+        for sent in re.split(r"(?<=[.!?])\s+", cleaned[:2600]):
+            s = sent.strip()
+            if not (55 <= len(s) <= 270):
+                continue
+            sl = s.lower()
+            has_n = bool(pat_num.search(sl))
+            if doc_kind_norm != "esg" and pat_driver.search(sl) and has_n:
+                sc = len(pat_driver.findall(sl)) * 2 + (3 if "%" in s else 1)
+                highlights_pool["drivers"].append((sc, pno, f"[p.{pno}] {s}"))
+            if pat_risk.search(sl) and (psec == "risk" or "risk" in sl or "risiko" in sl):
+                sc = len(pat_risk.findall(sl)) * 2 + (2 if has_n else 0)
+                highlights_pool["risks"].append((sc, pno, f"[p.{pno}] {s}"))
+            if pat_esg.search(sl):
+                sc = len(pat_esg.findall(sl)) * 2 + (3 if has_n else 0)
+                highlights_pool["esg"].append((sc, pno, f"[p.{pno}] {s}"))
+            if pat_gov.search(sl) and (psec == "governance" or len(pat_gov.findall(sl)) >= 2):
+                sc = len(pat_gov.findall(sl)) * 2 + (1 if has_n else 0)
+                highlights_pool["governance"].append((sc, pno, f"[p.{pno}] {s}"))
+
+    # Keep up to 220 highest-value chunks sorted in page order
+    if len(raw_chunks) > 220:
+        raw_chunks.sort(key=lambda x: (-x[0], x[1]))
+        raw_chunks = sorted(raw_chunks[:220], key=lambda x: x[1])
+    chunks = [
+        {"doc_kind": doc_kind_norm, "page": pno, "section": psec, "text": seg}
+        for _prio, pno, psec, seg in raw_chunks
+    ]
+
+    # Deduplicate and pick top 6 highlight bullets per category
+    highlights = {}
+    for cat, items in highlights_pool.items():
+        items.sort(key=lambda x: (-x[0], x[1]))
+        picked = []
+        seen_fp = set()
+        for _sc, _pno, line in items:
+            fp = re.sub(r"[^a-z0-9]+", "", line.lower())[8:58]
+            if fp in seen_fp:
+                continue
+            seen_fp.add(fp)
+            picked.append(line)
+            if len(picked) >= 6:
+                break
+        if picked:
+            highlights[cat] = picked
+
+    print(
+        json.dumps(
+            {
+                "sections": sections,
+                "highlights": highlights,
+                "chunks": chunks,
+                "pages": npages,
+                "warnings": warnings,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "--fetch-idx":
         return fetch_idx_bundle(sys.argv[2], sys.argv[3])
+    if len(sys.argv) >= 5 and sys.argv[1] == "--fetch-us":
+        dom = sys.argv[5] if len(sys.argv) >= 6 else None
+        return fetch_us_bundle(sys.argv[2], sys.argv[3], sys.argv[4], domain=dom)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--extract-sections":
+        k = sys.argv[3] if len(sys.argv) >= 4 else ""
+        return extract_sections_fast(sys.argv[2], kind=k)
+    if len(sys.argv) >= 4 and sys.argv[1] == "--render-pdf":
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "pdf_render",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_render.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with open(sys.argv[2], "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        pages = mod.render_pdf(payload, sys.argv[3])
+        print(json.dumps({"ok": True, "path": sys.argv[3], "pages": pages}))
+        return 0
     if len(sys.argv) < 2:
-        print("usage: worker.py <pdf_path> | --fetch-idx <TICKER> <outdir>", file=sys.stderr)
+        print("usage: worker.py <pdf_path> | --fetch-idx <TICKER> <outdir> | --fetch-us <TICKER> <CIK> <outdir> [domain] | --extract-sections <pdf> [kind] | --render-pdf <json> <out.pdf>", file=sys.stderr)
         sys.exit(2)
     path = sys.argv[1]
     warnings = []

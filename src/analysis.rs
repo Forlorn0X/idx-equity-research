@@ -69,14 +69,37 @@ fn median(vals: &[Option<f64>]) -> Option<f64> {
     }
 }
 
+pub(crate) async fn resolve_peer_tickers(info: &TickerInfo) -> Vec<String> {
+    if !info.peers.is_empty() {
+        return info.peers.clone();
+    }
+    // 1) Live Yahoo industry peer recommendations (fast, cached 30m)
+    if !info.yahoo_symbol.is_empty() {
+        let mut recs = crate::yahoo::fetch_recommended_peers_cached(&info.yahoo_symbol).await;
+        recs.retain(|t| t != &info.ticker);
+        if !recs.is_empty() {
+            recs.truncate(4);
+            return recs;
+        }
+    }
+    // 2) Sector/industry fallback from live profile or TickerInfo.sector
+    let sec_hint = crate::yahoo::cached_profile(&info.ticker)
+        .map(|p| format!("{} {}", p.industry, p.sector))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| info.sector.clone());
+    crate::tickers::sector_peers(&sec_hint, info.market, &info.ticker)
+}
+
 pub(crate) async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
+    let peer_list = resolve_peer_tickers(info).await;
     let mut futs = Vec::new();
-    for p in &info.peers {
+    for p in &peer_list {
         let market = info.market;
         let p = p.clone();
         futs.push(async move {
-            let pinfo =
-                lookup(&p, Some(market)).unwrap_or_else(|| crate::tickers::generic(&p, market));
+            let pinfo = lookup(&p, Some(market))
+                .or_else(|| lookup(&p, None))
+                .unwrap_or_else(|| crate::tickers::generic(&p, market));
             let (quote, cons) = tokio::join!(
                 crate::yahoo::fetch_quote_light_cached(&pinfo.yahoo_symbol),
                 crate::yahoo::fetch_consensus_cached(&pinfo.yahoo_symbol),
@@ -86,7 +109,6 @@ pub(crate) async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
             let mut roe = None;
             let mut net_margin = None;
             let mut growth = None;
-            // ratios from cache / SEC when cheaply available
             if let Ok(stmts) = db.get_statements(&pinfo.ticker, market) {
                 if let Some(last) = stmts.last() {
                     let prev = stmts.get(stmts.len().saturating_sub(2));
@@ -96,22 +118,24 @@ pub(crate) async fn fetch_peers(info: &TickerInfo, db: &Db) -> Vec<PeerRow> {
                     growth = r.revenue_growth;
                 }
             }
-            if market == Market::Us && (roe.is_none() || net_margin.is_none()) {
-                if let Some(cik) = &pinfo.cik {
-                    if let Ok(stmts) = crate::sec::fetch_statements(&pinfo.ticker, cik).await {
-                        if let Some(last) = stmts.last() {
-                            let prev = stmts.get(stmts.len().saturating_sub(2));
-                            let r = crate::ratios::compute(last, prev);
-                            roe = roe.or(r.roe);
-                            net_margin = net_margin.or(r.net_margin);
-                            growth = growth.or(r.revenue_growth);
-                        }
-                    }
-                }
+            // Fast fallback from Yahoo financialData (already fetched in consensus — zero extra RTT!)
+            if let Some(c) = &cons {
+                roe = roe.or(c.roe);
+                net_margin = net_margin.or(c.profit_margin);
+                growth = growth.or(c.revenue_growth);
             }
+            let resolved_name = if pinfo.name == pinfo.ticker {
+                quote
+                    .as_ref()
+                    .map(|q| q.name.clone())
+                    .filter(|n| !n.is_empty() && n != &pinfo.yahoo_symbol)
+                    .unwrap_or_else(|| pinfo.name.clone())
+            } else {
+                pinfo.name.clone()
+            };
             PeerRow {
                 ticker: pinfo.ticker.clone(),
-                name: pinfo.name.clone(),
+                name: resolved_name,
                 price: quote.as_ref().and_then(|q| q.price),
                 market_cap: cons.as_ref().and_then(|c| {
                     match (c.shares_outstanding, quote.as_ref().and_then(|q| q.price)) {
@@ -221,19 +245,23 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
             layer3_available = !sustainability_text.is_empty();
         }
         if let Some(apdf) = &req.annual_pdf {
-            let out = crate::pdf_worker::extract_pdf(apdf).await?;
-            if mda_text.is_empty() {
-                mda_text = out.sections.get("mda").cloned().unwrap_or_default();
+            let secs = crate::pdf_worker::extract_pdf_sections(apdf, "annual")
+                .await
+                .unwrap_or_default();
+            if let Some(m) = secs.get("mda").filter(|s| !s.trim().is_empty()) {
+                if m.len() > mda_text.len() {
+                    mda_text = m.clone();
+                }
             }
-            if risk_text.is_empty() {
-                risk_text = out.sections.get("risk").cloned().unwrap_or_default();
+            if let Some(r) = secs.get("risk").filter(|s| !s.trim().is_empty()) {
+                if r.len() > risk_text.len() {
+                    risk_text = r.clone();
+                }
             }
-            if sustainability_text.is_empty() {
-                sustainability_text = out
-                    .sections
-                    .get("sustainability")
-                    .cloned()
-                    .unwrap_or_default();
+            if let Some(s) = secs.get("sustainability").filter(|s| !s.trim().is_empty()) {
+                if sustainability_text.is_empty() {
+                    sustainability_text = s.clone();
+                }
             }
             layer2_available = !mda_text.is_empty();
             layer3_available = layer3_available || !sustainability_text.is_empty();
@@ -242,14 +270,15 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
             // Skip duplicate extraction when the same file was already
             // processed as the annual report (combined IDX reports).
             if req.annual_pdf.as_ref() != Some(epdf) {
-                let out = crate::pdf_worker::extract_pdf(epdf).await?;
-                let esg_sec = out
-                    .sections
+                let secs = crate::pdf_worker::extract_pdf_sections(epdf, "esg")
+                    .await
+                    .unwrap_or_default();
+                let esg_sec = secs
                     .get("sustainability")
                     .cloned()
                     .unwrap_or_default();
                 if !esg_sec.is_empty() {
-                    sustainability_text = format!("{sustainability_text}\n{esg_sec}");
+                    sustainability_text = esg_sec;
                 }
                 layer3_available = !sustainability_text.is_empty();
             }
@@ -290,24 +319,30 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
             statements.push(st);
         }
         if let Some(apdf) = &req.annual_pdf {
-            let out = crate::pdf_worker::extract_pdf(apdf).await?;
-            mda_text = out.sections.get("mda").cloned().unwrap_or_default();
-            risk_text = out.sections.get("risk").cloned().unwrap_or_default();
-            sustainability_text = out
-                .sections
-                .get("sustainability")
-                .cloned()
+            let secs = crate::pdf_worker::extract_pdf_sections(apdf, "annual")
+                .await
                 .unwrap_or_default();
+            if let Some(m) = secs.get("mda").filter(|s| !s.trim().is_empty()) {
+                mda_text = m.clone();
+            }
+            if let Some(r) = secs.get("risk").filter(|s| !s.trim().is_empty()) {
+                risk_text = r.clone();
+            }
+            if let Some(s) = secs.get("sustainability").filter(|s| !s.trim().is_empty()) {
+                if sustainability_text.is_empty() {
+                    sustainability_text = s.clone();
+                }
+            }
             layer2_available = !mda_text.is_empty();
-            layer3_available = !sustainability_text.is_empty();
+            layer3_available = layer3_available || !sustainability_text.is_empty();
         }
         if let Some(epdf) = &req.esg_pdf {
-            let out = crate::pdf_worker::extract_pdf(epdf).await?;
-            sustainability_text = out
-                .sections
-                .get("sustainability")
-                .cloned()
+            let secs = crate::pdf_worker::extract_pdf_sections(epdf, "esg")
+                .await
                 .unwrap_or_default();
+            if let Some(s) = secs.get("sustainability").filter(|s| !s.trim().is_empty()) {
+                sustainability_text = s.clone();
+            }
             layer3_available = !sustainability_text.is_empty();
         }
     }

@@ -2,11 +2,65 @@ use crate::models::{Consensus, NewsItem, PriceQuote, Technicals};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+fn shared_client() -> &'static reqwest::Client {
+    static CL: OnceLock<reqwest::Client> = OnceLock::new();
+    CL.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+            .pool_max_idle_per_host(24)
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("reqwest client")
+    })
+}
+
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?)
+    Ok(shared_client().clone())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompanyProfile {
+    pub name: String,
+    pub sector: String,
+    pub industry: String,
+    pub website: String,
+}
+
+fn profile_cache() -> &'static Mutex<HashMap<String, (Instant, CompanyProfile)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, CompanyProfile)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cached_profile(symbol_or_ticker: &str) -> Option<CompanyProfile> {
+    let key = symbol_or_ticker.trim().to_uppercase();
+    let map = profile_cache().lock().ok()?;
+    map.get(&key)
+        .or_else(|| map.get(&format!("{key}.JK")))
+        .map(|(_, p)| p.clone())
+}
+
+pub fn cached_domain_from_profile(ticker: &str) -> Option<String> {
+    let p = cached_profile(ticker)?;
+    extract_domain(&p.website)
+}
+
+pub fn extract_domain(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty() {
+        return None;
+    }
+    let no_scheme = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+        .unwrap_or(u);
+    let host = no_scheme.split('/').next().unwrap_or("").trim();
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.contains('.') && !host.contains(' ') {
+        Some(host.to_lowercase())
+    } else {
+        None
+    }
 }
 
 async fn get_json(url: &str) -> Result<Value> {
@@ -160,12 +214,21 @@ fn quote_cache() -> &'static Mutex<HashMap<String, (Instant, PriceQuote)>> {
     static C: OnceLock<Mutex<HashMap<String, (Instant, PriceQuote)>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn consensus_cache() -> &'static Mutex<HashMap<String, (Instant, Consensus)>> {
-    static C: OnceLock<Mutex<HashMap<String, (Instant, Consensus)>>> = OnceLock::new();
+fn consensus_cache() -> &'static Mutex<HashMap<String, (Instant, Option<Consensus>)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, Option<Consensus>)>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn news_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<NewsItem>)>> {
     static C: OnceLock<Mutex<HashMap<String, (Instant, Vec<NewsItem>)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn rec_peers_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<String>)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, Vec<String>)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn search_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<crate::tickers::SearchHit>)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, Vec<crate::tickers::SearchHit>)>>> =
+        OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -186,65 +249,254 @@ async fn cached_quote(symbol: &str, range: &str, ttl: Duration) -> Result<PriceQ
 }
 
 pub async fn fetch_quote_cached(symbol: &str) -> Result<PriceQuote> {
-    cached_quote(symbol, "1y", Duration::from_secs(120)).await
+    cached_quote(symbol, "1y", Duration::from_secs(240)).await
 }
 
 /// Lightweight quote (5d chart): price + day change + volume, no 1Y history.
 /// Used for peers/watchlist/comps where sparklines are not rendered.
 pub async fn fetch_quote_light_cached(symbol: &str) -> Result<PriceQuote> {
-    cached_quote(symbol, "5d", Duration::from_secs(60)).await
+    cached_quote(symbol, "5d", Duration::from_secs(180)).await
+}
+
+/// Instant 0ms in-memory peek of any cached quote (1y or 5d) with zero network I/O.
+pub fn peek_quote_cached(symbol: &str) -> Option<PriceQuote> {
+    let map = quote_cache().lock().ok()?;
+    map.get(&format!("{symbol}#1y"))
+        .or_else(|| map.get(&format!("{symbol}#5d")))
+        .map(|(_, q)| q.clone())
+}
+
+/// Instant 0ms in-memory peek of any cached consensus with zero network I/O.
+pub fn peek_consensus_cached(symbol: &str) -> Option<Consensus> {
+    let map = consensus_cache().lock().ok()?;
+    map.get(symbol).and_then(|(_, opt)| opt.clone())
 }
 
 pub async fn fetch_consensus_cached(symbol: &str) -> Result<Consensus> {
     if let Ok(map) = consensus_cache().lock() {
-        if let Some((at, c)) = map.get(symbol) {
-            if at.elapsed() < Duration::from_secs(600) {
-                return Ok(c.clone());
+        if let Some((at, opt)) = map.get(symbol) {
+            let ttl = if opt.is_some() { 900 } else { 60 };
+            if at.elapsed() < Duration::from_secs(ttl) {
+                return match opt {
+                    Some(c) => Ok(c.clone()),
+                    None => anyhow::bail!("cached consensus miss for {symbol}"),
+                };
             }
         }
     }
-    let c = fetch_consensus(symbol).await?;
-    if let Ok(mut map) = consensus_cache().lock() {
-        map.insert(symbol.to_string(), (Instant::now(), c.clone()));
+    match fetch_consensus(symbol).await {
+        Ok(c) => {
+            if let Ok(mut map) = consensus_cache().lock() {
+                map.insert(symbol.to_string(), (Instant::now(), Some(c.clone())));
+            }
+            Ok(c)
+        }
+        Err(e) => {
+            if let Ok(mut map) = consensus_cache().lock() {
+                map.insert(symbol.to_string(), (Instant::now(), None));
+            }
+            Err(e)
+        }
     }
-    Ok(c)
 }
 
 pub async fn fetch_news_cached(symbol: &str) -> Result<Vec<NewsItem>> {
     if let Ok(map) = news_cache().lock() {
         if let Some((at, n)) = map.get(symbol) {
-            if at.elapsed() < Duration::from_secs(900) {
+            let ttl = if n.is_empty() { 90 } else { 900 };
+            if at.elapsed() < Duration::from_secs(ttl) {
                 return Ok(n.clone());
             }
         }
     }
-    let n = fetch_news(symbol).await?;
-    if let Ok(mut map) = news_cache().lock() {
-        map.insert(symbol.to_string(), (Instant::now(), n.clone()));
+    match tokio::time::timeout(Duration::from_secs(4), fetch_news(symbol)).await {
+        Ok(Ok(n)) => {
+            if let Ok(mut map) = news_cache().lock() {
+                map.insert(symbol.to_string(), (Instant::now(), n.clone()));
+            }
+            Ok(n)
+        }
+        _ => {
+            if let Ok(mut map) = news_cache().lock() {
+                map.insert(symbol.to_string(), (Instant::now(), Vec::new()));
+            }
+            Ok(Vec::new())
+        }
     }
-    Ok(n)
+}
+
+/// Live industry peer recommendations from Yahoo Finance (fast, cached 30m).
+pub async fn fetch_recommended_peers_cached(symbol: &str) -> Vec<String> {
+    let key = symbol.to_uppercase();
+    if let Ok(map) = rec_peers_cache().lock() {
+        if let Some((at, v)) = map.get(&key) {
+            if at.elapsed() < Duration::from_secs(1800) {
+                return v.clone();
+            }
+        }
+    }
+    let url = format!(
+        "https://query2.finance.yahoo.com/v6/finance/recommendationsbysymbol/{}",
+        symbol
+    );
+    let peers: Vec<String> = match tokio::time::timeout(Duration::from_secs(3), get_json(&url)).await
+    {
+        Ok(Ok(v)) => v
+            .get("finance")
+            .and_then(|f| f.get("result"))
+            .and_then(|r| r.as_array())
+            .and_then(|a| a.first())
+            .and_then(|x| x.get("recommendedSymbols"))
+            .and_then(|s| s.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|it| it.get("symbol").and_then(|s| s.as_str()))
+                    .map(|s| s.trim_end_matches(".JK").to_uppercase())
+                    .filter(|s| !s.contains('^') && !s.contains('='))
+                    .take(5)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if let Ok(mut map) = rec_peers_cache().lock() {
+        map.insert(key, (Instant::now(), peers.clone()));
+    }
+    peers
+}
+
+/// Live Yahoo Finance symbol search (covers ALL US NYSE/NASDAQ + IDX .JK equities).
+pub async fn search_yahoo_cached(query: &str) -> Vec<crate::tickers::SearchHit> {
+    let q_norm = query.trim().to_lowercase();
+    if q_norm.len() < 2 {
+        return Vec::new();
+    }
+    if let Ok(map) = search_cache().lock() {
+        if let Some((at, v)) = map.get(&q_norm) {
+            if at.elapsed() < Duration::from_secs(600) {
+                return v.clone();
+            }
+        }
+    }
+    let enc = percent_encoding::utf8_percent_encode(query.trim(), percent_encoding::NON_ALPHANUMERIC);
+    let url = format!(
+        "https://query1.finance.yahoo.com/v1/finance/search?q={enc}&quotesCount=10&newsCount=0&listsCount=0"
+    );
+    let hits: Vec<crate::tickers::SearchHit> =
+        match tokio::time::timeout(Duration::from_secs(3), get_json(&url)).await {
+            Ok(Ok(v)) => v
+                .get("quotes")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    let mut out = Vec::new();
+                    for it in arr {
+                        let qtype = it.get("quoteType").and_then(|x| x.as_str()).unwrap_or("");
+                        if qtype != "EQUITY" && qtype != "ETF" {
+                            continue;
+                        }
+                        let sym = it.get("symbol").and_then(|x| x.as_str()).unwrap_or("");
+                        if sym.is_empty() {
+                            continue;
+                        }
+                        let exch = it
+                            .get("exchDisp")
+                            .or_else(|| it.get("exchange"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        let is_idx = sym.ends_with(".JK") || exch.eq_ignore_ascii_case("Jakarta") || exch.eq_ignore_ascii_case("JKT");
+                        let is_us = matches!(
+                            exch.to_uppercase().as_str(),
+                            "NYSE" | "NASDAQ" | "NMS" | "NYQ" | "ASE" | "AMEX" | "NGM" | "NCM" | "PCX" | "BTS" | "NYSEARCA" | "NYSEAMERICAN"
+                        ) || (!sym.contains('.') && !is_idx);
+                        if !is_idx && !is_us {
+                            continue;
+                        }
+                        let ticker = sym.trim_end_matches(".JK").to_uppercase();
+                        let name = it
+                            .get("longname")
+                            .or_else(|| it.get("shortname"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(&ticker)
+                            .to_string();
+                        let sector = it
+                            .get("industryDisp")
+                            .or_else(|| it.get("sectorDisp"))
+                            .or_else(|| it.get("sector"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(if is_idx { "IDX" } else { "US Equity" })
+                            .to_string();
+                        out.push(crate::tickers::SearchHit {
+                            ticker: ticker.clone(),
+                            name,
+                            market: if is_idx { "IDX".to_string() } else { "US".to_string() },
+                            exchange: if is_idx { "IDX".to_string() } else { exch.to_string() },
+                            sector,
+                            is_private: false,
+                            logo: format!("/api/logo/{ticker}"),
+                        });
+                    }
+                    out
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+    if let Ok(mut map) = search_cache().lock() {
+        map.insert(q_norm, (Instant::now(), hits.clone()));
+    }
+    hits
 }
 
 fn raw(v: &Value) -> Option<f64> {
     v.get("raw").and_then(|x| x.as_f64()).or_else(|| v.as_f64())
 }
 
+fn crumb_http_client() -> &'static reqwest::Client {
+    static CL: OnceLock<reqwest::Client> = OnceLock::new();
+    CL.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+            .cookie_store(true)
+            .pool_max_idle_per_host(24)
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("yahoo crumb client")
+    })
+}
+
+fn crumb_store() -> &'static tokio::sync::RwLock<Option<(Instant, String)>> {
+    static CS: OnceLock<tokio::sync::RwLock<Option<(Instant, String)>>> = OnceLock::new();
+    CS.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
 async fn yahoo_crumb_client() -> Option<(reqwest::Client, String)> {
-    let c = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-        .cookie_store(true)
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .ok()?;
-    let _ = c.get("https://fc.yahoo.com").send().await;
-    let resp = c
-        .get("https://query2.finance.yahoo.com/v1/test/getcrumb")
-        .send()
-        .await
-        .ok()?;
+    let c = crumb_http_client().clone();
+    {
+        let rd = crumb_store().read().await;
+        if let Some((at, ref cr)) = *rd {
+            if at.elapsed() < Duration::from_secs(1500) {
+                return Some((c, cr.clone()));
+            }
+        }
+    }
+    let mut wr = crumb_store().write().await;
+    if let Some((at, ref cr)) = *wr {
+        if at.elapsed() < Duration::from_secs(1500) {
+            return Some((c, cr.clone()));
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(4), c.get("https://fc.yahoo.com").send()).await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(4),
+        c.get("https://query2.finance.yahoo.com/v1/test/getcrumb").send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let text = resp.text().await.ok()?;
     let crumb = text.trim().to_string();
     if crumb.len() >= 5 && crumb.len() <= 64 && !crumb.contains('<') {
+        *wr = Some((Instant::now(), crumb.clone()));
         Some((c, crumb))
     } else {
         None
@@ -294,7 +546,7 @@ pub async fn fetch_financials(
     use crate::models::FinancialStatement;
     use std::collections::BTreeMap;
     let url = format!(
-        "https://query2.finance.yahoo.com/v10/finance/quoteSummary/{}?modules=incomeStatementHistory,balanceSheetHistory,cashFlowStatementHistory",
+        "https://query2.finance.yahoo.com/v10/finance/quoteSummary/{}?modules=incomeStatementHistory,balanceSheetHistory,cashFlowStatementHistory,financialData",
         symbol
     );
     let v = yahoo_authed_json(&url).await?;
@@ -305,6 +557,45 @@ pub async fn fetch_financials(
         .and_then(|a| a.first())
         .cloned()
         .unwrap_or(Value::Null);
+    // Capture company profile (name, sector, industry, website) for logos & industry peer discovery
+    {
+        let prof_obj = root.get("assetProfile");
+        let price_obj = root.get("price");
+        let pname = price_obj
+            .and_then(|p| p.get("longName").or_else(|| p.get("shortName")))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let sector = prof_obj
+            .and_then(|p| p.get("sector"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let industry = prof_obj
+            .and_then(|p| p.get("industry"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let website = prof_obj
+            .and_then(|p| p.get("website"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !pname.is_empty() || !sector.is_empty() || !website.is_empty() {
+            let cp = CompanyProfile {
+                name: pname,
+                sector,
+                industry,
+                website,
+            };
+            if let Ok(mut map) = profile_cache().lock() {
+                let sym_u = symbol.to_uppercase();
+                let bare = sym_u.trim_end_matches(".JK").to_string();
+                map.insert(sym_u, (Instant::now(), cp.clone()));
+                map.insert(bare, (Instant::now(), cp));
+            }
+        }
+    }
     let hist = |module: &str, inner: &str| -> Vec<Value> {
         root.get(module)
             .and_then(|m| m.get(inner))
@@ -312,6 +603,13 @@ pub async fn fetch_financials(
             .cloned()
             .unwrap_or_default()
     };
+    let reported_currency = root
+        .get("financialData")
+        .and_then(|fd| fd.get("financialCurrency"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| market.currency().to_string());
     let mut by_end: BTreeMap<i64, FinancialStatement> = BTreeMap::new();
     macro_rules! entry {
         ($k:expr) => {{
@@ -331,7 +629,7 @@ pub async fn fetch_financials(
                     market,
                     period_end,
                     fiscal_year: fy,
-                    currency: market.currency().to_string(),
+                    currency: reported_currency.clone(),
                     is_bank,
                     source: format!("Yahoo Finance quoteSummary ({})", symbol),
                     ..Default::default()
@@ -491,6 +789,45 @@ pub async fn fetch_consensus(symbol: &str) -> Result<Consensus> {
         .and_then(|a| a.first())
         .cloned()
         .unwrap_or(Value::Null);
+    // Capture company profile (name, sector, industry, website) for logos & industry peer discovery
+    {
+        let prof_obj = root.get("assetProfile");
+        let price_obj = root.get("price");
+        let pname = price_obj
+            .and_then(|p| p.get("longName").or_else(|| p.get("shortName")))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let sector = prof_obj
+            .and_then(|p| p.get("sector"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let industry = prof_obj
+            .and_then(|p| p.get("industry"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let website = prof_obj
+            .and_then(|p| p.get("website"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !pname.is_empty() || !sector.is_empty() || !website.is_empty() {
+            let cp = CompanyProfile {
+                name: pname,
+                sector,
+                industry,
+                website,
+            };
+            if let Ok(mut map) = profile_cache().lock() {
+                let sym_u = symbol.to_uppercase();
+                let bare = sym_u.trim_end_matches(".JK").to_string();
+                map.insert(sym_u, (Instant::now(), cp.clone()));
+                map.insert(bare, (Instant::now(), cp));
+            }
+        }
+    }
     let get = |path: &str| -> Option<f64> {
         let mut cur = &root;
         for part in path.split('.') {
@@ -513,6 +850,9 @@ pub async fn fetch_consensus(symbol: &str) -> Result<Consensus> {
     c.target_median = get("financialData.targetMedianPrice");
     c.num_analysts = get("financialData.numberOfAnalystOpinions");
     c.ev_ebitda = get("defaultKeyStatistics.enterpriseToEbitda");
+    c.roe = get("financialData.returnOnEquity");
+    c.profit_margin = get("financialData.profitMargins");
+    c.revenue_growth = get("financialData.revenueGrowth");
     // earnings trend: trend[0] = current quarter, [1] = next year-ish
     if let Some(trend) = root
         .get("earningsTrend")
@@ -636,11 +976,16 @@ pub async fn fetch_news(symbol: &str) -> Result<Vec<NewsItem>> {
 }
 
 pub async fn fetch_google_news(query: &str) -> Result<Vec<NewsItem>> {
+    fetch_google_news_lang(query, true).await
+}
+
+pub async fn fetch_google_news_lang(query: &str, id_locale: bool) -> Result<Vec<NewsItem>> {
     let q = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
-    let url = format!(
-        "https://news.google.com/rss/search?q={}+when:7d&hl=id&gl=ID&ceid=ID:id",
-        q
-    );
+    let url = if id_locale {
+        format!("https://news.google.com/rss/search?q={q}+when:7d&hl=id&gl=ID&ceid=ID:id")
+    } else {
+        format!("https://news.google.com/rss/search?q={q}+when:7d&hl=en-US&gl=US&ceid=US:en")
+    };
     let c = client()?;
     let resp = c
         .get(&url)
@@ -655,19 +1000,38 @@ pub async fn fetch_google_news(query: &str) -> Result<Vec<NewsItem>> {
 }
 
 pub async fn fetch_google_news_cached(query: &str) -> Result<Vec<NewsItem>> {
-    let key = format!("gnews:{query}");
+    fetch_google_news_lang_cached(query, true).await
+}
+
+pub async fn fetch_google_news_lang_cached(query: &str, id_locale: bool) -> Result<Vec<NewsItem>> {
+    let key = format!("gnews:{}:{query}", if id_locale { "id" } else { "en" });
     if let Ok(map) = news_cache().lock() {
         if let Some((at, n)) = map.get(&key) {
-            if at.elapsed() < std::time::Duration::from_secs(900) {
+            let ttl = if n.is_empty() { 90 } else { 900 };
+            if at.elapsed() < std::time::Duration::from_secs(ttl) {
                 return Ok(n.clone());
             }
         }
     }
-    let n = fetch_google_news(query).await?;
-    if let Ok(mut map) = news_cache().lock() {
-        map.insert(key, (std::time::Instant::now(), n.clone()));
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        fetch_google_news_lang(query, id_locale),
+    )
+    .await
+    {
+        Ok(Ok(n)) => {
+            if let Ok(mut map) = news_cache().lock() {
+                map.insert(key, (std::time::Instant::now(), n.clone()));
+            }
+            Ok(n)
+        }
+        _ => {
+            if let Ok(mut map) = news_cache().lock() {
+                map.insert(key, (std::time::Instant::now(), Vec::new()));
+            }
+            Ok(Vec::new())
+        }
     }
-    Ok(n)
 }
 
 fn strip_tags(s: &str) -> String {
