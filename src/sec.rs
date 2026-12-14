@@ -5,10 +5,19 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 pub fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(sec_user_agent())
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?)
+    use std::sync::OnceLock;
+    static CL: OnceLock<reqwest::Client> = OnceLock::new();
+    Ok(CL
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(sec_user_agent())
+                .pool_max_idle_per_host(12)
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("sec client")
+        })
+        .clone())
 }
 
 async fn get_json(url: &str) -> Result<Value> {
@@ -25,18 +34,37 @@ async fn get_json(url: &str) -> Result<Value> {
     Ok(resp.json().await?)
 }
 
-/// ticker -> (cik10, name) from SEC's public ticker map (no key required).
+/// ticker -> (cik10, name) from SEC's public ticker map (cached in memory + disk).
 pub async fn ticker_map() -> Result<HashMap<String, (String, String)>> {
-    let cache = std::path::PathBuf::from("data/cache/sec_tickers.json");
-    if let Ok(txt) = tokio::fs::read_to_string(&cache).await {
-        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-            return parse_ticker_map(&v);
+    use std::sync::OnceLock;
+    static MEM: OnceLock<tokio::sync::RwLock<Option<HashMap<String, (String, String)>>>> =
+        OnceLock::new();
+    let lock = MEM.get_or_init(|| tokio::sync::RwLock::new(None));
+    {
+        let rd = lock.read().await;
+        if let Some(ref m) = *rd {
+            return Ok(m.clone());
         }
     }
-    let v = get_json("https://www.sec.gov/files/company_tickers.json").await?;
-    let _ = tokio::fs::create_dir_all("data/cache").await;
-    let _ = tokio::fs::write(&cache, serde_json::to_string(&v).unwrap_or_default()).await;
-    parse_ticker_map(&v)
+    let cache = std::path::PathBuf::from("data/cache/sec_tickers.json");
+    let parsed = if let Ok(txt) = tokio::fs::read_to_string(&cache).await {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            parse_ticker_map(&v)?
+        } else {
+            let v = get_json("https://www.sec.gov/files/company_tickers.json").await?;
+            let _ = tokio::fs::create_dir_all("data/cache").await;
+            let _ = tokio::fs::write(&cache, serde_json::to_string(&v).unwrap_or_default()).await;
+            parse_ticker_map(&v)?
+        }
+    } else {
+        let v = get_json("https://www.sec.gov/files/company_tickers.json").await?;
+        let _ = tokio::fs::create_dir_all("data/cache").await;
+        let _ = tokio::fs::write(&cache, serde_json::to_string(&v).unwrap_or_default()).await;
+        parse_ticker_map(&v)?
+    };
+    let mut wr = lock.write().await;
+    *wr = Some(parsed.clone());
+    Ok(parsed)
 }
 
 fn parse_ticker_map(v: &Value) -> Result<HashMap<String, (String, String)>> {
@@ -65,25 +93,30 @@ struct Fact {
     days: f64, // duration length (0 for instant)
 }
 
-fn facts_for(facts: &Value, tags: &[&str]) -> Vec<Fact> {
+fn collect_facts_from_ns(
+    facts: &Value,
+    ns: &str,
+    tags: &[&str],
+    preferred_ccy: Option<&str>,
+) -> Vec<(String, Fact)> {
     let mut all = Vec::new();
+    let Some(ns_obj) = facts.get("facts").and_then(|f| f.get(ns)) else {
+        return all;
+    };
     for tag in tags {
-        if let Some(units) = facts
-            .get("facts")
-            .and_then(|f| f.get("us-gaap"))
-            .and_then(|g| g.get(*tag))
-            .and_then(|t| t.get("units"))
-        {
+        if let Some(units) = ns_obj.get(*tag).and_then(|t| t.get("units")) {
             if let Some(obj) = units.as_object() {
-                // Prefer USD unit when present (avoid mixing currencies); merge
-                // across candidate tags because filers switch tags over time
-                // (e.g. Apple: Revenues -> RevenueFromContract... in 2019).
-                let entries: Vec<(&String, &Value)> = if obj.contains_key("USD") {
-                    obj.iter().filter(|(k, _)| k.as_str() == "USD").collect()
-                } else {
-                    obj.iter().collect()
-                };
-                for (_, arr) in entries {
+                for (unit_key, arr) in obj {
+                    if let Some(want) = preferred_ccy {
+                        if unit_key != want {
+                            continue;
+                        }
+                    } else if unit_key == "shares"
+                        || unit_key == "pure"
+                        || unit_key.contains('/')
+                    {
+                        continue;
+                    }
                     if let Some(items) = arr.as_array() {
                         for it in items {
                             let end = it
@@ -123,14 +156,17 @@ fn facts_for(facts: &Value, tags: &[&str]) -> Vec<Fact> {
                                 }
                                 _ => 0.0,
                             };
-                            all.push(Fact {
-                                end,
-                                val,
-                                form,
-                                filed,
-                                fp,
-                                days,
-                            });
+                            all.push((
+                                unit_key.clone(),
+                                Fact {
+                                    end,
+                                    val,
+                                    form,
+                                    filed,
+                                    fp,
+                                    days,
+                                },
+                            ));
                         }
                     }
                 }
@@ -140,20 +176,57 @@ fn facts_for(facts: &Value, tags: &[&str]) -> Vec<Fact> {
     all
 }
 
+fn choose_reporting_currency(facts: &Value) -> String {
+    use std::collections::{HashMap, HashSet};
+    let mut by_ccy: HashMap<String, HashSet<String>> = HashMap::new();
+    for ns in ["us-gaap", "ifrs-full"] {
+        for (ccy, f) in collect_facts_from_ns(facts, ns, REV, None) {
+            let is_fy = (f.form == "10-K" || f.form == "20-F" || f.form == "40-F")
+                && f.days >= 300.0
+                && f.days <= 400.0;
+            if is_fy && !f.end.is_empty() {
+                by_ccy.entry(ccy).or_default().insert(f.end);
+            }
+        }
+    }
+    // Prefer USD whenever USD has at least 3 distinct full-year filings (e.g. all US domestic
+    // 10-K filers plus ADRs like TSM that publish annual USD convenience translations).
+    if by_ccy.get("USD").map(|s| s.len()).unwrap_or(0) >= 3 {
+        return "USD".to_string();
+    }
+    by_ccy
+        .into_iter()
+        .max_by_key(|(_, s)| s.len())
+        .map(|(k, _)| k)
+        .unwrap_or_else(|| "USD".to_string())
+}
+
+fn facts_for_ccy(facts: &Value, tags: &[&str], ccy: &str) -> Vec<Fact> {
+    let mut out: Vec<Fact> = collect_facts_from_ns(facts, "us-gaap", tags, Some(ccy))
+        .into_iter()
+        .map(|(_, f)| f)
+        .collect();
+    let ifrs = collect_facts_from_ns(facts, "ifrs-full", tags, Some(ccy));
+    out.extend(ifrs.into_iter().map(|(_, f)| f));
+    out
+}
+
 fn pick_duration(facts: &[Fact], end: &str) -> Option<f64> {
-    // Prefer full-year 10-K/20-F facts ending at `end`, latest filed.
+    // Prefer full-year 10-K/20-F/40-F facts ending at `end`, latest filed.
     let mut best: Option<&Fact> = None;
     for f in facts {
         if f.end != end {
             continue;
         }
-        let fy = (f.form == "10-K" || f.form == "20-F") && f.days >= 300.0 && f.days <= 400.0;
+        let fy = (f.form == "10-K" || f.form == "20-F" || f.form == "40-F")
+            && f.days >= 300.0
+            && f.days <= 400.0;
         if !fy {
             continue;
         }
         match best {
             None => best = Some(f),
-            Some(b) if f.filed >= b.filed => best = Some(f),
+            Some(b) if f.filed > b.filed => best = Some(f),
             _ => {}
         }
     }
@@ -169,7 +242,7 @@ fn pick_duration_any(facts: &[Fact], end: &str) -> Option<f64> {
             }
             match best {
                 None => best = Some(f),
-                Some(b) if f.filed >= b.filed => best = Some(f),
+                Some(b) if f.filed > b.filed => best = Some(f),
                 _ => {}
             }
         }
@@ -185,7 +258,7 @@ fn pick_instant(facts: &[Fact], end: &str) -> Option<f64> {
         }
         match best {
             None => best = Some(f),
-            Some(b) if f.filed >= b.filed => best = Some(f),
+            Some(b) if f.filed > b.filed => best = Some(f),
             _ => {}
         }
     }
@@ -197,56 +270,122 @@ const REV: &[&str] = &[
     "RevenueFromContractWithCustomerExcludingAssessedTax",
     "SalesRevenueNet",
     "RevenueFromContractWithCustomerIncludingAssessedTax",
+    // IFRS-full tags (Form 20-F foreign private issuers e.g. TSM, ASML, NVO, SAP, SONY)
+    "Revenue",
+    "RevenueFromContractsWithCustomers",
+    "RevenueFromSaleOfGoods",
 ];
-const NETINC: &[&str] = &["NetIncomeLoss", "ProfitLoss"];
+const NETINC: &[&str] = &[
+    "NetIncomeLoss",
+    "ProfitLossAttributableToOwnersOfParent",
+    "ProfitLoss",
+];
 const GROSS: &[&str] = &["GrossProfit"];
-const OPINC: &[&str] = &["OperatingIncomeLoss"];
+const OPINC: &[&str] = &[
+    "OperatingIncomeLoss",
+    "ProfitLossFromOperatingActivities",
+];
 const COGS: &[&str] = &[
     "CostOfRevenue",
     "CostOfGoodsAndServicesSold",
     "CostOfGoodsSold",
+    "CostOfSales",
 ];
 const INTEXP: &[&str] = &[
     "InterestExpense",
     "InterestExpenseDebt",
     "InterestAndDebtExpense",
+    "FinanceCosts",
 ];
 const INTINC: &[&str] = &[
     "InterestIncome",
     "InterestIncomeOperating",
     "InvestmentIncomeInterest",
+    "FinanceIncome",
+    "RevenueFromInterest",
 ];
-const TAX: &[&str] = &["IncomeTaxExpenseBenefit"];
-const PRETAX: &[&str] = &["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryNoncontrollingInterestAdjustment", "IncomeLossFromContinuingOperationsBeforeIncomeTaxes"];
+const TAX: &[&str] = &[
+    "IncomeTaxExpenseBenefit",
+    "IncomeTaxExpenseContinuingOperations",
+];
+const PRETAX: &[&str] = &[
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryNoncontrollingInterestAdjustment",
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxes",
+    "ProfitLossBeforeTax",
+    "AccountingProfit",
+];
 const DA: &[&str] = &[
     "DepreciationDepletionAndAmortization",
     "DepreciationAmortizationAndAccretionNet",
     "Depreciation",
+    "DepreciationAndAmortisationExpense",
+    "DepreciationExpense",
 ];
+const AMORT_IFRS: &[&str] = &["AmortisationExpense"];
 const CAPEX: &[&str] = &[
     "PaymentsToAcquirePropertyPlantAndEquipment",
     "PaymentsToAcquireProductiveAssets",
+    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+    "PurchaseOfPropertyPlantAndEquipment",
 ];
-const CFO: &[&str] = &["NetCashProvidedByUsedInOperatingActivities"];
+const CFO: &[&str] = &[
+    "NetCashProvidedByUsedInOperatingActivities",
+    "CashFlowsFromUsedInOperatingActivities",
+];
 const DIVPAID: &[&str] = &[
     "PaymentsOfDividendsCommonStock",
     "DividendsCommonStockCashPaid",
     "PaymentsOfDividends",
+    "DividendsPaidClassifiedAsFinancingActivities",
+    "DividendsPaid",
 ];
 const ASSETS: &[&str] = &["Assets"];
 const LIAB: &[&str] = &["Liabilities"];
 const EQUITY: &[&str] = &[
     "StockholdersEquity",
     "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+    "EquityAttributableToOwnersOfParent",
+    "Equity",
 ];
-const CASH: &[&str] = &["CashAndCashEquivalentsAtCarryingValue", "Cash"];
-const REC: &[&str] = &["AccountsReceivableNetCurrent", "ReceivablesNetCurrent"];
-const INV: &[&str] = &["InventoryNet", "InventoryFinishedGoods"];
-const PAY: &[&str] = &["AccountsPayableCurrent", "AccruedLiabilitiesCurrent"];
-const CURA: &[&str] = &["AssetsCurrent"];
-const CURL: &[&str] = &["LiabilitiesCurrent"];
-const DEBTCUR: &[&str] = &["DebtCurrent", "ShortTermDebt", "LongTermDebtCurrent"];
-const DEBTLT: &[&str] = &["LongTermDebtNoncurrent", "LongTermDebt"];
+const CASH: &[&str] = &[
+    "CashAndCashEquivalentsAtCarryingValue",
+    "Cash",
+    "CashAndCashEquivalents",
+];
+const REC: &[&str] = &[
+    "AccountsReceivableNetCurrent",
+    "ReceivablesNetCurrent",
+    "CurrentTradeReceivables",
+    "TradeAndOtherCurrentReceivables",
+];
+const INV: &[&str] = &[
+    "InventoryNet",
+    "InventoryFinishedGoods",
+    "Inventories",
+];
+const PAY: &[&str] = &[
+    "AccountsPayableCurrent",
+    "AccruedLiabilitiesCurrent",
+    "TradeAndOtherCurrentPayablesToTradeSuppliers",
+    "TradeAndOtherCurrentPayables",
+];
+const CURA: &[&str] = &["AssetsCurrent", "CurrentAssets"];
+const CURL: &[&str] = &["LiabilitiesCurrent", "CurrentLiabilities"];
+const DEBTCUR: &[&str] = &[
+    "DebtCurrent",
+    "ShortTermDebt",
+    "LongTermDebtCurrent",
+    "CurrentPortionOfLongtermBorrowings",
+    "ShorttermBorrowings",
+    "CurrentBondsIssuedAndCurrentPortionOfNoncurrentBondsIssued",
+];
+const DEBTLT: &[&str] = &[
+    "LongTermDebtNoncurrent",
+    "LongTermDebt",
+    "NoncurrentPortionOfNoncurrentBondsIssued",
+    "LongtermBorrowings",
+    "NoncurrentBorrowings",
+];
 const LOANS: &[&str] = &[
     "LoansAndLeasesReceivableNetReportedAmount",
     "FinancingReceivableExcludingAccruedInterestIncomeCurrent",
@@ -256,6 +395,7 @@ const DEPOSITS: &[&str] = &["Deposits", "DepositsFromCustomers"];
 const PPE: &[&str] = &[
     "PropertyPlantAndEquipmentNet",
     "PropertyPlantAndEquipmentGross",
+    "PropertyPlantAndEquipment",
 ];
 
 pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<FinancialStatement>> {
@@ -288,7 +428,8 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
         .unwrap_or(ticker)
         .to_string();
 
-    let rev_f = facts_for(&facts, REV);
+    let ccy = choose_reporting_currency(&facts);
+    let rev_f = facts_for_ccy(&facts, REV, &ccy);
     let mut ends: Vec<String> = rev_f
         .iter()
         .filter(|f| {
@@ -305,32 +446,33 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
         ends = ends[ends.len() - 8..].to_vec();
     }
 
-    let f_net = facts_for(&facts, NETINC);
-    let f_gross = facts_for(&facts, GROSS);
-    let f_op = facts_for(&facts, OPINC);
-    let f_cogs = facts_for(&facts, COGS);
-    let f_intexp = facts_for(&facts, INTEXP);
-    let f_intinc = facts_for(&facts, INTINC);
-    let f_tax = facts_for(&facts, TAX);
-    let f_pretax = facts_for(&facts, PRETAX);
-    let f_da = facts_for(&facts, DA);
-    let f_capex = facts_for(&facts, CAPEX);
-    let f_cfo = facts_for(&facts, CFO);
-    let f_div = facts_for(&facts, DIVPAID);
-    let f_assets = facts_for(&facts, ASSETS);
-    let f_liab = facts_for(&facts, LIAB);
-    let f_eq = facts_for(&facts, EQUITY);
-    let f_cash = facts_for(&facts, CASH);
-    let f_rec = facts_for(&facts, REC);
-    let f_inv = facts_for(&facts, INV);
-    let f_pay = facts_for(&facts, PAY);
-    let f_cura = facts_for(&facts, CURA);
-    let f_curl = facts_for(&facts, CURL);
-    let f_dc = facts_for(&facts, DEBTCUR);
-    let f_dlt = facts_for(&facts, DEBTLT);
-    let f_loans = facts_for(&facts, LOANS);
-    let f_deps = facts_for(&facts, DEPOSITS);
-    let f_ppe = facts_for(&facts, PPE);
+    let f_net = facts_for_ccy(&facts, NETINC, &ccy);
+    let f_gross = facts_for_ccy(&facts, GROSS, &ccy);
+    let f_op = facts_for_ccy(&facts, OPINC, &ccy);
+    let f_cogs = facts_for_ccy(&facts, COGS, &ccy);
+    let f_intexp = facts_for_ccy(&facts, INTEXP, &ccy);
+    let f_intinc = facts_for_ccy(&facts, INTINC, &ccy);
+    let f_tax = facts_for_ccy(&facts, TAX, &ccy);
+    let f_pretax = facts_for_ccy(&facts, PRETAX, &ccy);
+    let f_da = facts_for_ccy(&facts, DA, &ccy);
+    let f_amort = facts_for_ccy(&facts, AMORT_IFRS, &ccy);
+    let f_capex = facts_for_ccy(&facts, CAPEX, &ccy);
+    let f_cfo = facts_for_ccy(&facts, CFO, &ccy);
+    let f_div = facts_for_ccy(&facts, DIVPAID, &ccy);
+    let f_assets = facts_for_ccy(&facts, ASSETS, &ccy);
+    let f_liab = facts_for_ccy(&facts, LIAB, &ccy);
+    let f_eq = facts_for_ccy(&facts, EQUITY, &ccy);
+    let f_cash = facts_for_ccy(&facts, CASH, &ccy);
+    let f_rec = facts_for_ccy(&facts, REC, &ccy);
+    let f_inv = facts_for_ccy(&facts, INV, &ccy);
+    let f_pay = facts_for_ccy(&facts, PAY, &ccy);
+    let f_cura = facts_for_ccy(&facts, CURA, &ccy);
+    let f_curl = facts_for_ccy(&facts, CURL, &ccy);
+    let f_dc = facts_for_ccy(&facts, DEBTCUR, &ccy);
+    let f_dlt = facts_for_ccy(&facts, DEBTLT, &ccy);
+    let f_loans = facts_for_ccy(&facts, LOANS, &ccy);
+    let f_deps = facts_for_ccy(&facts, DEPOSITS, &ccy);
+    let f_ppe = facts_for_ccy(&facts, PPE, &ccy);
     let shares_facts: Vec<Fact> = {
         // dei namespace
         let mut v = Vec::new();
@@ -379,7 +521,12 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
         let fy: i64 = end.get(0..4).and_then(|s| s.parse().ok()).unwrap_or(0);
         let revenue = pick_duration(&rev_f, end);
         let operating_income = pick_duration(&f_op, end);
-        let depreciation = pick_duration(&f_da, end);
+        let depreciation = match (pick_duration(&f_da, end), pick_duration(&f_amort, end)) {
+            (Some(d), Some(a)) => Some(d.abs() + a.abs()),
+            (Some(d), None) => Some(d.abs()),
+            (None, Some(a)) => Some(a.abs()),
+            _ => None,
+        };
         let ebitda = match (operating_income, depreciation) {
             (Some(o), Some(d)) => Some(o + d.abs()),
             (Some(o), None) => Some(o),
@@ -411,7 +558,7 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
             market: Market::Us,
             period_end: end.clone(),
             fiscal_year: fy,
-            currency: "USD".to_string(),
+            currency: ccy.clone(),
             is_bank,
             source: format!("SEC EDGAR XBRL companyfacts CIK{}", cik10),
             revenue,
@@ -452,18 +599,20 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
     Ok(out)
 }
 
-/// Download latest 10-K (or 20-F) primary document, strip HTML to text,
-/// return (mda_snippet, risk_snippet) capped in size.
-pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
-    let cache_mda = std::path::PathBuf::from(format!("data/cache/sec_sections_{}_mda.txt", cik10));
-    let cache_risk =
-        std::path::PathBuf::from(format!("data/cache/sec_sections_{}_risk.txt", cik10));
-    if let (Ok(m), Ok(r)) = (
-        tokio::fs::read_to_string(&cache_mda).await,
-        tokio::fs::read_to_string(&cache_risk).await,
-    ) {
-        if !m.is_empty() && !r.is_empty() {
-            return Ok((m, r));
+/// Return (url, form, filing_date) for the latest 10-K / 20-F / 40-F of a CIK, cached on disk.
+pub async fn latest_10k_meta(cik10: &str) -> Result<(String, String, String)> {
+    let cache = std::path::PathBuf::from(format!("data/cache/sec_10k_meta_{}.json", cik10));
+    if let Ok(txt) = tokio::fs::read_to_string(&cache).await {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if let (Some(u), Some(f), Some(d)) = (
+                v.get("url").and_then(|x| x.as_str()),
+                v.get("form").and_then(|x| x.as_str()),
+                v.get("date").and_then(|x| x.as_str()),
+            ) {
+                if !u.is_empty() {
+                    return Ok((u.to_string(), f.to_string(), d.to_string()));
+                }
+            }
         }
     }
     let sub = get_json(&format!(
@@ -502,6 +651,8 @@ pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
         }
     }
     let i = idx_found.context("No 10-K/20-F filing found in SEC submissions")?;
+    let form = forms[i].clone();
+    let filing_date = get_col("filingDate", i, "");
     let accession = get_col("accessionNumber", i, "");
     let primary = get_col("primaryDocument", i, "");
     let accession_nodash = accession.replace('-', "");
@@ -510,6 +661,31 @@ pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
         "https://www.sec.gov/Archives/edgar/data/{}/{}/{}",
         cik_int, accession_nodash, primary
     );
+    let _ = tokio::fs::create_dir_all("data/cache").await;
+    let _ = tokio::fs::write(
+        &cache,
+        serde_json::json!({"url": url, "form": form, "date": filing_date}).to_string(),
+    )
+    .await;
+    Ok((url, form, filing_date))
+}
+
+/// Download latest 10-K (or 20-F / 40-F) primary document, strip HTML to text,
+/// return (mda_snippet, risk_snippet) up to 28,000 chars each.
+pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
+    let cache_mda =
+        std::path::PathBuf::from(format!("data/cache/sec_sections_v2_{}_mda.txt", cik10));
+    let cache_risk =
+        std::path::PathBuf::from(format!("data/cache/sec_sections_v2_{}_risk.txt", cik10));
+    if let (Ok(m), Ok(r)) = (
+        tokio::fs::read_to_string(&cache_mda).await,
+        tokio::fs::read_to_string(&cache_risk).await,
+    ) {
+        if !m.is_empty() && !r.is_empty() {
+            return Ok((m, r));
+        }
+    }
+    let (url, _form, _date) = latest_10k_meta(cik10).await?;
     let c = client()?;
     let html = c
         .get(&url)
@@ -519,8 +695,23 @@ pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
         .text()
         .await?;
     let text = html_to_text(&html);
-    let mda = snippet_around(&text, &["management's discussion", "item 7"], 9000);
-    let risk = snippet_around(&text, &["item 1a", "risk factors"], 9000);
+    let mda = snippet_around(
+        &text,
+        &[
+            "management's discussion",
+            "operating and financial review",
+            "item 7.",
+            "item 7 ",
+            "item 5.",
+            "item 5 ",
+        ],
+        28000,
+    );
+    let risk = snippet_around(
+        &text,
+        &["item 1a", "item 3.d", "item 3d", "risk factors"],
+        24000,
+    );
     let _ = tokio::fs::create_dir_all("data/cache").await;
     let _ = tokio::fs::write(&cache_mda, &mda).await;
     let _ = tokio::fs::write(&cache_risk, &risk).await;
@@ -567,7 +758,11 @@ pub fn snippet_around(text: &str, needles: &[&str], max_chars: usize) -> String 
                 continue;
             }
             let window_end = (pos + 6000).min(lower.len());
-            let window = &lower[pos..window_end];
+            let mut we = window_end;
+            while we > pos && !lower.is_char_boundary(we) {
+                we -= 1;
+            }
+            let window = &lower[pos..we];
             let score: i64 = scoring
                 .iter()
                 .map(|w| window.matches(w).count() as i64)
@@ -577,8 +772,11 @@ pub fn snippet_around(text: &str, needles: &[&str], max_chars: usize) -> String 
                 best_pos = pos;
             }
         }
-        let start = best_pos.saturating_sub(200);
-        return text.chars().skip(start).take(max_chars).collect();
+        let mut start = best_pos.saturating_sub(200).min(text.len());
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        return text[start..].chars().take(max_chars).collect();
     }
     text.chars().take(max_chars).collect()
 }

@@ -181,14 +181,18 @@ async fn main() -> Result<()> {
                 "model_{}_{}.xlsx",
                 a.info.ticker, a.latest.fiscal_year
             ));
-            if let Err(e) = excel::write_model(
+            let secs = database
+                .get_sections(&a.info.ticker, a.info.market)
+                .unwrap_or_default();
+            let mda_text = secs.get("mda").cloned().unwrap_or_default();
+            let risk_text = secs.get("risk").cloned().unwrap_or_default();
+            let esg_text = secs.get("sustainability").cloned().unwrap_or_default();
+            if let Err(e) = excel::write_full_model(
                 xlsx_path.to_str().context("non-UTF8 output path")?,
-                &a.info.ticker,
-                &a.statements,
-                &a.ratios,
-                Some(&a.valuation),
-                Some(&a.assumptions),
-                &a.peers,
+                &a,
+                &mda_text,
+                &risk_text,
+                &esg_text,
             ) {
                 eprintln!("warning: Excel export failed: {e}");
             }

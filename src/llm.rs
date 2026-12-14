@@ -1,11 +1,38 @@
 use crate::config::{LlmProvider, Settings};
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .build()?)
+    use std::sync::OnceLock;
+    static CL: OnceLock<reqwest::Client> = OnceLock::new();
+    Ok(CL
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(8)
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(180))
+                .build()
+                .expect("llm client")
+        })
+        .clone())
+}
+
+fn sanitize_model(settings: &Settings) -> Result<String> {
+    let model_raw = if settings.model.trim().is_empty() {
+        settings.provider.default_model().to_string()
+    } else {
+        settings.model.trim().to_string()
+    };
+    let model: String = model_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(*c))
+        .take(128)
+        .collect();
+    if model.is_empty() || model.contains("..") {
+        anyhow::bail!("Invalid LLM model identifier");
+    }
+    Ok(model)
 }
 
 /// One completion call. system+user -> assistant text.
@@ -17,11 +44,7 @@ pub async fn complete(
     max_tokens: u32,
 ) -> Result<String> {
     let key = settings.resolved_key();
-    let model = if settings.model.trim().is_empty() {
-        settings.provider.default_model().to_string()
-    } else {
-        settings.model.clone()
-    };
+    let model = sanitize_model(settings)?;
     let c = client()?;
     match settings.provider {
         LlmProvider::Gemini => {
@@ -104,8 +127,11 @@ pub async fn complete(
             let base = if settings.base_url.trim().is_empty() {
                 settings.provider.default_base_url().to_string()
             } else {
-                settings.base_url.trim_end_matches('/').to_string()
+                settings.base_url.trim().trim_end_matches('/').to_string()
             };
+            if !(base.starts_with("https://") || base.starts_with("http://")) {
+                anyhow::bail!("Custom LLM base_url must start with https:// or http://");
+            }
             let url = format!("{}/chat/completions", base);
             let mut req = c.post(&url).json(&json!({
                 "model": model,
@@ -269,5 +295,229 @@ pub async fn web_search(
                  News from Yahoo/IDX announcements is always available without a search key."
             )
         }
+    }
+}
+
+/// Parse one SSE `data:` JSON payload into a text delta for Gemini, Anthropic, or OpenAI-compatible APIs.
+pub fn extract_sse_delta(provider: &LlmProvider, data_payload: &str) -> Option<String> {
+    let payload = data_payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let v: Value = serde_json::from_str(payload).ok()?;
+    match provider {
+        LlmProvider::Gemini => {
+            let parts = v
+                .get("candidates")
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+                .and_then(|cand| cand.get("content"))
+                .and_then(|ct| ct.get("parts"))
+                .and_then(|p| p.as_array())?;
+            let txt: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect();
+            if txt.is_empty() { None } else { Some(txt) }
+        }
+        LlmProvider::Anthropic => {
+            if v.get("type").and_then(|t| t.as_str()) != Some("content_block_delta") {
+                return None;
+            }
+            let txt = v
+                .get("delta")
+                .and_then(|d| d.get("text"))
+                .and_then(|t| t.as_str())?;
+            if txt.is_empty() { None } else { Some(txt.to_string()) }
+        }
+        _ => {
+            let txt = v
+                .get("choices")
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+                .and_then(|ch| ch.get("delta"))
+                .and_then(|d| d.get("content"))
+                .and_then(|t| t.as_str())?;
+            if txt.is_empty() { None } else { Some(txt.to_string()) }
+        }
+    }
+}
+
+/// Native token-streaming completion across Gemini, Anthropic, and OpenAI-compatible providers.
+/// Validates HTTP status before returning the receiver so callers can cleanly fall back on error.
+pub async fn complete_stream(
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<tokio::sync::mpsc::Receiver<Result<String>>> {
+    let key = settings.resolved_key();
+    let model = sanitize_model(settings)?;
+    let c = client()?;
+    let provider = settings.provider.clone();
+
+    let resp = match provider {
+        LlmProvider::Gemini => {
+            let k = key.context("Gemini API key not set (Settings page or GEMINI_API_KEY)")?;
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+                model
+            );
+            let body = json!({
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"parts": [{"text": user}]}],
+                "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2}
+            });
+            c.post(&url)
+                .header("x-goog-api-key", k)
+                .json(&body)
+                .send()
+                .await?
+        }
+        LlmProvider::Anthropic => {
+            let k =
+                key.context("Anthropic API key not set (Settings page or ANTHROPIC_API_KEY)")?;
+            let body = json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "temperature": 0.2,
+                "stream": true,
+                "system": system,
+                "messages": [{"role": "user", "content": user}]
+            });
+            c.post("https://api.anthropic.com/v1/messages")
+                .header("x-api-key", k)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .json(&body)
+                .send()
+                .await?
+        }
+        _ => {
+            let base = if settings.base_url.trim().is_empty() {
+                provider.default_base_url().to_string()
+            } else {
+                settings.base_url.trim().trim_end_matches('/').to_string()
+            };
+            if !(base.starts_with("https://") || base.starts_with("http://")) {
+                anyhow::bail!("Custom LLM base_url must start with https:// or http://");
+            }
+            let url = format!("{}/chat/completions", base);
+            let mut req = c.post(&url).json(&json!({
+                "model": model,
+                "stream": true,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user}
+                ],
+                "temperature": 0.2,
+                "max_tokens": max_tokens
+            }));
+            if let Some(k) = &key {
+                req = req.header("Authorization", format!("Bearer {}", k));
+            }
+            req.send().await?
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let err_txt = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "LLM stream HTTP {status}: {}",
+            err_txt.chars().take(320).collect::<String>()
+        );
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String>>(64);
+    tokio::spawn(async move {
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(bytes) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(nl) = buf.find('\n') {
+                        let line = buf[..nl].trim_end_matches('\r').to_string();
+                        buf.drain(..=nl);
+                        let trimmed = line.trim();
+                        if let Some(data) = trimmed
+                            .strip_prefix("data:")
+                            .or_else(|| trimmed.strip_prefix("data: "))
+                        {
+                            if let Some(delta) = extract_sse_delta(&provider, data) {
+                                if tx.send(Ok(delta)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow::anyhow!("stream read error: {e}"))).await;
+                    return;
+                }
+            }
+        }
+        // Flush any trailing line without newline
+        let rem = buf.trim();
+        if let Some(data) = rem.strip_prefix("data:") {
+            if let Some(delta) = extract_sse_delta(&provider, data) {
+                let _ = tx.send(Ok(delta)).await;
+            }
+        }
+    });
+
+    Ok(rx)
+}
+
+/// One-time background LLM distillation pass (Hybrid Option B):
+/// converts verified financial metrics + page-cited local highlights from all 3 PDFs into
+/// a compact institutional Filing Intelligence Brief cached in SQLite for fast future chats.
+pub async fn distill_filing_brief(
+    settings: &Settings,
+    ticker: &str,
+    name: &str,
+    local_brief: &str,
+) -> Result<(String, String)> {
+    let model = sanitize_model(settings)?;
+    let system = "You are a senior institutional equity research analyst. Distill the supplied verified financial metrics and page-cited filing extracts into a crisp, dense Filing Intelligence Brief (<= 550 words). Organize into 4 short bullet sections: 1) Financial Baseline & Quality, 2) Core Business Drivers & Guidance, 3) Key Risk Factors, 4) Sustainability & Governance. Preserve exact numbers and page citations like [Annual p.26] or [ESG p.18]. Never invent facts or figures.";
+    let user = format!(
+        "Company: {ticker} ({name})\n\n[Pre-Extracted Verified Data & Page-Cited Highlights]\n{local_brief}"
+    );
+    let distilled = complete(settings, system, &user, 850).await?;
+    let trimmed = distilled.trim().to_string();
+    if trimmed.len() < 80 {
+        anyhow::bail!("Distilled filing brief too short");
+    }
+    Ok((trimmed, model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sse_deltas_across_providers() {
+        let gem = r#"{"candidates":[{"content":{"parts":[{"text":"Hello "},{"text":"TSMC"}]}}]}"#;
+        assert_eq!(
+            extract_sse_delta(&LlmProvider::Gemini, gem).as_deref(),
+            Some("Hello TSMC")
+        );
+
+        let ant = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Margin 56%"}}"#;
+        assert_eq!(
+            extract_sse_delta(&LlmProvider::Anthropic, ant).as_deref(),
+            Some("Margin 56%")
+        );
+        let ant_ping = r#"{"type":"ping"}"#;
+        assert_eq!(extract_sse_delta(&LlmProvider::Anthropic, ant_ping), None);
+
+        let oai = r#"{"choices":[{"delta":{"content":"Net zero 2050"}}]}"#;
+        assert_eq!(
+            extract_sse_delta(&LlmProvider::OpenAi, oai).as_deref(),
+            Some("Net zero 2050")
+        );
+        assert_eq!(extract_sse_delta(&LlmProvider::OpenAi, "[DONE]"), None);
     }
 }

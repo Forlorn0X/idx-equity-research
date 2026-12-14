@@ -194,6 +194,12 @@ pub struct Consensus {
     pub pbv: Option<f64>,
     pub dividend_yield: Option<f64>,
     pub ev_ebitda: Option<f64>,
+    #[serde(default)]
+    pub roe: Option<f64>,
+    #[serde(default)]
+    pub profit_margin: Option<f64>,
+    #[serde(default)]
+    pub revenue_growth: Option<f64>,
     pub source: String,
 }
 
