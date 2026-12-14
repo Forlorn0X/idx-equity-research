@@ -340,7 +340,8 @@ def fetch_idx_bundle(ticker, outdir):
             url = path if str(path).startswith("http") else f"https://www.idx.co.id{path}"
             try:
                 r = session.get(url, timeout=120)
-            except Exception:
+            except Exception as e:
+                print(f"IDX fetch {url}: {e}", file=sys.stderr)
                 continue
             if r.status_code == 200 and r.content[:4] == b"%PDF":
                 dest = os.path.join(outdir, f"{ticker}_{kind}.pdf")
@@ -369,7 +370,8 @@ def fetch_idx_bundle(ticker, outdir):
                     if len(txt) > 600:
                         break
                 doc.close()
-            except Exception:
+            except Exception as e:
+                print(f"cover classify {path}: {e}", file=sys.stderr)
                 return None
             txt = re.sub(r"[\s ]+", " ", txt).lower()
             first = txt[:600]
@@ -421,7 +423,8 @@ def fetch_idx_bundle(ticker, outdir):
             url = path if str(path).startswith("http") else f"https://www.idx.co.id{path}"
             try:
                 r = session.get(url, timeout=180, stream=True)
-            except Exception:
+            except Exception as e:
+                print(f"IDX download {url}: {e}", file=sys.stderr)
                 continue
             clen = r.headers.get("Content-Length")
             try:
@@ -432,7 +435,8 @@ def fetch_idx_bundle(ticker, outdir):
                 continue
             try:
                 content = b"".join(r.iter_content(65536))
-            except Exception:
+            except Exception as e:
+                print(f"IDX read {url}: {e}", file=sys.stderr)
                 continue
             if r.status_code == 200 and content[:4] == b"%PDF" and len(content) >= 50_000:
                 tmp = os.path.join(cand_dir, f"cand_{len(downloaded)}.pdf")
