@@ -65,11 +65,7 @@ pub fn extract_domain(url: &str) -> Option<String> {
 
 async fn get_json(url: &str) -> Result<Value> {
     let c = client()?;
-    let resp = c
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
+    let resp = crate::http_retry::send(c.get(url).header("Accept", "application/json")).await?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -509,15 +505,30 @@ async fn yahoo_crumb_client() -> Option<(reqwest::Client, String)> {
     }
     let _ =
         tokio::time::timeout(Duration::from_secs(4), c.get("https://fc.yahoo.com").send()).await;
-    let resp = tokio::time::timeout(
+    let resp = match tokio::time::timeout(
         Duration::from_secs(4),
         c.get("https://query2.finance.yahoo.com/v1/test/getcrumb")
             .send(),
     )
     .await
-    .ok()?
-    .ok()?;
-    let text = resp.text().await.ok()?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            eprintln!("Yahoo crumb request: {e}");
+            return None;
+        }
+        Err(_) => {
+            eprintln!("Yahoo crumb request timed out");
+            return None;
+        }
+    };
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Yahoo crumb body: {e}");
+            return None;
+        }
+    };
     let crumb = text.trim().to_string();
     if crumb.len() >= 5 && crumb.len() <= 64 && !crumb.contains('<') {
         *wr = Some((Instant::now(), crumb.clone()));
@@ -531,12 +542,7 @@ async fn yahoo_authed_json(url: &str) -> Result<Value> {
     match yahoo_crumb_client().await {
         Some((c, crumb)) => {
             let full = format!("{}&crumb={}", url, crumb);
-            match c
-                .get(&full)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            {
+            match crate::http_retry::send(c.get(&full).header("Accept", "application/json")).await {
                 Ok(resp) if resp.status().is_success() => {
                     Ok(resp.json().await.unwrap_or(Value::Null))
                 }
@@ -782,12 +788,7 @@ pub async fn fetch_consensus(symbol: &str) -> Result<Consensus> {
                 "https://query2.finance.yahoo.com/v10/finance/quoteSummary/{}?modules={}&crumb={}",
                 symbol, modules, crumb
             );
-            match c
-                .get(&url)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            {
+            match crate::http_retry::send(c.get(&url).header("Accept", "application/json")).await {
                 Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or(Value::Null),
                 _ => {
                     let fallback = format!(
@@ -990,7 +991,7 @@ pub async fn fetch_news(symbol: &str) -> Result<Vec<NewsItem>> {
         symbol
     );
     let c = client()?;
-    let resp = c.get(&url).send().await?;
+    let resp = crate::http_retry::send(c.get(&url)).await?;
     if !resp.status().is_success() {
         anyhow::bail!("Yahoo news RSS HTTP {}", resp.status());
     }
@@ -1011,11 +1012,7 @@ pub async fn fetch_google_news_lang(query: &str, id_locale: bool) -> Result<Vec<
         format!("https://news.google.com/rss/search?q={q}+when:7d&hl=en-US&gl=US&ceid=US:en")
     };
     let c = client()?;
-    let resp = c
-        .get(&url)
-        .header("Accept", "application/rss+xml")
-        .send()
-        .await?;
+    let resp = crate::http_retry::send(c.get(&url).header("Accept", "application/rss+xml")).await?;
     if !resp.status().is_success() {
         anyhow::bail!("Google News RSS HTTP {}", resp.status());
     }
