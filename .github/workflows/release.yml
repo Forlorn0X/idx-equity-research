@@ -5,7 +5,18 @@ on:
 permissions:
   contents: write
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy -- -D warnings
+      - run: cargo test
   build:
+    needs: test
     strategy:
       matrix:
         include:
@@ -15,7 +26,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: idxresearch-windows-x64
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             asset: idxresearch-macos-x64
     runs-on: ${{ matrix.os }}
@@ -26,19 +37,22 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Build Rust binary
         run: cargo build --release --target ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@v5
       - name: Build frozen Python PDF worker
         shell: bash
         run: |
-          pip install PyMuPDF pdfplumber curl-cffi beautifulsoup4 pyinstaller
-          pyinstaller --onefile --name idx-pdf-worker python-worker/worker.py
+          uv sync --frozen --project python-worker
+          uv run --project python-worker --with "pyinstaller==6.20.0" \
+            pyinstaller --onefile --name idx-pdf-worker python-worker/worker.py
       - name: Package release zip
         shell: bash
         run: |
-          mkdir -p dist/python-worker
-          cp target/${{ matrix.target }}/release/idxresearch* dist/ 2>/dev/null || cp target/${{ matrix.target }}/release/idxresearch.exe dist/
-          cp dist/idx-pdf-worker* dist/python-worker/ 2>/dev/null || true
-          cd dist && zip -r ../${{ matrix.asset }}.zip . && cd ..
-          sha256sum ${{ matrix.asset }}.zip > ${{ matrix.asset }}.zip.sha256 || shasum -a 256 ${{ matrix.asset }}.zip > ${{ matrix.asset }}.zip.sha256
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/idxresearch.exe" dist/ 2>/dev/null || cp "target/${{ matrix.target }}/release/idxresearch" dist/
+          if [ -f idx-pdf-worker.exe ]; then cp idx-pdf-worker.exe dist/; else cp idx-pdf-worker dist/; fi
+          ls dist/idx-pdf-worker* > /dev/null
+          cd dist && zip -r "../${{ matrix.asset }}.zip" . && cd ..
+          sha256sum "${{ matrix.asset }}.zip" > "${{ matrix.asset }}.zip.sha256" || shasum -a 256 "${{ matrix.asset }}.zip" > "${{ matrix.asset }}.zip.sha256"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
