@@ -176,7 +176,8 @@ impl Db {
         )?;
         let rows = stmt.query_map(params![ticker, market.as_str()], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
-        for payload in rows.flatten() {
+        for payload in rows {
+            let payload = payload?;
             if let Ok(s) = serde_json::from_str::<FinancialStatement>(&payload) {
                 out.push(s);
             }
@@ -234,7 +235,8 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row?;
             out.push(NewsItem {
                 title: row.0,
                 link: row.1,
@@ -285,7 +287,8 @@ impl Db {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         let mut out = std::collections::HashMap::new();
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row?;
             out.insert(row.0, row.1);
         }
         Ok(out)
@@ -356,7 +359,8 @@ impl Db {
         let mut stmt = c.prepare("SELECT ticker,market FROM watchlist ORDER BY rowid ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row?;
             out.push((
                 row.0,
                 if row.1 == "US" {
@@ -588,8 +592,8 @@ impl Db {
             })
         })?;
         let mut out = Vec::new();
-        for ch in rows.flatten() {
-            out.push(ch);
+        for ch in rows {
+            out.push(ch?);
         }
         Ok(out)
     }
