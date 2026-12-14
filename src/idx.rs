@@ -24,18 +24,18 @@ fn idx_client() -> Result<reqwest::Client> {
 async fn idx_get(endpoint: &str, params: &[(&str, String)]) -> Result<Value> {
     let url = format!("https://www.idx.co.id/primary/{}", endpoint);
     let c = idx_client()?;
-    let resp = c
-        .get(&url)
-        .header("Accept", "application/json, text/plain, */*")
-        .header("Accept-Language", "en-US,en;q=0.9,id;q=0.8")
-        .header(
-            "Referer",
-            "https://www.idx.co.id/id/data-pasar/ringkasan-perdagangan/",
-        )
-        .query(params)
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?;
+    let resp = crate::http_retry::send(
+        c.get(&url)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", "en-US,en;q=0.9,id;q=0.8")
+            .header(
+                "Referer",
+                "https://www.idx.co.id/id/data-pasar/ringkasan-perdagangan/",
+            )
+            .query(params),
+    )
+    .await
+    .with_context(|| format!("GET {url}"))?;
     if !resp.status().is_success() {
         anyhow::bail!("IDX {endpoint} -> HTTP {}", resp.status());
     }
@@ -247,7 +247,7 @@ pub async fn find_pdf_links(keyword: &str) -> Result<Vec<String>> {
 
 pub async fn download_url(url: &str, dest: &std::path::Path) -> Result<()> {
     let c = idx_client()?;
-    let resp = c.get(url).send().await?;
+    let resp = crate::http_retry::send(c.get(url)).await?;
     if !resp.status().is_success() {
         anyhow::bail!("download {url} -> HTTP {}", resp.status());
     }

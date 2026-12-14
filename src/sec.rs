@@ -22,10 +22,7 @@ pub fn client() -> Result<reqwest::Client> {
 
 async fn get_json(url: &str) -> Result<Value> {
     let c = client()?;
-    let resp = c
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
+    let resp = crate::http_retry::send(c.get(url).header("Accept", "application/json"))
         .await
         .with_context(|| format!("GET {url}"))?;
     if !resp.status().is_success() {
@@ -677,9 +674,7 @@ pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
     }
     let (url, _form, _date) = latest_10k_meta(cik10).await?;
     let c = client()?;
-    let html = c
-        .get(&url)
-        .send()
+    let html = crate::http_retry::send(c.get(&url))
         .await
         .with_context(|| format!("GET filing {url}"))?
         .text()

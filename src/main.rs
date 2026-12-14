@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod esg;
 mod excel;
+mod http_retry;
 mod idx;
 mod llm;
 mod models;
