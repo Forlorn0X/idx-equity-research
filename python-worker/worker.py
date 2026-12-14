@@ -3,7 +3,8 @@
 IDX/US PDF extraction worker (Python sidecar).
 
 Usage:  python worker.py <pdf_path>
-Stdout: exactly one JSON object:
+        python worker.py --version
+Stdout: one line starting with IDXJSON: followed by exactly one JSON object:
 {
   "fields": {"revenue": {"value": 123, "page": 3, "raw": "..."}, ...},
   "scale": 1000000,          # multiplier implied by "dalam jutaan rupiah" etc.
@@ -21,6 +22,13 @@ import json
 import os
 import re
 import sys
+
+JSON_MARKER = "IDXJSON:"
+
+
+def emit(obj):
+    """Print one machine-readable JSON line; the Rust host parses only after the marker."""
+    print(JSON_MARKER + json.dumps(obj, ensure_ascii=False))
 
 # Indonesian + English label -> standard field key (consolidated statements)
 LABELS = {
@@ -239,7 +247,7 @@ def fetch_idx_bundle(ticker, outdir):
 
         harv = idx_harvester.harvest_idx_ticker(ticker, Path(outdir))
         if harv.get("financial") or harv.get("annual") or harv.get("esg"):
-            print(json.dumps(harv))
+            emit(harv)
             return 0
     except Exception as e:
         print(f"idx_harvester fallback: {e}", file=sys.stderr)
@@ -251,7 +259,7 @@ def fetch_idx_bundle(ticker, outdir):
         session = creq.Session(impersonate="chrome")
     except Exception as e:
         result["error"] = f"curl_cffi unavailable: {e}"
-        print(json.dumps(result))
+        emit(result)
         return 0
     try:
         session.get("https://www.idx.co.id/", timeout=30)
@@ -478,7 +486,7 @@ def fetch_idx_bundle(ticker, outdir):
             result["error"] = f"No matching IDX disclosures found for {ticker}"
     except Exception as e:
         result["error"] = str(e)[:300]
-    print(json.dumps(result))
+    emit(result)
     return 0
 
 
@@ -504,22 +512,19 @@ def fetch_us_bundle(ticker, cik, outdir, domain=None):
             Path(outdir),
             domain=(domain.strip() if domain and domain.strip() else None),
         )
-        print(json.dumps(harv, ensure_ascii=False))
+        emit(harv)
         return 0
     except Exception as e:
-        print(
-            json.dumps(
-                {
-                    "financial": None,
-                    "financials": [],
-                    "annual": None,
-                    "esg": None,
-                    "titles": {},
-                    "warnings": [],
-                    "error": f"us_harvester error: {str(e)[:300]}",
-                },
-                ensure_ascii=False,
-            )
+        emit(
+            {
+                "financial": None,
+                "financials": [],
+                "annual": None,
+                "esg": None,
+                "titles": {},
+                "warnings": [],
+                "error": f"us_harvester error: {str(e)[:300]}",
+            }
         )
         return 0
 
@@ -836,22 +841,22 @@ def extract_sections_fast(pdf_path, kind=""):
         if picked:
             highlights[cat] = picked
 
-    print(
-        json.dumps(
-            {
-                "sections": sections,
-                "highlights": highlights,
-                "chunks": chunks,
-                "pages": npages,
-                "warnings": warnings,
-            },
-            ensure_ascii=False,
-        )
+    emit(
+        {
+            "sections": sections,
+            "highlights": highlights,
+            "chunks": chunks,
+            "pages": npages,
+            "warnings": warnings,
+        }
     )
     return 0
 
 
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--version":
+        print(json.dumps({"protocol": 1, "version": "0.1.0"}))
+        return 0
     if len(sys.argv) >= 4 and sys.argv[1] == "--fetch-idx":
         return fetch_idx_bundle(sys.argv[2], sys.argv[3])
     if len(sys.argv) >= 5 and sys.argv[1] == "--fetch-us":
@@ -871,10 +876,10 @@ def main():
         with open(sys.argv[2], "r", encoding="utf-8") as f:
             payload = json.load(f)
         pages = mod.render_pdf(payload, sys.argv[3])
-        print(json.dumps({"ok": True, "path": sys.argv[3], "pages": pages}))
+        emit({"ok": True, "path": sys.argv[3], "pages": pages})
         return 0
     if len(sys.argv) < 2:
-        print("usage: worker.py <pdf_path> | --fetch-idx <TICKER> <outdir> | --fetch-us <TICKER> <CIK> <outdir> [domain] | --extract-sections <pdf> [kind] | --render-pdf <json> <out.pdf>", file=sys.stderr)
+        print("usage: worker.py <pdf_path> | --version | --fetch-idx <TICKER> <outdir> | --fetch-us <TICKER> <CIK> <outdir> [domain] | --extract-sections <pdf> [kind] | --render-pdf <json> <out.pdf>", file=sys.stderr)
         sys.exit(2)
     path = sys.argv[1]
     warnings = []
@@ -1037,7 +1042,7 @@ def main():
         "warnings": warnings,
         "pages": npages,
     }
-    print(json.dumps(out, ensure_ascii=False))
+    emit(out)
     return 0
 
 
