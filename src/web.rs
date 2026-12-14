@@ -16,7 +16,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0a0b0d"/><rect x="1" y="1" width="62" height="62" rx="13" fill="none" stroke="#25282e" stroke-width="1.5"/><g fill="#eceef0"><circle cx="15.5" cy="15.5" r="1.8"/><circle cx="26.5" cy="15.5" r="1.8"/><circle cx="37.5" cy="15.5" r="2.8"/><circle cx="48.5" cy="15.5" r="5.3"/><circle cx="15.5" cy="26.5" r="1.8"/><circle cx="26.5" cy="26.5" r="2.3"/><circle cx="37.5" cy="26.5" r="4.1"/><circle cx="48.5" cy="26.5" r="5.0"/><circle cx="15.5" cy="37.5" r="3.3"/><circle cx="26.5" cy="37.5" r="4.1"/><circle cx="37.5" cy="37.5" r="4.9"/><circle cx="48.5" cy="37.5" r="2.4"/><circle cx="15.5" cy="48.5" r="5.1"/><circle cx="26.5" cy="48.5" r="5.1"/><circle cx="37.5" cy="48.5" r="2.2"/><circle cx="48.5" cy="48.5" r="2.2"/></g></svg>"##;
 
@@ -4439,7 +4439,11 @@ fn pct_arrow_html(v: Option<f64>) -> String {
 async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<String> {
     let lang = lang_of(&q);
     let lang_s = lang.as_str();
-    let settings_now = state.settings.read().unwrap().clone();
+    let settings_now = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let is_nyse = q
         .idx
         .as_deref()
@@ -7125,7 +7129,11 @@ async fn stock_page(
     };
 
     // AI assistant (Layer 1-3 filing-grounded: deterministic + BYOK LLM when configured)
-    let settings_now = state.settings.read().unwrap().clone();
+    let settings_now = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let filing_brief = if info.is_private {
         None
     } else {
@@ -9283,7 +9291,11 @@ async fn auto_download(
     let job_id = new_job(&state);
     let state2 = state.clone();
     let job_id2 = job_id.clone();
-    let settings = state2.settings.read().unwrap().clone();
+    let settings = state2
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     tokio::spawn(async move {
         job_set(&state2, &job_id2, "Downloading financial statements…", 20);
         let result: Result<()> = async {
@@ -10145,7 +10157,11 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
     } else {
         ""
     };
-    let settings_now = state.settings.read().unwrap().clone();
+    let settings_now = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let lang_s = lang.as_str();
     let presets_bar_html = format!(
         r##"<div class="comps-presets">
@@ -10406,7 +10422,11 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
 async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<String> {
     let lang = lang_of(&q);
     let lang_s = lang.as_str();
-    let s = state.settings.read().unwrap().clone();
+    let s = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let key_configured = s.has_key();
     let key_status = s
         .resolved_key()
@@ -10933,7 +10953,10 @@ async fn settings_save(
     axum::Form(form): axum::Form<HashMap<String, String>>,
 ) -> Redirect {
     let lang = form.get("lang").cloned().unwrap_or_else(|| "en".into());
-    let mut s = state.settings.write().unwrap();
+    let mut s = state
+        .settings
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     let new = settings_from_form(&form, &s);
     *s = new.clone();
     if form.contains_key("remember") {
@@ -10957,7 +10980,11 @@ async fn settings_test(
     axum::Form(form): axum::Form<HashMap<String, String>>,
 ) -> Redirect {
     let lang = form.get("lang").cloned().unwrap_or_else(|| "en".into());
-    let base = state.settings.read().unwrap().clone();
+    let base = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let s = settings_from_form(&form, &base);
     match crate::llm::test_connection(&s).await {
         Ok(msg) => Redirect::to(&format!(
@@ -11081,7 +11108,11 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
     };
     tokio::spawn(async move {
         job_set(&state2, &job_id2, "Extracting filing PDFs…", 30);
-        let settings = state2.settings.read().unwrap().clone();
+        let settings = state2
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let res = crate::analysis::analyze(&state2.db, &settings, &req).await;
         job_set(
             &state2,
@@ -11122,7 +11153,11 @@ async fn report_dl(
     }
     let lang = lang_of(&q);
     let market = market_of(&q, &ticker);
-    let settings = state.settings.read().unwrap().clone();
+    let settings = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let req = crate::analysis::AnalysisRequest {
         ticker: ticker.clone(),
         market: Some(market),
@@ -11160,7 +11195,11 @@ async fn report_pdf_dl(
     }
     let lang = lang_of(&q);
     let market = market_of(&q, &ticker);
-    let settings = state.settings.read().unwrap().clone();
+    let settings = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let req = crate::analysis::AnalysisRequest {
         ticker: ticker.clone(),
         market: Some(market),
@@ -11270,7 +11309,11 @@ async fn model_dl(
         return (StatusCode::BAD_REQUEST, "Invalid ticker").into_response();
     }
     let market = market_of(&q, &ticker);
-    let settings = state.settings.read().unwrap().clone();
+    let settings = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let req = crate::analysis::AnalysisRequest {
         ticker: ticker.clone(),
         market: Some(market),
@@ -11348,7 +11391,7 @@ async fn model_dl(
 }
 
 async fn job_status(State(state): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
-    let jobs = state.jobs.lock().unwrap();
+    let jobs = state.jobs.lock().unwrap_or_else(PoisonError::into_inner);
     match jobs.get(&id) {
         Some(j) => axum::Json(serde_json::json!({
             "stage": j.stage,
@@ -11932,7 +11975,11 @@ fn prepare_qa_instant(
         && !find_latest_local_pdfs(&info.ticker).is_empty()
     {
         let db_bg = state.db.clone();
-        let st_bg = state.settings.read().unwrap().clone();
+        let st_bg = state
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let t_bg = info.ticker.clone();
         let n_bg = info.name.clone();
         let s_bg = info.sector.clone();
@@ -12030,7 +12077,11 @@ async fn api_qa(
         }));
     }
     let prep = prepare_qa_instant(&state, &ticker_clean, body.market.clone(), &question);
-    let settings_now = state.settings.read().unwrap().clone();
+    let settings_now = state
+        .settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let (answer, mode) = if settings_now.has_key() {
         match crate::llm::complete(&settings_now, QA_SYSTEM_PROMPT, &prep.prompt, 650).await {
             Ok(t) if !t.trim().is_empty() => (
@@ -12083,7 +12134,11 @@ async fn api_qa_stream(
         let market_hint = body.market.clone();
         tokio::spawn(async move {
             let prep = prepare_qa_instant(&state2, &ticker_clean, market_hint, &question);
-            let settings_now = state2.settings.read().unwrap().clone();
+            let settings_now = state2
+                .settings
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
 
             // Attempt live provider token streaming if a BYOK API key is configured
             if settings_now.has_key() {
@@ -12485,5 +12540,34 @@ mod tests {
         let text = body_text(resp).await;
         assert!(!text.contains("upstream timeout"), "body leaked: {text}");
         assert!(!text.contains("1.2.3.4"), "body leaked: {text}");
+    }
+
+    #[tokio::test]
+    async fn job_status_survives_poisoned_lock() {
+        let db_path = std::env::temp_dir().join(format!(
+            "idxresearch_web_test_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = Arc::new(AppState {
+            db: crate::db::Db::open_at(db_path.clone()).unwrap(),
+            settings: std::sync::RwLock::new(Settings::default()),
+            jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+        // Poison the jobs lock the way a panicking handler would.
+        let guard = state.jobs.lock().unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = guard;
+            panic!("poison the jobs lock");
+        }));
+        assert!(state.jobs.is_poisoned());
+        let resp = job_status(State(state.clone()), AxPath("missing".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
     }
 }
