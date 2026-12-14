@@ -3,7 +3,11 @@ use anyhow::{Context, Result};
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerField {
@@ -30,27 +34,50 @@ pub struct WorkerOutput {
     pub pages: i64,
 }
 
+/// Canonical frozen sidecar filename; the release zip ships it next to the exe.
+#[cfg(windows)]
+const FROZEN_WORKER: &str = "idx-pdf-worker.exe";
+#[cfg(not(windows))]
+const FROZEN_WORKER: &str = "idx-pdf-worker";
+
+/// Worker lookup order. Frozen sidecars come before a stray dev script, and
+/// exe siblings come before CWD paths. Pure so the order is unit-testable.
+fn candidate_paths_in(exe_dir: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(dir) = exe_dir {
+        v.push(dir.join(FROZEN_WORKER));
+        v.push(dir.join("python-worker").join("worker.py"));
+    }
+    v.push(cwd.join(FROZEN_WORKER));
+    v.push(cwd.join("python-worker").join("worker.py"));
+    v
+}
+
 fn candidate_paths() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Ok(p) = std::env::var("IDX_PYTHON_WORKER") {
         v.push(PathBuf::from(p));
     }
-    // sibling of the running executable: python-worker/worker.py or frozen sidecar
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            v.push(dir.join("python-worker").join("worker.py"));
-            v.push(dir.join("idx-pdf-worker.exe"));
-            v.push(dir.join("idx-pdf-worker"));
-        }
-    }
-    v.push(PathBuf::from("python-worker/worker.py"));
-    v.push(PathBuf::from("idx-pdf-worker.exe"));
-    v.push(PathBuf::from("idx-pdf-worker"));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().unwrap_or_default();
+    v.extend(candidate_paths_in(exe_dir.as_deref(), &cwd));
     v
 }
 
 pub fn locate_worker() -> Option<PathBuf> {
     candidate_paths().into_iter().find(|p| p.exists())
+}
+
+/// A frozen sidecar is a native binary; a dev worker is a .py script.
+fn is_frozen_worker(worker: &Path) -> bool {
+    worker.extension().map(|e| e == "exe").unwrap_or(false)
+        || worker
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.contains("idx-pdf-worker"))
+            .unwrap_or(false)
 }
 
 fn python_candidates() -> Vec<String> {
@@ -88,73 +115,266 @@ fn python_candidates() -> Vec<String> {
     v
 }
 
+const WORKER_PROTOCOL: u32 = 1;
+const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT_FETCH: Duration = Duration::from_secs(180);
+const TIMEOUT_EXTRACT: Duration = Duration::from_secs(60);
+/// The host parses stdout only from this marker on; warnings go to stderr.
+const JSON_MARKER: &str = "IDXJSON:";
+
+#[derive(Debug, Deserialize)]
+struct WorkerVersion {
+    #[serde(default)]
+    protocol: u32,
+    #[serde(default)]
+    version: String,
+}
+
+#[derive(Debug, Clone)]
+struct WorkerHandle {
+    program: PathBuf,
+    is_frozen: bool,
+    /// Dev worker interpreter: (program, needs `-3`).
+    python: Option<(String, bool)>,
+}
+
+fn pick_python() -> Option<(String, bool)> {
+    for py in python_candidates() {
+        let needs3 = py == "py";
+        let mut c = std::process::Command::new(&py);
+        if needs3 {
+            c.arg("-3");
+        }
+        if c.arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return Some((py, needs3));
+        }
+    }
+    None
+}
+
+/// Resolve the worker once per process: program, frozen flag, interpreter,
+/// and the protocol handshake.
+fn worker_handle() -> Result<&'static WorkerHandle> {
+    static HANDLE: OnceLock<std::result::Result<WorkerHandle, String>> = OnceLock::new();
+    match HANDLE.get_or_init(resolve_worker) {
+        Ok(h) => Ok(h),
+        Err(msg) => anyhow::bail!("{msg}"),
+    }
+}
+
+fn resolve_worker() -> std::result::Result<WorkerHandle, String> {
+    let program = locate_worker().ok_or_else(|| {
+        "Python PDF worker not found. Run from repo root, set IDX_PYTHON_WORKER, \
+         or install deps: cd python-worker && uv sync (see README)."
+            .to_string()
+    })?;
+    let is_frozen = is_frozen_worker(&program);
+    let python = if is_frozen {
+        None
+    } else {
+        Some(pick_python().ok_or_else(|| {
+            "No Python interpreter found for the PDF worker \
+             (tried IDX_PYTHON, python-worker/.venv, python3, python, py)"
+                .to_string()
+        })?)
+    };
+    let handle = WorkerHandle {
+        program,
+        is_frozen,
+        python,
+    };
+    check_worker_version(&handle)?;
+    Ok(handle)
+}
+
+fn check_worker_version(h: &WorkerHandle) -> std::result::Result<(), String> {
+    // A stale frozen sidecar cannot be fixed by the user at runtime, so a
+    // mismatch is fatal there; a dev checkout may simply be mid-update.
+    let strict = h.is_frozen;
+    let mut cmd = worker_command(h);
+    cmd.arg("--version");
+    let out = match run_capture(cmd, VERSION_TIMEOUT) {
+        Ok(out) => out,
+        Err(e) => {
+            let msg = format!("worker --version failed: {e}");
+            if strict {
+                return Err(msg);
+            }
+            eprintln!("warning: {msg} (continuing with dev worker)");
+            return Ok(());
+        }
+    };
+    match serde_json::from_slice::<WorkerVersion>(&out) {
+        Ok(v) if v.protocol == WORKER_PROTOCOL => Ok(()),
+        Ok(v) => {
+            let msg = format!(
+                "worker protocol {} does not match host protocol {} (worker version {}): \
+                 update the worker or the app",
+                v.protocol, WORKER_PROTOCOL, v.version
+            );
+            if strict {
+                Err(msg)
+            } else {
+                eprintln!("warning: {msg} (continuing with dev worker)");
+                Ok(())
+            }
+        }
+        Err(_) => {
+            let msg = "worker did not report a valid --version JSON".to_string();
+            if strict {
+                Err(msg)
+            } else {
+                eprintln!("warning: {msg} (continuing with dev worker)");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn worker_command(h: &WorkerHandle) -> std::process::Command {
+    let mut cmd = if h.is_frozen {
+        std::process::Command::new(&h.program)
+    } else {
+        let (py, needs3) = h.python.as_ref().expect("dev worker has an interpreter");
+        let mut c = std::process::Command::new(py);
+        if *needs3 {
+            c.arg("-3");
+        }
+        c.arg(&h.program);
+        c
+    };
+    // Own process group so a timeout can kill the whole tree: PyInstaller
+    // onefile spawns a child, and Child::kill alone leaves it running.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+fn run_worker(args: &[OsString], timeout: Duration) -> Result<Vec<u8>> {
+    let h = worker_handle()?;
+    let mut cmd = worker_command(h);
+    cmd.args(args);
+    run_capture(cmd, timeout)
+}
+
+fn run_capture(mut cmd: std::process::Command, timeout: Duration) -> Result<Vec<u8>> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("spawning pdf worker")?;
+    let mut stdout = child.stdout.take().context("worker stdout pipe")?;
+    let mut stderr = child.stderr.take().context("worker stderr pipe")?;
+    // Drain both pipes on threads: a large JSON payload fills the pipe buffer
+    // and the worker would block forever writing while we wait for exit.
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().context("waiting for pdf worker")? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                kill_tree(&mut child);
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                anyhow::bail!("pdf worker timed out after {}s", timeout.as_secs());
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
+        anyhow::bail!("pdf worker failed ({status}): {}", tail(&err, 600));
+    }
+    Ok(stdout)
+}
+
+fn kill_tree(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", pid.as_str()])
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        // The child leads its own process group, so -PID targets the group.
+        let group = format!("-{pid}");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", group.as_str()])
+            .output();
+    }
+    let _ = child.kill();
+}
+
+/// Last `n` chars of a log, on a char boundary.
+fn tail(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    s.chars().skip(count.saturating_sub(n)).collect()
+}
+
+fn parse_worker_json<T: serde::de::DeserializeOwned>(stdout: &[u8], what: &str) -> Result<T> {
+    let text = String::from_utf8_lossy(stdout);
+    let start = text
+        .find(JSON_MARKER)
+        .with_context(|| format!("{what} produced no {JSON_MARKER} marker"))?
+        + JSON_MARKER.len();
+    serde_json::from_str(text[start..].trim()).with_context(|| format!("parsing {what} JSON"))
+}
+
+fn apply_timeout(default: Duration, override_secs: Option<u64>) -> Duration {
+    override_secs
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
+fn worker_timeout(default: Duration) -> Duration {
+    let o = std::env::var("IDXRESEARCH_WORKER_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    apply_timeout(default, o)
+}
+
+async fn run_blocking(args: Vec<OsString>, timeout: Duration) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || run_worker(&args, timeout))
+        .await
+        .context("pdf worker task panicked")?
+}
+
 /// Run the Python PDF worker on one PDF and parse its JSON output.
 pub async fn extract_pdf(pdf_path: &Path) -> Result<WorkerOutput> {
-    let worker = locate_worker().context(
-        "Python PDF worker not found. Run from repo root, set IDX_PYTHON_WORKER, \
-         or install deps: cd python-worker && uv sync (see README).",
-    )?;
-    let is_frozen = worker.extension().map(|e| e == "exe").unwrap_or(false)
-        || worker
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.contains("idx-pdf-worker"))
-            .unwrap_or(false);
-
     let pdf_abs = pdf_path
         .canonicalize()
         .unwrap_or_else(|_| pdf_path.to_path_buf());
-
-    let run = move |worker: PathBuf, pdf_abs: PathBuf, is_frozen: bool| -> Result<Vec<u8>> {
-        let mut cmd;
-        if is_frozen {
-            cmd = std::process::Command::new(&worker);
-            cmd.arg(&pdf_abs);
-        } else {
-            // try python candidates in order
-            let mut last_err = String::new();
-            for py in python_candidates() {
-                let mut c = std::process::Command::new(&py);
-                if py == "py" {
-                    c.arg("-3");
-                }
-                c.arg(&worker).arg(&pdf_abs);
-                match c.output() {
-                    Ok(out) if out.status.success() => {
-                        return Ok::<Vec<u8>, anyhow::Error>(out.stdout)
-                    }
-                    Ok(out) => {
-                        last_err = format!(
-                            "{} exited {}: {}",
-                            py,
-                            out.status,
-                            &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                        );
-                    }
-                    Err(e) => last_err = format!("{py}: {e}"),
-                }
-            }
-            anyhow::bail!("Python worker failed ({})", last_err);
-        }
-        let out = cmd.output().context("spawning frozen pdf worker")?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "pdf worker failed: {}",
-                &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-            );
-        }
-        Ok(out.stdout)
-    };
-
-    let stdout = tokio::task::spawn_blocking(move || run(worker, pdf_abs, is_frozen))
-        .await
-        .context("pdf worker task panicked")??;
-    let text = String::from_utf8_lossy(&stdout).to_string();
-    // worker must print exactly one JSON object on stdout
-    let start = text.find('{').context("worker produced no JSON")?;
-    let parsed: WorkerOutput =
-        serde_json::from_str(&text[start..]).context("parsing worker JSON output")?;
-    Ok(parsed)
+    let args = vec![pdf_abs.into_os_string()];
+    let stdout = run_blocking(args, worker_timeout(TIMEOUT_EXTRACT)).await?;
+    parse_worker_json(&stdout, "pdf extraction")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -215,64 +435,13 @@ pub struct SectionsOutput {
 /// (financial statements / annual report / sustainability) for a ticker.
 /// Requires curl_cffi in the worker environment (see pyproject.toml).
 pub async fn fetch_idx_bundle(ticker: &str, outdir: &std::path::Path) -> Result<IdxBundle> {
-    let worker = locate_worker().context("Python PDF worker not found for IDX bundle fetch")?;
-    let is_frozen = worker.extension().map(|e| e == "exe").unwrap_or(false)
-        || worker
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.contains("idx-pdf-worker"))
-            .unwrap_or(false);
-    let ticker_owned = ticker.to_uppercase();
-    let outdir_owned = outdir.to_path_buf();
-    let run = move |worker: PathBuf, is_frozen: bool| -> Result<Vec<u8>> {
-        if is_frozen {
-            let out = std::process::Command::new(&worker)
-                .arg("--fetch-idx")
-                .arg(&ticker_owned)
-                .arg(&outdir_owned)
-                .output()
-                .context("spawning frozen pdf worker (fetch-idx)")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "fetch-idx failed: {}",
-                    &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                );
-            }
-            return Ok(out.stdout);
-        }
-        let mut last_err = String::new();
-        for py in python_candidates() {
-            let mut c = std::process::Command::new(&py);
-            if py == "py" {
-                c.arg("-3");
-            }
-            c.arg(&worker)
-                .arg("--fetch-idx")
-                .arg(&ticker_owned)
-                .arg(&outdir_owned);
-            match c.output() {
-                Ok(out) if out.status.success() => return Ok(out.stdout),
-                Ok(out) => {
-                    last_err = format!(
-                        "{} exited {}: {}",
-                        py,
-                        out.status,
-                        &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                    );
-                }
-                Err(e) => last_err = format!("{py}: {e}"),
-            }
-        }
-        anyhow::bail!("fetch-idx worker failed ({})", last_err)
-    };
-    let stdout = tokio::task::spawn_blocking(move || run(worker, is_frozen))
-        .await
-        .context("fetch-idx worker task panicked")??;
-    let text = String::from_utf8_lossy(&stdout).to_string();
-    let start = text.find('{').context("fetch-idx produced no JSON")?;
-    let parsed: IdxBundle =
-        serde_json::from_str(&text[start..]).context("parsing fetch-idx JSON")?;
-    Ok(parsed)
+    let args = vec![
+        OsString::from("--fetch-idx"),
+        OsString::from(ticker.to_uppercase()),
+        outdir.as_os_str().to_os_string(),
+    ];
+    let stdout = run_blocking(args, worker_timeout(TIMEOUT_FETCH)).await?;
+    parse_worker_json(&stdout, "fetch-idx")
 }
 
 /// Download real official US / Global ADR filings via Python us_harvester:
@@ -285,144 +454,32 @@ pub async fn fetch_us_bundle(
     outdir: &std::path::Path,
     domain: Option<&str>,
 ) -> Result<IdxBundle> {
-    let worker = locate_worker().context("Python PDF worker not found for US bundle fetch")?;
-    let is_frozen = worker.extension().map(|e| e == "exe").unwrap_or(false)
-        || worker
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.contains("idx-pdf-worker"))
-            .unwrap_or(false);
-    let ticker_owned = ticker.to_uppercase();
-    let cik_owned = cik.to_string();
-    let outdir_owned = outdir.to_path_buf();
-    let domain_owned = domain.unwrap_or("").trim().to_string();
-
-    let run = move |worker: PathBuf, is_frozen: bool| -> Result<Vec<u8>> {
-        if is_frozen {
-            let mut c = std::process::Command::new(&worker);
-            c.arg("--fetch-us")
-                .arg(&ticker_owned)
-                .arg(&cik_owned)
-                .arg(&outdir_owned);
-            if !domain_owned.is_empty() {
-                c.arg(&domain_owned);
-            }
-            let out = c
-                .output()
-                .context("spawning frozen pdf worker (fetch-us)")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "fetch-us failed: {}",
-                    &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                );
-            }
-            return Ok(out.stdout);
-        }
-        let mut last_err = String::new();
-        for py in python_candidates() {
-            let mut c = std::process::Command::new(&py);
-            if py == "py" {
-                c.arg("-3");
-            }
-            c.arg(&worker)
-                .arg("--fetch-us")
-                .arg(&ticker_owned)
-                .arg(&cik_owned)
-                .arg(&outdir_owned);
-            if !domain_owned.is_empty() {
-                c.arg(&domain_owned);
-            }
-            match c.output() {
-                Ok(out) if out.status.success() => return Ok(out.stdout),
-                Ok(out) => {
-                    last_err = format!(
-                        "{} exited {}: {}",
-                        py,
-                        out.status,
-                        &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                    );
-                }
-                Err(e) => last_err = format!("{py}: {e}"),
-            }
-        }
-        anyhow::bail!("fetch-us worker failed ({})", last_err)
-    };
-    let stdout = tokio::task::spawn_blocking(move || run(worker, is_frozen))
-        .await
-        .context("fetch-us worker task panicked")??;
-    let text = String::from_utf8_lossy(&stdout).to_string();
-    let start = text.find('{').context("fetch-us produced no JSON")?;
-    let parsed: IdxBundle =
-        serde_json::from_str(&text[start..]).context("parsing fetch-us JSON")?;
-    Ok(parsed)
+    let mut args = vec![
+        OsString::from("--fetch-us"),
+        OsString::from(ticker.to_uppercase()),
+        OsString::from(cik),
+        outdir.as_os_str().to_os_string(),
+    ];
+    if let Some(d) = domain.map(str::trim).filter(|d| !d.is_empty()) {
+        args.push(OsString::from(d));
+    }
+    let stdout = run_blocking(args, worker_timeout(TIMEOUT_FETCH)).await?;
+    parse_worker_json(&stdout, "fetch-us")
 }
 
 /// Fast text-only section, page-cited highlights, and FTS5 chunk extraction
 /// for Financial Statement, Annual Report, and Sustainability Report PDFs (~1-3s even on 600p PDFs).
 pub async fn extract_pdf_intel(pdf_path: &Path, kind: &str) -> Result<SectionsOutput> {
-    let worker = locate_worker().context("Python PDF worker not found for section extraction")?;
-    let is_frozen = worker.extension().map(|e| e == "exe").unwrap_or(false)
-        || worker
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.contains("idx-pdf-worker"))
-            .unwrap_or(false);
     let pdf_abs = pdf_path
         .canonicalize()
         .unwrap_or_else(|_| pdf_path.to_path_buf());
-    let kind_owned = kind.to_string();
-
-    let run = move |worker: PathBuf, is_frozen: bool| -> Result<Vec<u8>> {
-        if is_frozen {
-            let out = std::process::Command::new(&worker)
-                .arg("--extract-sections")
-                .arg(&pdf_abs)
-                .arg(&kind_owned)
-                .output()
-                .context("spawning frozen pdf worker (extract-sections)")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "extract-sections failed: {}",
-                    &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                );
-            }
-            return Ok(out.stdout);
-        }
-        let mut last_err = String::new();
-        for py in python_candidates() {
-            let mut c = std::process::Command::new(&py);
-            if py == "py" {
-                c.arg("-3");
-            }
-            c.arg(&worker)
-                .arg("--extract-sections")
-                .arg(&pdf_abs)
-                .arg(&kind_owned);
-            match c.output() {
-                Ok(out) if out.status.success() => return Ok(out.stdout),
-                Ok(out) => {
-                    last_err = format!(
-                        "{} exited {}: {}",
-                        py,
-                        out.status,
-                        &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                    );
-                }
-                Err(e) => last_err = format!("{py}: {e}"),
-            }
-        }
-        anyhow::bail!("extract-sections worker failed ({})", last_err)
-    };
-    let stdout = tokio::task::spawn_blocking(move || run(worker, is_frozen))
-        .await
-        .context("extract-sections worker task panicked")??;
-    let text = String::from_utf8_lossy(&stdout).to_string();
-    let start = text
-        .find('{')
-        .context("extract-sections produced no JSON")?;
-    let parsed: SectionsOutput =
-        serde_json::from_str(&text[start..]).context("parsing extract-sections JSON")?;
-    Ok(parsed)
+    let args = vec![
+        OsString::from("--extract-sections"),
+        pdf_abs.into_os_string(),
+        OsString::from(kind),
+    ];
+    let stdout = run_blocking(args, worker_timeout(TIMEOUT_EXTRACT)).await?;
+    parse_worker_json(&stdout, "extract-sections")
 }
 
 /// Convenience wrapper returning only the extracted sections map.
@@ -433,13 +490,6 @@ pub async fn extract_pdf_sections(pdf_path: &Path, kind: &str) -> Result<HashMap
 /// Render a clean multi-page institutional PDF dossier (financial / annual / esg)
 /// from a verified JSON payload via the Python PyMuPDF worker.
 pub async fn render_filing_pdf(payload: &serde_json::Value, out_pdf: &Path) -> Result<()> {
-    let worker = locate_worker().context("Python PDF worker not found for PDF rendering")?;
-    let is_frozen = worker.extension().map(|e| e == "exe").unwrap_or(false)
-        || worker
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.contains("idx-pdf-worker"))
-            .unwrap_or(false);
     if let Some(parent) = out_pdf.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -448,52 +498,14 @@ pub async fn render_filing_pdf(payload: &serde_json::Value, out_pdf: &Path) -> R
     let json_bytes = serde_json::to_vec(payload)?;
     tokio::fs::write(&json_path, &json_bytes).await?;
 
-    let json_owned = json_path.clone();
-    let out_owned = out_pdf.to_path_buf();
-    let run = move |worker: PathBuf, is_frozen: bool| -> Result<Vec<u8>> {
-        if is_frozen {
-            let out = std::process::Command::new(&worker)
-                .arg("--render-pdf")
-                .arg(&json_owned)
-                .arg(&out_owned)
-                .output()
-                .context("spawning frozen pdf worker (render-pdf)")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "render-pdf failed: {}",
-                    &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                );
-            }
-            return Ok(out.stdout);
-        }
-        let mut last_err = String::new();
-        for py in python_candidates() {
-            let mut c = std::process::Command::new(&py);
-            if py == "py" {
-                c.arg("-3");
-            }
-            c.arg(&worker)
-                .arg("--render-pdf")
-                .arg(&json_owned)
-                .arg(&out_owned);
-            match c.output() {
-                Ok(out) if out.status.success() => return Ok(out.stdout),
-                Ok(out) => {
-                    last_err = format!(
-                        "{} exited {}: {}",
-                        py,
-                        out.status,
-                        &String::from_utf8_lossy(&out.stderr)[..600.min(out.stderr.len())]
-                    );
-                }
-                Err(e) => last_err = format!("{py}: {e}"),
-            }
-        }
-        anyhow::bail!("render-pdf worker failed ({})", last_err)
-    };
-    let res = tokio::task::spawn_blocking(move || run(worker, is_frozen)).await;
+    let args = vec![
+        OsString::from("--render-pdf"),
+        json_path.clone().into_os_string(),
+        out_pdf.as_os_str().to_os_string(),
+    ];
+    let res = run_blocking(args, worker_timeout(TIMEOUT_EXTRACT)).await;
     let _ = tokio::fs::remove_file(&json_path).await;
-    let _stdout = res.context("render-pdf task panicked")??;
+    let _stdout = res?;
     let bytes = tokio::fs::read(out_pdf)
         .await
         .context("reading rendered PDF")?;
@@ -557,6 +569,7 @@ pub fn statement_from_worker(
         currency,
         is_bank,
         source: source.to_string(),
+        field_sources: Default::default(),
         revenue,
         cogs: getf(out, "cogs"),
         gross_profit,
@@ -591,5 +604,123 @@ pub fn statement_from_worker(
         // Ratios (CAR/NPL) are fractions, not money — do not apply money scale.
         car: out.fields.get("car").and_then(|f| f.value),
         npl_gross: out.fields.get("npl_gross").and_then(|f| f.value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_order_prefers_exe_siblings_and_frozen_binary() {
+        let v = candidate_paths_in(Some(Path::new("app")), Path::new("work"));
+        let names: Vec<String> = v
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                format!("app/{FROZEN_WORKER}"),
+                "app/python-worker/worker.py".to_string(),
+                format!("work/{FROZEN_WORKER}"),
+                "work/python-worker/worker.py".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn exe_sibling_name_matches_release_zip_layout() {
+        let v = candidate_paths_in(Some(Path::new("dist")), Path::new("."));
+        assert_eq!(v[0], Path::new("dist").join(FROZEN_WORKER));
+        #[cfg(windows)]
+        assert_eq!(FROZEN_WORKER, "idx-pdf-worker.exe");
+        #[cfg(unix)]
+        assert_eq!(FROZEN_WORKER, "idx-pdf-worker");
+    }
+
+    #[test]
+    fn no_exe_dir_still_checks_cwd() {
+        let v = candidate_paths_in(None, Path::new("work"));
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], Path::new("work").join(FROZEN_WORKER));
+    }
+
+    #[test]
+    fn parses_json_only_after_marker() {
+        let v: serde_json::Value =
+            parse_worker_json(b"warning on stdout\nIDXJSON:{\"pages\": 2}\n", "test").unwrap();
+        assert_eq!(v["pages"], 2);
+        assert!(parse_worker_json::<serde_json::Value>(b"{\"pages\": 2}", "test").is_err());
+    }
+
+    #[test]
+    fn timeout_override_wins_only_when_positive() {
+        assert_eq!(
+            apply_timeout(Duration::from_secs(60), None),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            apply_timeout(Duration::from_secs(60), Some(5)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            apply_timeout(Duration::from_secs(60), Some(0)),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn tail_is_char_safe_and_short() {
+        assert_eq!(tail("abcdef", 3), "def");
+        assert_eq!(tail("ab", 3), "ab");
+        assert_eq!(tail("żółć", 2), "łć");
+    }
+
+    #[cfg(windows)]
+    fn sleeper() -> std::process::Command {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        c
+    }
+    #[cfg(unix)]
+    fn sleeper() -> std::process::Command {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("30");
+        c
+    }
+
+    #[test]
+    fn run_capture_kills_a_hung_worker() {
+        let t0 = Instant::now();
+        let err = run_capture(sleeper(), Duration::from_millis(300)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn run_capture_returns_stdout_and_stderr_tail() {
+        #[cfg(windows)]
+        let (ok, bad) = {
+            let mut ok = std::process::Command::new("cmd");
+            ok.args(["/C", "echo hello"]);
+            let mut bad = std::process::Command::new("cmd");
+            bad.args(["/C", "echo boom 1>&2 & exit 3"]);
+            (ok, bad)
+        };
+        #[cfg(unix)]
+        let (ok, bad) = {
+            let mut ok = std::process::Command::new("echo");
+            ok.arg("hello");
+            let mut bad = std::process::Command::new("sh");
+            bad.args(["-c", "echo boom >&2; exit 3"]);
+            (ok, bad)
+        };
+        let out = run_capture(ok, Duration::from_secs(10)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello");
+        let err = run_capture(bad, Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("boom"), "{err}");
     }
 }
