@@ -409,7 +409,9 @@ fn render_chat_md(input: &str) -> String {
                     }
                 }
             }
-            let ch = escaped[i..].chars().next().unwrap();
+            let Some(ch) = escaped[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -9846,7 +9848,7 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         if v.is_empty() {
             return None;
         }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.sort_by(|a, b| a.total_cmp(b));
         Some(v[v.len() / 2])
     };
     let med_pe = med(&|p| p.pe);
