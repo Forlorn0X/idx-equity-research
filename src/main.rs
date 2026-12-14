@@ -2,27 +2,13 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::field_reassign_with_default)]
 
-mod analysis;
-mod config;
-mod db;
-mod esg;
-mod excel;
-mod http_retry;
-mod idx;
-mod llm;
-mod models;
-mod pdf_worker;
-mod ratios;
-mod sec;
-mod stockanalysis;
-mod tickers;
-mod valuation;
-mod web;
-mod yahoo;
-
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use models::{Lang, Market};
+use idxresearch::{
+    analysis, config, db, excel, llm,
+    models::{Lang, Market},
+    web,
+};
 use std::path::PathBuf;
 use std::time::Instant;
 
