@@ -549,6 +549,7 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
             currency: ccy.clone(),
             is_bank,
             source: format!("SEC EDGAR XBRL companyfacts CIK{}", cik10),
+            field_sources: Default::default(),
             revenue,
             cogs: pick_duration(&f_cogs, end),
             gross_profit: pick_duration(&f_gross, end),
