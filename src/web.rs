@@ -3242,9 +3242,8 @@ fn candle_chart_ext(
     if cmode == "line" || qv.ohlc.is_empty() {
         let total = qv.closes.len();
         if total < 2 {
-            return format!(
-                r##"<div class="chart-stage"><p class="muted small">Not enough price points.</p></div>"##
-            );
+            return r##"<div class="chart-stage"><p class="muted small">Not enough price points.</p></div>"##
+                .to_string();
         }
         let start = total.saturating_sub(take);
         let mut idxs: Vec<usize> = (start..total).collect();
@@ -5646,7 +5645,7 @@ fn retrieve_filing_passages(
             i += 44; // slight overlap so sentences aren't sliced awkwardly
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out: Vec<(&'static str, String)> = Vec::new();
     for (_, src, snip) in scored {
         if out.len() >= max_chunks {
@@ -8634,8 +8633,7 @@ async fn stock_page(
                 m = market.as_str(),
             )
         } else {
-            format!(
-                r##"<section class="panel" id="dcfSandbox" data-widget="dcf_sandbox" data-widget-label="Valuation Sandbox (DCF)">
+            r##"<section class="panel" id="dcfSandbox" data-widget="dcf_sandbox" data-widget-label="Valuation Sandbox (DCF)">
       <div class="panel-head">
         <h2 class="panel-title">Valuation Sandbox</h2>
         <div class="panel-head-right">
@@ -8645,7 +8643,7 @@ async fn stock_page(
       </div>
       <p class="small muted">Load financial statements (click <strong>Auto-download filings</strong> or upload a PDF) to unlock interactive Bear/Base/Bull DCF &amp; Justified P/B sliders.</p>
     </section>"##
-            )
+                .to_string()
         }
     };
 
@@ -11425,7 +11423,7 @@ async fn api_search(Query(q): Query<Q>) -> impl IntoResponse {
         crate::yahoo::search_yahoo_cached(query),
     );
 
-    for hit in yahoo_hits.into_iter().chain(sec_r.into_iter()) {
+    for hit in yahoo_hits.into_iter().chain(sec_r) {
         if let Some(mf) = m_filter {
             if hit.market != mf.as_str() {
                 continue;

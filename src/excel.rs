@@ -468,11 +468,10 @@ fn finance_expense_of(s: &FinancialStatement, is_bank: bool) -> Option<f64> {
     }
 }
 fn target_pretax_of(s: &FinancialStatement) -> Option<f64> {
-    s.pretax_income
-        .or_else(|| match (s.net_income, s.tax_expense) {
-            (Some(n), Some(t)) => Some(n + t),
-            _ => s.net_income,
-        })
+    s.pretax_income.or(match (s.net_income, s.tax_expense) {
+        (Some(n), Some(t)) => Some(n + t),
+        _ => s.net_income,
+    })
 }
 fn target_ebit_of(s: &FinancialStatement, is_bank: bool) -> Option<f64> {
     if let Some(o) = s.operating_income {
