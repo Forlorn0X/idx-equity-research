@@ -55,6 +55,11 @@ jobs:
           uv sync --frozen --project python-worker
           uv run --project python-worker --with "pyinstaller==6.20.0" \
             pyinstaller --onefile --name idx-pdf-worker python-worker/worker.py
+      - name: Verify frozen worker handshake
+        shell: bash
+        run: |
+          if [ -f dist/idx-pdf-worker.exe ]; then worker=dist/idx-pdf-worker.exe; else worker=dist/idx-pdf-worker; fi
+          "$worker" --version
       - name: Package release zip
         shell: bash
         run: |
