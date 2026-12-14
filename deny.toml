@@ -1,0 +1,54 @@
+# cargo-deny configuration - https://embarkstudios.github.io/cargo-deny/
+# Run locally: cargo deny check
+#
+# Advisories ignored below are known, documented debt: remove each entry once
+# the dependency is upgraded. Anything not listed here fails CI.
+
+[advisories]
+ignore = [
+    # zip 0.6.6 via rust_xlsxwriter 0.9.0. We only write xlsx files; these
+    # advisories concern extracting untrusted ZIP archives. Revisit when
+    # rust_xlsxwriter moves past zip 0.6.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    # zstd-safe 5.0.2 via zip 0.6.6 (same chain as above).
+    "RUSTSEC-2026-0403",
+    # libsqlite3-sys 0.30.1 (bundled SQLite) via rusqlite 0.32. The fix needs
+    # rusqlite 0.41 (MSRV 1.89). Tracked as a dependency upgrade.
+    "RUSTSEC-2026-0459",
+    # chrono is unmaintained (all versions). No safe upgrade; migrating to
+    # another date/time crate is a project decision.
+    "RUSTSEC-2026-0543",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "CC0-1.0",
+    "Unlicense",
+    "OpenSSL",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "0BSD",
+]
+confidence-threshold = 0.8
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
