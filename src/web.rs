@@ -5062,14 +5062,14 @@ fn instant_peer_median(info: &TickerInfo, db: &Db) -> PeerRow {
 }
 
 /// Find the latest real local PDF per kind (`financial`, `annual`, `esg`) on disk for a ticker.
-fn find_latest_local_pdfs(ticker: &str) -> HashMap<&'static str, std::path::PathBuf> {
+async fn find_latest_local_pdfs(ticker: &str) -> HashMap<&'static str, std::path::PathBuf> {
     let mut all_pdfs: Vec<std::path::PathBuf> = Vec::new();
     for dir_s in [
         format!("data/raw/{ticker}"),
         format!("data/uploads/{ticker}"),
     ] {
-        if let Ok(rd) = std::fs::read_dir(&dir_s) {
-            for e in rd.flatten() {
+        if let Ok(mut rd) = tokio::fs::read_dir(&dir_s).await {
+            while let Ok(Some(e)) = rd.next_entry().await {
                 let p = e.path();
                 let is_pdf = p
                     .extension()
@@ -5086,7 +5086,7 @@ fn find_latest_local_pdfs(ticker: &str) -> HashMap<&'static str, std::path::Path
                 if fl.ends_with(".part.pdf") || fl.ends_with(".raw.pdf") {
                     continue;
                 }
-                if e.metadata().map(|m| m.len()).unwrap_or(0) < 1024 {
+                if e.metadata().await.map(|m| m.len()).unwrap_or(0) < 1024 {
                     continue;
                 }
                 all_pdfs.push(p);
@@ -5240,7 +5240,7 @@ async fn index_and_distill_filings(
     let _guard = Guard(flight_key);
 
     let t = ticker.trim().to_uppercase();
-    let pdfs = find_latest_local_pdfs(&t);
+    let pdfs = find_latest_local_pdfs(&t).await;
     let statements = db.get_statements(&t, market).unwrap_or_default();
     let mut sections = db.get_sections(&t, market).unwrap_or_default();
 
@@ -7150,7 +7150,7 @@ async fn stock_page(
     } else {
         state.db.count_doc_chunks(&info.ticker, market).unwrap_or(0)
     };
-    let has_local_pdfs = !info.is_private && !find_latest_local_pdfs(&info.ticker).is_empty();
+    let has_local_pdfs = !info.is_private && !find_latest_local_pdfs(&info.ticker).await.is_empty();
     // Lazy non-blocking backfill: index any existing downloaded PDFs (TSM/NVDA/BBCA/etc.)
     // or kick off the 1-time Hybrid AI brief distillation if an API key was recently added.
     let need_backfill = !info.is_private
@@ -7706,8 +7706,8 @@ async fn stock_page(
             format!("data/raw/{}", info.ticker),
             format!("data/uploads/{}", info.ticker),
         ] {
-            if let Ok(rd) = std::fs::read_dir(&dir_s) {
-                for e in rd.flatten() {
+            if let Ok(mut rd) = tokio::fs::read_dir(&dir_s).await {
+                while let Ok(Some(e)) = rd.next_entry().await {
                     let p = e.path();
                     let is_pdf = p
                         .extension()
@@ -7721,7 +7721,7 @@ async fn stock_page(
                             if fl.ends_with(".part.pdf") || fl.ends_with(".raw.pdf") {
                                 continue;
                             }
-                            let kb = e.metadata().map(|m| m.len() / 1024).unwrap_or(0);
+                            let kb = e.metadata().await.map(|m| m.len() / 1024).unwrap_or(0);
                             if kb == 0 {
                                 continue;
                             }
@@ -11085,13 +11085,13 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
     let mut saved_files: HashMap<String, std::path::PathBuf> = HashMap::new();
     for (name, fname, bytes) in pending_files {
         let dir = std::path::PathBuf::from(format!("data/uploads/{}", ticker));
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = tokio::fs::create_dir_all(&dir).await;
         let path = dir.join(format!(
             "{}_{}",
             name,
             sanitize_filename(&fname, &format!("{}.pdf", name))
         ));
-        if std::fs::write(&path, &bytes).is_ok() {
+        if tokio::fs::write(&path, &bytes).await.is_ok() {
             saved_files.insert(name, path);
         }
     }
@@ -11330,7 +11330,7 @@ async fn model_dl(
     };
     match crate::analysis::analyze(&state.db, &settings, &req).await {
         Ok(a) => {
-            let _ = std::fs::create_dir_all("outputs");
+            let _ = tokio::fs::create_dir_all("outputs").await;
             let path = format!(
                 "outputs/model_{}_{}.xlsx",
                 a.info.ticker, a.latest.fiscal_year
@@ -11362,30 +11362,37 @@ async fn model_dl(
                     }
                 }
             }
-            match crate::excel::write_full_model(&path, &a, &mda_text, &risk_text, &esg_text) {
-                Ok(_) => match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let mut headers = HeaderMap::new();
-                        headers.insert(
-                            header::CONTENT_TYPE,
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                                .parse()
-                                .unwrap(),
-                        );
-                        headers.insert(
-                            header::CONTENT_DISPOSITION,
-                            format!(
-                                "attachment; filename=\"model_{}_{}.xlsx\"",
-                                a.info.ticker, a.latest.fiscal_year
-                            )
+            let ticker_hdr = a.info.ticker.clone();
+            let year_hdr = a.latest.fiscal_year;
+            let write_path = path.clone();
+            // The xlsx writer is CPU + blocking file I/O: keep it off the async runtime.
+            let written = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                crate::excel::write_full_model(&write_path, &a, &mda_text, &risk_text, &esg_text)?;
+                Ok(std::fs::read(&write_path)?)
+            })
+            .await;
+            match written {
+                Ok(Ok(bytes)) => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                             .parse()
                             .unwrap(),
-                        );
-                        (StatusCode::OK, headers, bytes).into_response()
-                    }
-                    Err(e) => internal_error("read Excel model", e),
-                },
-                Err(e) => internal_error("write Excel model", e),
+                    );
+                    headers.insert(
+                        header::CONTENT_DISPOSITION,
+                        format!(
+                            "attachment; filename=\"model_{}_{}.xlsx\"",
+                            ticker_hdr, year_hdr
+                        )
+                        .parse()
+                        .unwrap(),
+                    );
+                    (StatusCode::OK, headers, bytes).into_response()
+                }
+                Ok(Err(e)) => internal_error("write Excel model", e),
+                Err(e) => internal_error("write Excel model task", e),
             }
         }
         Err(e) => analysis_error("Excel model analysis", e),
@@ -11714,8 +11721,8 @@ async fn serve_filing_pdf(
         format!("data/raw/{ticker}"),
         format!("data/uploads/{ticker}"),
     ] {
-        if let Ok(rd) = std::fs::read_dir(&dir_s) {
-            for e in rd.flatten() {
+        if let Ok(mut rd) = tokio::fs::read_dir(&dir_s).await {
+            while let Ok(Some(e)) = rd.next_entry().await {
                 let p = e.path();
                 if p.extension()
                     .and_then(|x| x.to_str())
@@ -11909,7 +11916,7 @@ struct PreparedQa {
 }
 
 /// Instant (<5ms) zero-network-wait QA context assembly strictly from SQLite + in-memory caches.
-fn prepare_qa_instant(
+async fn prepare_qa_instant(
     state: &Arc<AppState>,
     ticker_clean: &str,
     market_hint: Option<String>,
@@ -11974,7 +11981,7 @@ fn prepare_qa_instant(
     // Trigger non-blocking background indexing if PDFs exist on disk without an index yet
     if !info.is_private
         && filing_brief.is_none()
-        && !find_latest_local_pdfs(&info.ticker).is_empty()
+        && !find_latest_local_pdfs(&info.ticker).await.is_empty()
     {
         let db_bg = state.db.clone();
         let st_bg = state
@@ -12078,7 +12085,7 @@ async fn api_qa(
             "error": "ticker and question are required"
         }));
     }
-    let prep = prepare_qa_instant(&state, &ticker_clean, body.market.clone(), &question);
+    let prep = prepare_qa_instant(&state, &ticker_clean, body.market.clone(), &question).await;
     let settings_now = state
         .settings
         .read()
@@ -12135,7 +12142,7 @@ async fn api_qa_stream(
         let state2 = state.clone();
         let market_hint = body.market.clone();
         tokio::spawn(async move {
-            let prep = prepare_qa_instant(&state2, &ticker_clean, market_hint, &question);
+            let prep = prepare_qa_instant(&state2, &ticker_clean, market_hint, &question).await;
             let settings_now = state2
                 .settings
                 .read()
