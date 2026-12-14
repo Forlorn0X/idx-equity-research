@@ -211,6 +211,7 @@ fn col_l(c: u16) -> &'static str {
     ];
     L[c as usize]
 }
+#[allow(dead_code)]
 fn a1(col: u16, row1: u32) -> String {
     format!("{}{}", col_l(col), row1)
 }
@@ -707,6 +708,7 @@ fn cached_fcff(ctx: &Ctx, c: u16) -> Option<f64> {
     Some(nopat + dna - capex + (-drec - dinv + dpay))
 }
 
+#[allow(dead_code)]
 fn hist_inputs(
     ws: &mut Worksheet,
     row: u32,
@@ -721,6 +723,7 @@ fn hist_inputs(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn fcst_formulas<F: Fn(u16, u16) -> String>(
     ws: &mut Worksheet,
     row: u32,
@@ -765,6 +768,7 @@ pub fn write_full_model(
     )
 }
 
+#[allow(dead_code)]
 pub fn write_model(
     path: &str,
     ticker: &str,

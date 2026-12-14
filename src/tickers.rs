@@ -545,6 +545,7 @@ pub fn search_local(query: &str, market_filter: Option<Market>, limit: usize) ->
     scored.into_iter().take(limit).map(|(_, h)| h).collect()
 }
 
+#[allow(dead_code)]
 pub fn pilots() -> Vec<String> {
     [
         "BBCA", "BBRI", "BMRI", "BBNI", "ICBP", "TLKM", "NVDA", "MSFT", "AAPL", "JPM",

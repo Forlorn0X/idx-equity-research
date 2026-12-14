@@ -86,6 +86,7 @@ struct Fact {
     val: f64,
     form: String,
     filed: String,
+    #[allow(dead_code)]
     fp: String,
     days: f64, // duration length (0 for instant)
 }
