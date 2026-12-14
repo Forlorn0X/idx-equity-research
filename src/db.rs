@@ -23,39 +23,39 @@ pub struct DocChunk {
     pub text: String,
 }
 
-#[derive(Clone)]
-pub struct Db {
-    pub path: PathBuf,
+const SCHEMA_VERSION: i64 = 1;
+
+/// Ordered schema migrations, each applied in its own transaction with
+/// `PRAGMA user_version` set inside it. v1 is a baseline marker only: the
+/// current schema is created by `ensure_schema` (idempotent CREATE IF NOT EXISTS).
+/// Additive only (`ADD COLUMN` with a default), never DROP/RENAME, so an older
+/// binary can still open a restored backup.
+const MIGRATIONS: &[(i64, &str)] = &[(1, "")];
+
+fn has_user_tables(c: &Connection) -> Result<bool> {
+    let n: i64 = c.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
-impl Db {
-    pub fn open() -> Result<Self> {
-        let dir = PathBuf::from("data");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join("idxresearch.db");
-        Self::open_at(path)
-    }
-
-    pub fn open_at(path: PathBuf) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+fn apply_migrations(c: &mut Connection, from: i64) -> Result<()> {
+    for (ver, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > from) {
+        let tx = c.transaction()?;
+        if !sql.is_empty() {
+            tx.execute_batch(sql)?;
         }
-        let db = Db { path };
-        db.init()?;
-        Ok(db)
+        tx.pragma_update(None, "user_version", *ver)?;
+        tx.commit()?;
     }
+    Ok(())
+}
 
-    fn conn(&self) -> Result<Connection> {
-        let c = Connection::open(&self.path)?;
-        let _ = c.busy_timeout(std::time::Duration::from_secs(5));
-        Ok(c)
-    }
-
-    fn init(&self) -> Result<()> {
-        let c = self.conn()?;
-        c.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS statements (
+fn ensure_schema(c: &Connection) -> Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS statements (
                 ticker TEXT NOT NULL, market TEXT NOT NULL, period_end TEXT NOT NULL,
                 payload TEXT NOT NULL, updated_at TEXT NOT NULL,
                 PRIMARY KEY (ticker, market, period_end));
@@ -101,8 +101,108 @@ impl Db {
                 section UNINDEXED,
                 text,
                 tokenize='porter unicode61');",
-        )?;
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct Db {
+    pub path: PathBuf,
+}
+
+impl Db {
+    pub fn open() -> Result<Self> {
+        let dir = PathBuf::from("data");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("idxresearch.db");
+        Self::open_at(path)
+    }
+
+    pub fn open_at(path: PathBuf) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let db = Db { path };
+        db.init()?;
+        Ok(db)
+    }
+
+    fn conn(&self) -> Result<Connection> {
+        let c = Connection::open(&self.path)?;
+        let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+        Ok(c)
+    }
+
+    fn init(&self) -> Result<()> {
+        let mut c = self.conn()?;
+        c.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            anyhow::bail!(
+                "database '{}' uses schema v{version} from a newer version of the app (this build supports up to v{SCHEMA_VERSION}); update the app or restore a backup",
+                self.path.display()
+            );
+        }
+        let existing = has_user_tables(&c)?;
+        if existing && version < SCHEMA_VERSION {
+            let backup = self.backup_before_migration(&c, version)?;
+            eprintln!(
+                "db: backed up {} to {} before migrating v{version} -> v{SCHEMA_VERSION}",
+                self.path.display(),
+                backup.display()
+            );
+            apply_migrations(&mut c, version)?;
+        }
+        ensure_schema(&c)?;
+        if !existing {
+            c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(())
+    }
+
+    /// Snapshot the DB with `VACUUM INTO` before the first migration, verify the
+    /// copy, and keep only the 3 newest backups next to the database file.
+    fn backup_before_migration(&self, c: &Connection, from: i64) -> Result<PathBuf> {
+        let dir = self
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let file = self
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "idxresearch.db".to_string());
+        let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        let bak = dir.join(format!("{file}.bak-v{from}-{ts}"));
+        let lit = bak.to_string_lossy().replace('\'', "''");
+        c.execute_batch(&format!("VACUUM INTO '{lit}'"))?;
+        {
+            let bc = Connection::open(&bak)?;
+            let ok: String = bc.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            anyhow::ensure!(ok == "ok", "backup integrity check failed: {ok}");
+            let bv: i64 = bc.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            anyhow::ensure!(bv == from, "backup has schema v{bv}, expected v{from}");
+        }
+        // Keep only the 3 newest backups.
+        let prefix = format!("{file}.bak-v");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut baks: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().starts_with(&prefix))
+                        .unwrap_or(false)
+                })
+                .collect();
+            baks.sort();
+            while baks.len() > 3 {
+                let old = baks.remove(0);
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(bak)
     }
 
     pub fn upsert_statement(&self, s: &FinancialStatement) -> Result<()> {
@@ -761,5 +861,69 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("db-wal"));
         let _ = std::fs::remove_file(p.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn legacy_db_migrates_with_backup_and_keeps_data() {
+        let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("idx_test_migrate_{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let p = dir.join("idxresearch.db");
+        {
+            let c = Connection::open(&p).expect("legacy db");
+            c.execute_batch(
+                "CREATE TABLE statements (
+                    ticker TEXT NOT NULL, market TEXT NOT NULL, period_end TEXT NOT NULL,
+                    payload TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (ticker, market, period_end));
+                 INSERT INTO statements VALUES ('AAPL','US','2024-09-28','{}','2024-10-01');",
+            )
+            .expect("legacy schema");
+        }
+
+        let db = Db::open_at(p.clone()).expect("open legacy db");
+        drop(db);
+
+        let c = Connection::open(&p).expect("reopen");
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM statements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "legacy row must survive");
+        drop(c);
+
+        let baks = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".bak-v0-"))
+                .count()
+        };
+        assert_eq!(baks(), 1, "one backup before migration");
+
+        // Re-opening a migrated DB must not migrate or back up again.
+        let db = Db::open_at(p.clone()).expect("reopen migrated db");
+        drop(db);
+        assert_eq!(baks(), 1, "no second backup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_schema_is_refused() {
+        let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("idx_test_newer_{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let p = dir.join("idxresearch.db");
+        {
+            let c = Connection::open(&p).expect("db");
+            c.execute_batch("CREATE TABLE statements (id INTEGER); PRAGMA user_version = 99;")
+                .expect("newer schema");
+        }
+        let err = Db::open_at(p).expect_err("must refuse a newer schema");
+        assert!(err.to_string().contains("newer"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
