@@ -318,7 +318,11 @@ pub fn extract_sse_delta(provider: &LlmProvider, data_payload: &str) -> Option<S
                 .iter()
                 .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                 .collect();
-            if txt.is_empty() { None } else { Some(txt) }
+            if txt.is_empty() {
+                None
+            } else {
+                Some(txt)
+            }
         }
         LlmProvider::Anthropic => {
             if v.get("type").and_then(|t| t.as_str()) != Some("content_block_delta") {
@@ -328,7 +332,11 @@ pub fn extract_sse_delta(provider: &LlmProvider, data_payload: &str) -> Option<S
                 .get("delta")
                 .and_then(|d| d.get("text"))
                 .and_then(|t| t.as_str())?;
-            if txt.is_empty() { None } else { Some(txt.to_string()) }
+            if txt.is_empty() {
+                None
+            } else {
+                Some(txt.to_string())
+            }
         }
         _ => {
             let txt = v
@@ -338,7 +346,11 @@ pub fn extract_sse_delta(provider: &LlmProvider, data_payload: &str) -> Option<S
                 .and_then(|ch| ch.get("delta"))
                 .and_then(|d| d.get("content"))
                 .and_then(|t| t.as_str())?;
-            if txt.is_empty() { None } else { Some(txt.to_string()) }
+            if txt.is_empty() {
+                None
+            } else {
+                Some(txt.to_string())
+            }
         }
     }
 }
@@ -454,7 +466,9 @@ pub async fn complete_stream(
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(anyhow::anyhow!("stream read error: {e}"))).await;
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!("stream read error: {e}")))
+                        .await;
                     return;
                 }
             }

@@ -362,8 +362,7 @@ pub fn lookup(ticker_raw: &str, market_hint: Option<Market>) -> Option<TickerInf
     let low = ticker_raw.trim().to_lowercase();
     if !low.is_empty() {
         if let Some(found) = all.iter().find(|i| {
-            i.name.to_lowercase() == low
-                || i.aliases.iter().any(|a| a.to_lowercase() == low)
+            i.name.to_lowercase() == low || i.aliases.iter().any(|a| a.to_lowercase() == low)
         }) {
             return Some(found.clone());
         }
@@ -392,7 +391,11 @@ pub fn sector_peers(sector_or_industry: &str, market: Market, exclude: &str) -> 
                 &["TLKM", "ISAT", "EXCL", "TOWR", "MTEL"]
             } else if s.contains("food") || s.contains("bever") || s.contains("consumer") {
                 &["ICBP", "INDF", "MYOR", "UNVR", "AMRT"]
-            } else if s.contains("coal") || s.contains("energy") || s.contains("oil") || s.contains("gas") {
+            } else if s.contains("coal")
+                || s.contains("energy")
+                || s.contains("oil")
+                || s.contains("gas")
+            {
                 &["ADRO", "PTBA", "ITMG", "UNTR", "MEDC"]
             } else if s.contains("metal") || s.contains("mining") || s.contains("material") {
                 &["ANTM", "INCO", "MDKA", "AMMN", "SMGR"]
@@ -411,7 +414,11 @@ pub fn sector_peers(sector_or_industry: &str, market: Market, exclude: &str) -> 
                 &["NVDA", "AMD", "AVGO", "INTC", "QCOM", "TSM"]
             } else if s.contains("soft") || s.contains("cloud") || s.contains("saas") {
                 &["MSFT", "ORCL", "CRM", "ADBE", "NOW"]
-            } else if s.contains("internet") || s.contains("interactive") || s.contains("media") || s.contains("ai") {
+            } else if s.contains("internet")
+                || s.contains("interactive")
+                || s.contains("media")
+                || s.contains("ai")
+            {
                 &["GOOGL", "META", "AMZN", "NFLX", "MSFT"]
             } else if s.contains("bank") || s.contains("capital") || s.contains("financ") {
                 &["JPM", "BAC", "WFC", "C", "GS"]
@@ -423,11 +430,19 @@ pub fn sector_peers(sector_or_industry: &str, market: Market, exclude: &str) -> 
                 &["LMT", "RTX", "NOC", "BA", "RKLB"]
             } else if s.contains("oil") || s.contains("gas") || s.contains("energy") {
                 &["XOM", "CVX", "COP"]
-            } else if s.contains("health") || s.contains("pharma") || s.contains("bio") || s.contains("drug") {
+            } else if s.contains("health")
+                || s.contains("pharma")
+                || s.contains("bio")
+                || s.contains("drug")
+            {
                 &["JNJ", "LLY", "ABBV", "MRK", "PFE", "UNH"]
             } else if s.contains("retail") || s.contains("merch") || s.contains("store") {
                 &["WMT", "COST", "HD", "LOW", "AMZN"]
-            } else if s.contains("consumer") || s.contains("bever") || s.contains("household") || s.contains("food") {
+            } else if s.contains("consumer")
+                || s.contains("bever")
+                || s.contains("household")
+                || s.contains("food")
+            {
                 &["PG", "KO", "PEP", "WMT", "COST"]
             } else if s.contains("hard") || s.contains("electr") || s.contains("tech") {
                 &["AAPL", "MSFT", "DELL", "SONY", "NVDA"]
@@ -490,7 +505,12 @@ pub fn search_local(query: &str, market_filter: Option<Market>, limit: usize) ->
             800
         } else if nl == q || info.aliases.iter().any(|a| a.to_lowercase() == q) {
             750
-        } else if nl.starts_with(&q) || info.aliases.iter().any(|a| a.to_lowercase().starts_with(&q)) {
+        } else if nl.starts_with(&q)
+            || info
+                .aliases
+                .iter()
+                .any(|a| a.to_lowercase().starts_with(&q))
+        {
             600
         } else if nl.contains(&q) || info.aliases.iter().any(|a| a.to_lowercase().contains(&q)) {
             400

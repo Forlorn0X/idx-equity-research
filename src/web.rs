@@ -228,7 +228,8 @@ async fn resolve_ticker_and_market(q: &Q, ticker_raw: &str) -> (TickerInfo, Mark
         .trim_end_matches(":IDX")
         .to_string();
     if let Some(m) = explicit_market {
-        let mut info = lookup(&clean, Some(m)).unwrap_or_else(|| crate::tickers::generic(&clean, m));
+        let mut info =
+            lookup(&clean, Some(m)).unwrap_or_else(|| crate::tickers::generic(&clean, m));
         if m == Market::Us && info.cik.is_none() {
             if let Ok(map) = crate::sec::ticker_map().await {
                 if let Some((cik, name)) = map.get(&clean) {
@@ -263,8 +264,8 @@ async fn resolve_ticker_and_market(q: &Q, ticker_raw: &str) -> (TickerInfo, Mark
         } else {
             Market::Us
         };
-        let mut info = lookup(&top.ticker, Some(m))
-            .unwrap_or_else(|| crate::tickers::generic(&top.ticker, m));
+        let mut info =
+            lookup(&top.ticker, Some(m)).unwrap_or_else(|| crate::tickers::generic(&top.ticker, m));
         if info.name == info.ticker && !top.name.is_empty() {
             info.name = top.name.clone();
         }
@@ -3031,7 +3032,9 @@ fn sparkline_labeled(
     }
     let tag = match &price_label {
         Some(label) if h >= 60.0 => {
-            let tw = (label.len() as f64 * 6.4 + 10.0).max(46.0).min(right_pad - 2.0);
+            let tw = (label.len() as f64 * 6.4 + 10.0)
+                .max(46.0)
+                .min(right_pad - 2.0);
             let tx = w - tw;
             let ty = (last_y - 9.0).clamp(1.0, (h - 19.0).max(1.0));
             format!(
@@ -3239,7 +3242,9 @@ fn candle_chart_ext(
     if cmode == "line" || qv.ohlc.is_empty() {
         let total = qv.closes.len();
         if total < 2 {
-            return format!(r##"<div class="chart-stage"><p class="muted small">Not enough price points.</p></div>"##);
+            return format!(
+                r##"<div class="chart-stage"><p class="muted small">Not enough price points.</p></div>"##
+            );
         }
         let start = total.saturating_sub(take);
         let mut idxs: Vec<usize> = (start..total).collect();
@@ -3252,8 +3257,14 @@ fn candle_chart_ext(
             }
         }
         let xf = |v: f64| if log_scale { v.max(1e-9).log10() } else { v };
-        let lo = idxs.iter().map(|&i| xf(qv.closes[i])).fold(f64::INFINITY, f64::min);
-        let hi = idxs.iter().map(|&i| xf(qv.closes[i])).fold(f64::NEG_INFINITY, f64::max);
+        let lo = idxs
+            .iter()
+            .map(|&i| xf(qv.closes[i]))
+            .fold(f64::INFINITY, f64::min);
+        let hi = idxs
+            .iter()
+            .map(|&i| xf(qv.closes[i]))
+            .fold(f64::NEG_INFINITY, f64::max);
         let pad_span = ((hi - lo).max(1e-9)) * 0.08;
         let hi_p = hi + pad_span;
         let lo_p = lo - pad_span * 0.5;
@@ -3268,7 +3279,11 @@ fn candle_chart_ext(
         for lv in 0..=4 {
             let frac = lv as f64 / 4.0;
             let gy = top_pad + plot_h * frac;
-            let val = if log_scale { 10.0f64.powf(hi_p - range * frac) } else { hi_p - range * frac };
+            let val = if log_scale {
+                10.0f64.powf(hi_p - range * frac)
+            } else {
+                hi_p - range * frac
+            };
             svg.push_str(&format!(
                 r##"<line x1="{left_pad:.1}" y1="{gy:.1}" x2="{:.1}" y2="{gy:.1}" stroke="var(--chart-grid)" stroke-width="1"/><text x="{:.1}" y="{:.1}" text-anchor="end" fill="var(--ink-muted)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
                 left_pad + plot_w,
@@ -3304,7 +3319,11 @@ fn candle_chart_ext(
             for t in 0..tick_count {
                 let k = t * (idxs.len() - 1) / (tick_count - 1);
                 let cx = left_pad + (k as f64 / denom) * plot_w;
-                let lbl = qv.dates.get(idxs[k]).map(|d| short_date(d)).unwrap_or_default();
+                let lbl = qv
+                    .dates
+                    .get(idxs[k])
+                    .map(|d| short_date(d))
+                    .unwrap_or_default();
                 if !lbl.is_empty() {
                     svg.push_str(&format!(
                         r##"<text x="{cx:.1}" y="{:.1}" text-anchor="middle" fill="var(--ink-muted)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
@@ -3421,11 +3440,7 @@ fn candle_chart_ext(
             let k = t * (idxs.len() - 1) / (tick_count - 1);
             let idx = idxs[k];
             let cx = left_pad + k as f64 * step + step / 2.0;
-            let lbl = qv
-                .dates
-                .get(idx)
-                .map(|d| short_date(d))
-                .unwrap_or_default();
+            let lbl = qv.dates.get(idx).map(|d| short_date(d)).unwrap_or_default();
             if !lbl.is_empty() {
                 svg.push_str(&format!(
                     r##"<text x="{cx:.1}" y="{:.1}" text-anchor="middle" fill="var(--ink-muted)" font-size="10" style="font-family:var(--font-mono)">{}</text>"##,
@@ -3547,7 +3562,11 @@ fn candle_chart_ext(
     for &(rlbl, rval) in ref_lines {
         if rval.is_finite() && rval >= raw_lo * 0.94 && rval <= raw_hi * 1.06 {
             let ry = y(rval).clamp(top_pad + 6.0, top_pad + plot_h - 6.0);
-            let stroke = if rlbl.starts_with("Target") { "var(--up)" } else { "var(--warn)" };
+            let stroke = if rlbl.starts_with("Target") {
+                "var(--up)"
+            } else {
+                "var(--warn)"
+            };
             let tag_txt = format!("{rlbl} {}", fmt_axis_num(rval));
             svg.push_str(&format!(
                 r##"<line x1="{left_pad:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="{stroke}" stroke-width="1" stroke-dasharray="4 3" opacity="0.82"/><text x="{:.1}" y="{:.1}" text-anchor="start" fill="{stroke}" font-size="9.5" font-weight="600" style="font-family:var(--font-mono)">{}</text>"##,
@@ -3594,7 +3613,8 @@ fn activity_heatmap_svg(qv: Option<&PriceQuote>) -> String {
                 } else {
                     0.0
                 };
-                let intensity = ((v / max_v) * 0.72 + (chg.abs() * 14.0).min(1.0) * 0.28).clamp(0.0, 1.0);
+                let intensity =
+                    ((v / max_v) * 0.72 + (chg.abs() * 14.0).min(1.0) * 0.28).clamp(0.0, 1.0);
                 let dt = q.dates.get(i).cloned().unwrap_or_default();
                 let tip = format!(
                     "{dt} · Close {:.2} ({:+.2}%) · Vol {}",
@@ -3681,7 +3701,9 @@ fn activity_heatmap_svg(qv: Option<&PriceQuote>) -> String {
         }
     }
 
-    format!(r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="Trading activity intensity heatmap">{svg}</svg>"##)
+    format!(
+        r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="Trading activity intensity heatmap">{svg}</svg>"##
+    )
 }
 
 /// Numora Holders vertical barcode equalizer twin — real Balance Sheet Capital Mix
@@ -4096,7 +4118,13 @@ fn rsi_spline_svg(qv: Option<&PriceQuote>, tech: &Technicals, tf: &str) -> Strin
     );
 
     // Left & right axes + dashed mid-line
-    for (pct, right_txt) in [(100.0, "100"), (70.0, "70"), (50.0, "50"), (30.0, "30"), (0.0, "0")] {
+    for (pct, right_txt) in [
+        (100.0, "100"),
+        (70.0, "70"),
+        (50.0, "50"),
+        (30.0, "30"),
+        (0.0, "0"),
+    ] {
         let gy = y_of(pct);
         let dash = if (pct - 50.0).abs() < 1.0 {
             r##" stroke="var(--border-strong)" stroke-dasharray="3 3""##
@@ -4187,7 +4215,9 @@ fn rsi_spline_svg(qv: Option<&PriceQuote>, tech: &Technicals, tf: &str) -> Strin
         }
     }
 
-    format!(r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="RSI 14 momentum spline">{svg}</svg>"##)
+    format!(
+        r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="RSI 14 momentum spline">{svg}</svg>"##
+    )
 }
 
 /// Numora Portfolio 20x5 dot-square waffle matrix twin — visualizes real watchlist/coverage mix.
@@ -4257,7 +4287,10 @@ fn waffle_matrix_svg(buckets: &[(&str, usize)]) -> (String, String) {
             esc(lbl)
         ));
     }
-    (waffle_svg, format!(r##"<div class="waffle-legend">{legend}</div>"##))
+    (
+        waffle_svg,
+        format!(r##"<div class="waffle-legend">{legend}</div>"##),
+    )
 }
 
 fn annular_sector_path(cx: f64, cy: f64, r_out: f64, r_in: f64, a0: f64, a1: f64) -> String {
@@ -4566,9 +4599,21 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
     let p_dn = dn_cnt as f64 / tot_q * 100.0;
     let p_up = up_cnt as f64 / tot_q * 100.0;
     let p_fl = (100.0 - p_dn - p_up).max(0.0);
-    let dn_cls = if p_dn >= p_up && p_dn >= p_fl { " is-primary" } else { "" };
-    let up_cls = if p_up > p_dn && p_up >= p_fl { " is-primary" } else { "" };
-    let fl_cls = if p_fl > p_dn && p_fl > p_up { " is-primary" } else { " is-dim" };
+    let dn_cls = if p_dn >= p_up && p_dn >= p_fl {
+        " is-primary"
+    } else {
+        ""
+    };
+    let up_cls = if p_up > p_dn && p_up >= p_fl {
+        " is-primary"
+    } else {
+        ""
+    };
+    let fl_cls = if p_fl > p_dn && p_fl > p_up {
+        " is-primary"
+    } else {
+        " is-dim"
+    };
     let breadth_cols = format!(
         r##"<div class="barcode-cols" style="grid-template-columns:minmax(78px,{c1:.2}fr) minmax(84px,{c2:.2}fr) minmax(58px,{c3:.2}fr)">
           <div class="barcode-col{dn_cls}"><span class="barcode-col-label">Declining</span><span class="barcode-col-pct">{p_dn:.0}%</span></div>
@@ -4604,9 +4649,17 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
         for i in 0..total_bars {
             let x = 4.0 + i as f64 * step;
             let fill = if i < b1 {
-                if !dn_cls.is_empty() { "var(--chart-bright)" } else { "var(--chart-mid)" }
+                if !dn_cls.is_empty() {
+                    "var(--chart-bright)"
+                } else {
+                    "var(--chart-mid)"
+                }
             } else if i < b1 + b2 {
-                if !up_cls.is_empty() { "var(--chart-bright)" } else { "var(--chart-mid)" }
+                if !up_cls.is_empty() {
+                    "var(--chart-bright)"
+                } else {
+                    "var(--chart-mid)"
+                }
             } else {
                 "var(--chart-low)"
             };
@@ -4615,7 +4668,9 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
                 h - 10.0
             ));
         }
-        format!(r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="Market breadth">{s}</svg>"##)
+        format!(
+            r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="Market breadth">{s}</svg>"##
+        )
     };
 
     let tiles_html = {
@@ -4662,7 +4717,9 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
         for (t, m, name, q) in &watch_results {
             let (price, chg, cur) = match q {
                 Ok(qv) => (
-                    qv.price.map(|p| fmt_commas(p, 2)).unwrap_or_else(|| "n/a".into()),
+                    qv.price
+                        .map(|p| fmt_commas(p, 2))
+                        .unwrap_or_else(|| "n/a".into()),
                     pct_html(qv.change_pct),
                     qv.currency.clone(),
                 ),
@@ -4692,9 +4749,17 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
     let open_comps = pick("Comps", "Comps", lang);
     let settings_link = pick("API Settings", "Pengaturan API", lang);
     let movers_title = if is_nyse {
-        pick("Most active / liquid NYSE stocks", "Saham NYSE paling likuid", lang)
+        pick(
+            "Most active / liquid NYSE stocks",
+            "Saham NYSE paling likuid",
+            lang,
+        )
     } else {
-        pick("Most active / liquid IDX stocks", "Saham IDX paling likuid", lang)
+        pick(
+            "Most active / liquid IDX stocks",
+            "Saham IDX paling likuid",
+            lang,
+        )
     };
     let try_text = pick("Quick workspaces:", "Workspace cepat:", lang);
     let tiles_title = pick("Most active", "Paling aktif", lang);
@@ -4852,7 +4917,12 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
         sp_chg_html = pct_arrow_html(sp_chg),
         tot_int = up_cnt + dn_cnt + fl_cnt,
     );
-    Html(page_with_settings("Market", lang, Some(&settings_now), &body))
+    Html(page_with_settings(
+        "Market",
+        lang,
+        Some(&settings_now),
+        &body,
+    ))
 }
 
 fn pick(en: &str, id: &str, lang: Lang) -> String {
@@ -4969,7 +5039,10 @@ fn instant_peer_median(info: &TickerInfo, db: &Db) -> PeerRow {
 /// Find the latest real local PDF per kind (`financial`, `annual`, `esg`) on disk for a ticker.
 fn find_latest_local_pdfs(ticker: &str) -> HashMap<&'static str, std::path::PathBuf> {
     let mut all_pdfs: Vec<std::path::PathBuf> = Vec::new();
-    for dir_s in [format!("data/raw/{ticker}"), format!("data/uploads/{ticker}")] {
+    for dir_s in [
+        format!("data/raw/{ticker}"),
+        format!("data/uploads/{ticker}"),
+    ] {
         if let Ok(rd) = std::fs::read_dir(&dir_s) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -4999,24 +5072,45 @@ fn find_latest_local_pdfs(ticker: &str) -> HashMap<&'static str, std::path::Path
     all_pdfs.reverse(); // newest year / filename first
     let mut picked: HashMap<&'static str, std::path::PathBuf> = HashMap::new();
     // Prefer year-tagged financial PDF (e.g. TSM_financial_2025.pdf) over generic alias
-    if let Some(p) = all_pdfs.iter().find(|p| {
-        let nl = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        nl.contains("_financial_20") || nl.contains("financial_20")
-    }).or_else(|| all_pdfs.iter().find(|p| {
-        let nl = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        nl.contains("_financial") || nl.contains("financial_") || nl.contains("keuangan")
-    })) {
+    if let Some(p) = all_pdfs
+        .iter()
+        .find(|p| {
+            let nl = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            nl.contains("_financial_20") || nl.contains("financial_20")
+        })
+        .or_else(|| {
+            all_pdfs.iter().find(|p| {
+                let nl = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                nl.contains("_financial") || nl.contains("financial_") || nl.contains("keuangan")
+            })
+        })
+    {
         picked.insert("financial", p.clone());
     }
     if let Some(p) = all_pdfs.iter().find(|p| {
-        let nl = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let nl = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
         nl.contains("_annual") || nl.contains("annual_") || nl.contains("tahunan")
     }) {
         picked.insert("annual", p.clone());
     }
     if let Some(p) = all_pdfs.iter().find(|p| {
-        let nl = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        nl.contains("_esg") || nl.contains("esg_") || nl.contains("sustain") || nl.contains("keberlanjutan")
+        let nl = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        nl.contains("_esg")
+            || nl.contains("esg_")
+            || nl.contains("sustain")
+            || nl.contains("keberlanjutan")
     }) {
         picked.insert("esg", p.clone());
     }
@@ -5233,7 +5327,11 @@ async fn index_and_distill_filings(
 
     // If no PDFs were on disk yet, index any DB sections into FTS5 so search still works in <5ms
     if pdfs.is_empty() {
-        for (sec_k, doc_k) in [("mda", "annual"), ("risk", "annual"), ("sustainability", "esg")] {
+        for (sec_k, doc_k) in [
+            ("mda", "annual"),
+            ("risk", "annual"),
+            ("sustainability", "esg"),
+        ] {
             if let Some(txt) = sections.get(sec_k) {
                 let chs = chunk_plain_section(doc_k, sec_k, txt);
                 if !chs.is_empty() {
@@ -5288,7 +5386,10 @@ async fn index_and_distill_filings(
                 .take(4)
                 .map(|f| format!("[{}] {}", f.severity.to_uppercase(), f.message_en))
                 .collect();
-            brief.push_str(&format!("- Accounting & Quality Flags: {}\n", fs.join("; ")));
+            brief.push_str(&format!(
+                "- Accounting & Quality Flags: {}\n",
+                fs.join("; ")
+            ));
         }
     }
     if !hl_drivers.is_empty() {
@@ -5306,7 +5407,10 @@ async fn index_and_distill_filings(
     let esg_scan = crate::esg::scan_esg(
         &sector,
         &[
-            sections.get("sustainability").map(|s| s.as_str()).unwrap_or(""),
+            sections
+                .get("sustainability")
+                .map(|s| s.as_str())
+                .unwrap_or(""),
             sections.get("mda").map(|s| s.as_str()).unwrap_or(""),
             sections.get("risk").map(|s| s.as_str()).unwrap_or(""),
         ],
@@ -5383,11 +5487,53 @@ fn retrieve_filing_passages(
     max_chunks: usize,
 ) -> Vec<(&'static str, String)> {
     const STOP: &[&str] = &[
-        "what", "when", "where", "which", "about", "there", "their", "these", "those", "would",
-        "could", "should", "company", "stock", "share", "shares", "does", "have", "from", "with",
-        "this", "that", "into", "they", "them", "been", "were", "will", "your", "show", "give",
-        "tell", "please", "explain", "summary", "summarize", "current", "situation", "yang",
-        "dengan", "untuk", "dari", "pada", "adalah", "tentang", "saham", "perusahaan",
+        "what",
+        "when",
+        "where",
+        "which",
+        "about",
+        "there",
+        "their",
+        "these",
+        "those",
+        "would",
+        "could",
+        "should",
+        "company",
+        "stock",
+        "share",
+        "shares",
+        "does",
+        "have",
+        "from",
+        "with",
+        "this",
+        "that",
+        "into",
+        "they",
+        "them",
+        "been",
+        "were",
+        "will",
+        "your",
+        "show",
+        "give",
+        "tell",
+        "please",
+        "explain",
+        "summary",
+        "summarize",
+        "current",
+        "situation",
+        "yang",
+        "dengan",
+        "untuk",
+        "dari",
+        "pada",
+        "adalah",
+        "tentang",
+        "saham",
+        "perusahaan",
     ];
     let ql = question.to_lowercase();
     let tokens: Vec<String> = ql
@@ -5396,20 +5542,65 @@ fn retrieve_filing_passages(
         .map(|s| s.to_string())
         .collect();
 
-    let wants_risk = ["risk", "threat", "headwind", "export", "china", "tariff", "litig", "regul", "cyber", "supply", "risiko", "ancaman"]
-        .iter()
-        .any(|k| ql.contains(k));
-    let wants_esg = ["esg", "sustain", "climate", "carbon", "emission", "ghg", "board", "govern", "social", "labor", "safety", "water", "keberlanjutan", "emisi"]
-        .iter()
-        .any(|k| ql.contains(k));
-    let wants_mda = ["mda", "md&a", "annual", "10-k", "10k", "driver", "outlook", "guidance", "strategy", "margin", "revenue", "growth", "segment", "loan", "deposit", "claim", "management", "laporan tahunan"]
-        .iter()
-        .any(|k| ql.contains(k));
+    let wants_risk = [
+        "risk", "threat", "headwind", "export", "china", "tariff", "litig", "regul", "cyber",
+        "supply", "risiko", "ancaman",
+    ]
+    .iter()
+    .any(|k| ql.contains(k));
+    let wants_esg = [
+        "esg",
+        "sustain",
+        "climate",
+        "carbon",
+        "emission",
+        "ghg",
+        "board",
+        "govern",
+        "social",
+        "labor",
+        "safety",
+        "water",
+        "keberlanjutan",
+        "emisi",
+    ]
+    .iter()
+    .any(|k| ql.contains(k));
+    let wants_mda = [
+        "mda",
+        "md&a",
+        "annual",
+        "10-k",
+        "10k",
+        "driver",
+        "outlook",
+        "guidance",
+        "strategy",
+        "margin",
+        "revenue",
+        "growth",
+        "segment",
+        "loan",
+        "deposit",
+        "claim",
+        "management",
+        "laporan tahunan",
+    ]
+    .iter()
+    .any(|k| ql.contains(k));
 
     let sources: [(&'static str, &str, i32); 3] = [
-        ("Annual Report MD&A", mda_text, if wants_mda { 6 } else { 1 }),
+        (
+            "Annual Report MD&A",
+            mda_text,
+            if wants_mda { 6 } else { 1 },
+        ),
         ("Risk Factors", risk_text, if wants_risk { 7 } else { 1 }),
-        ("Sustainability Report", sustainability_text, if wants_esg { 7 } else { 1 }),
+        (
+            "Sustainability Report",
+            sustainability_text,
+            if wants_esg { 7 } else { 1 },
+        ),
     ];
 
     let mut scored: Vec<(i32, &'static str, String)> = Vec::new();
@@ -5440,7 +5631,12 @@ fn retrieve_filing_passages(
             if chunk.chars().any(|c| c.is_ascii_digit()) {
                 sc += 2;
             }
-            if chunk.contains('%') || chunk.contains('$') || cl.contains("billion") || cl.contains("trillion") || cl.contains("triliun") {
+            if chunk.contains('%')
+                || chunk.contains('$')
+                || cl.contains("billion")
+                || cl.contains("trillion")
+                || cl.contains("triliun")
+            {
                 sc += 3;
             }
             if sc > base_boost || (tokens.is_empty() && i == 0) {
@@ -5538,7 +5734,8 @@ fn build_filing_llm_prompt(ctx: &FilingQaContext<'_>, question: &str) -> String 
             prompt.push_str(&brief.ai_brief.chars().take(3400).collect::<String>());
             prompt.push('\n');
         } else if !brief.local_brief.trim().is_empty() {
-            prompt.push_str("\n\n[Pre-Analyzed Filing Intelligence Brief (Page-Cited Highlights)]\n");
+            prompt
+                .push_str("\n\n[Pre-Analyzed Filing Intelligence Brief (Page-Cited Highlights)]\n");
             prompt.push_str(&brief.local_brief.chars().take(3400).collect::<String>());
             prompt.push('\n');
         }
@@ -5546,7 +5743,12 @@ fn build_filing_llm_prompt(ctx: &FilingQaContext<'_>, question: &str) -> String 
         if !ctx.claims.is_empty() {
             prompt.push_str("\n\n[Layer 2 — Checked Management Claims from Annual Report]\n");
             for c in ctx.claims.iter().take(4) {
-                prompt.push_str(&format!("- [{}] {} ({})\n", c.status.to_uppercase(), c.claim, c.note));
+                prompt.push_str(&format!(
+                    "- [{}] {} ({})\n",
+                    c.status.to_uppercase(),
+                    c.claim,
+                    c.note
+                ));
             }
         }
         if !ctx.esg_issues.is_empty() {
@@ -5600,10 +5802,9 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
         .map(|x| format!("{x:.1}x"))
         .unwrap_or_else(|| "n/a".into());
     if info.is_private {
-        let note = info
-            .private_note
-            .as_deref()
-            .unwrap_or("Privately held company without public exchange pricing or SEC 10-K filings.");
+        let note = info.private_note.as_deref().unwrap_or(
+            "Privately held company without public exchange pricing or SEC 10-K filings.",
+        );
         return format!(
             "**{} ({})** is a **private / pre-IPO** company. {}\n\n- Public peer set: **{}**\n- Peer-median P/E: **{}** · PBV **{}** · ROE **{}**\n\nNot investment advice.",
             info.ticker,
@@ -5636,9 +5837,12 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
         .or_else(|| ctx.consensus.and_then(|c| c.revenue_growth));
 
     // 1) Filing Risks & Risk Factors
-    if ["risk", "threat", "headwind", "danger", "export", "china", "tariff", "litig", "regul", "cyber", "supply", "risiko", "ancaman"]
-        .iter()
-        .any(|k| q.contains(k))
+    if [
+        "risk", "threat", "headwind", "danger", "export", "china", "tariff", "litig", "regul",
+        "cyber", "supply", "risiko", "ancaman",
+    ]
+    .iter()
+    .any(|k| q.contains(k))
     {
         let mut out = format!("**{ticker} — Key Risks from Loaded Filings & Stress Tests:**\n");
         let fts_risk: Vec<&crate::db::DocChunk> = ctx
@@ -5654,38 +5858,82 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
                 out.push_str(&format!("- **[{cite}]** \"{}…\"\n", snip.trim()));
             }
         } else {
-            let risk_passages = retrieve_filing_passages(question, "", ctx.risk_text, ctx.sustainability_text, 2);
+            let risk_passages =
+                retrieve_filing_passages(question, "", ctx.risk_text, ctx.sustainability_text, 2);
             if !risk_passages.is_empty() {
                 for (src, snip) in risk_passages {
                     out.push_str(&format!("- **[{}]** \"{}…\"\n", src, snip));
                 }
             } else if !ctx.risk_text.trim().is_empty() {
-                let lead: String = ctx.risk_text.split_whitespace().take(48).collect::<Vec<_>>().join(" ");
+                let lead: String = ctx
+                    .risk_text
+                    .split_whitespace()
+                    .take(48)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 out.push_str(&format!("- **[Risk Factors]** \"{}…\"\n", lead));
             } else {
                 out.push_str("- **Annual Report Risk Factors** not loaded yet — click **Auto-download filings** or upload the Annual Report PDF.\n");
             }
         }
-        let esg_hi: Vec<&EsgIssue> = ctx.esg_issues.iter().filter(|e| e.traffic == "red" || e.traffic == "amber").take(2).collect();
+        let esg_hi: Vec<&EsgIssue> = ctx
+            .esg_issues
+            .iter()
+            .filter(|e| e.traffic == "red" || e.traffic == "amber")
+            .take(2)
+            .collect();
         for e in esg_hi {
-            out.push_str(&format!("- **[ESG {} · {}]** **{}** — {}\n", e.dimension, e.traffic.to_uppercase(), e.issue, e.transmission));
+            out.push_str(&format!(
+                "- **[ESG {} · {}]** **{}** — {}\n",
+                e.dimension,
+                e.traffic.to_uppercase(),
+                e.issue,
+                e.transmission
+            ));
         }
-        for fl in ctx.flags.iter().filter(|f| f.severity == "red" || f.severity == "amber").take(2) {
-            out.push_str(&format!("- **[Financial Flag · {}]** {}\n", fl.severity.to_uppercase(), fl.message_en));
+        for fl in ctx
+            .flags
+            .iter()
+            .filter(|f| f.severity == "red" || f.severity == "amber")
+            .take(2)
+        {
+            out.push_str(&format!(
+                "- **[Financial Flag · {}]** {}\n",
+                fl.severity.to_uppercase(),
+                fl.message_en
+            ));
         }
         out.push_str("\nNot investment advice.");
         return out;
     }
 
     // 2) Annual Report MD&A / Management Claims / Strategy / Guidance
-    if ["mda", "md&a", "annual", "10-k", "10k", "management", "claim", "driver", "outlook", "guidance", "strategy", "laporan tahunan", "manajemen"]
-        .iter()
-        .any(|k| q.contains(k))
+    if [
+        "mda",
+        "md&a",
+        "annual",
+        "10-k",
+        "10k",
+        "management",
+        "claim",
+        "driver",
+        "outlook",
+        "guidance",
+        "strategy",
+        "laporan tahunan",
+        "manajemen",
+    ]
+    .iter()
+    .any(|k| q.contains(k))
     {
         let mut out = format!("**{ticker} — Annual Report & MD&A Filing Takeaways:**\n");
         if !ctx.claims.is_empty() {
             let ver = ctx.claims.iter().filter(|c| c.status == "verified").count();
-            let con = ctx.claims.iter().filter(|c| c.status == "contradicted").count();
+            let con = ctx
+                .claims
+                .iter()
+                .filter(|c| c.status == "contradicted")
+                .count();
             out.push_str(&format!(
                 "- Checked **{} quantified management claims** against statements (**{} verified**, **{} contradicted**).\n",
                 ctx.claims.len(),
@@ -5693,7 +5941,11 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
                 con
             ));
             for c in ctx.claims.iter().take(2) {
-                out.push_str(&format!("- **[{}]** \"{}\"\n", c.status.to_uppercase(), c.claim.chars().take(180).collect::<String>()));
+                out.push_str(&format!(
+                    "- **[{}]** \"{}\"\n",
+                    c.status.to_uppercase(),
+                    c.claim.chars().take(180).collect::<String>()
+                ));
             }
         }
         let fts_ann: Vec<&crate::db::DocChunk> = ctx
@@ -5715,7 +5967,12 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
                     out.push_str(&format!("- **[{}]** \"{}…\"\n", src, snip));
                 }
             } else if !ctx.mda_text.trim().is_empty() {
-                let lead: String = ctx.mda_text.split_whitespace().take(50).collect::<Vec<_>>().join(" ");
+                let lead: String = ctx
+                    .mda_text
+                    .split_whitespace()
+                    .take(50)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 out.push_str(&format!("- **[Annual Report MD&A]** \"{}…\"\n", lead));
             } else {
                 out.push_str("- No Annual Report / 10-K MD&A text is loaded yet. Run **Auto-download filings** or upload the Annual Report PDF.\n");
@@ -5726,14 +5983,42 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
     }
 
     // 3) Sustainability / ESG Disclosures
-    if ["esg", "sustain", "climate", "carbon", "emission", "ghg", "govern", "board", "social", "environment", "water", "renewable", "net zero", "keberlanjutan", "emisi"]
-        .iter()
-        .any(|k| q.contains(k))
+    if [
+        "esg",
+        "sustain",
+        "climate",
+        "carbon",
+        "emission",
+        "ghg",
+        "govern",
+        "board",
+        "social",
+        "environment",
+        "water",
+        "renewable",
+        "net zero",
+        "keberlanjutan",
+        "emisi",
+    ]
+    .iter()
+    .any(|k| q.contains(k))
     {
         let red = ctx.esg_issues.iter().filter(|e| e.traffic == "red").count();
-        let amb = ctx.esg_issues.iter().filter(|e| e.traffic == "amber").count();
-        let grn = ctx.esg_issues.iter().filter(|e| e.traffic == "green").count();
-        let gry = ctx.esg_issues.iter().filter(|e| e.traffic == "grey").count();
+        let amb = ctx
+            .esg_issues
+            .iter()
+            .filter(|e| e.traffic == "amber")
+            .count();
+        let grn = ctx
+            .esg_issues
+            .iter()
+            .filter(|e| e.traffic == "green")
+            .count();
+        let gry = ctx
+            .esg_issues
+            .iter()
+            .filter(|e| e.traffic == "grey")
+            .count();
         let mut out = format!(
             "**{ticker} — Sustainability & ESG Stress Test ({}):**\n- Summary: **{} Red** · **{} Amber** · **{} Green** · **{} Undisclosed**\n",
             info.sector, red, amb, grn, gry
@@ -5751,7 +6036,8 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
                 out.push_str(&format!("- **[{cite}]** \"{}…\"\n", snip.trim()));
             }
         } else {
-            let esg_passages = retrieve_filing_passages(question, "", "", ctx.sustainability_text, 1);
+            let esg_passages =
+                retrieve_filing_passages(question, "", "", ctx.sustainability_text, 1);
             if let Some((src, snip)) = esg_passages.first() {
                 out.push_str(&format!("- **[{}]** \"{}…\"\n", src, snip));
             }
@@ -5770,9 +6056,12 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
     }
 
     // 4) Balance Sheet, Cash Flow, Debt & Dividend
-    if ["debt", "cash", "fcf", "balance", "leverage", "dividend", "capex", "utang", "kas", "dividen", "arus kas"]
-        .iter()
-        .any(|k| q.contains(k))
+    if [
+        "debt", "cash", "fcf", "balance", "leverage", "dividend", "capex", "utang", "kas",
+        "dividen", "arus kas",
+    ]
+    .iter()
+    .any(|k| q.contains(k))
     {
         if let Some(ls) = ctx.statements.last() {
             let fcf = match (ls.cfo, ls.capex) {
@@ -5859,7 +6148,8 @@ fn deterministic_qa_grounded(ctx: &FilingQaContext<'_>, question: &str) -> Strin
     // 9) Specific free-text filing search (prefer sub-5ms SQLite FTS5 page-cited chunks!)
     if !question.trim().is_empty() {
         if !ctx.fts_chunks.is_empty() {
-            let mut out = format!("**{ticker} — Relevant Page-Cited Excerpts from Indexed Filings:**\n");
+            let mut out =
+                format!("**{ticker} — Relevant Page-Cited Excerpts from Indexed Filings:**\n");
             for ch in ctx.fts_chunks.iter().take(3) {
                 let cite = chunk_cite_label(ch);
                 let snip: String = ch.text.chars().take(320).collect();
@@ -5954,20 +6244,21 @@ async fn stock_page(
 
     let ticker_owned = info.ticker.clone();
     let cmp_v = if cmp_on { "1" } else { "0" };
-    let stock_url_ext = |tfv: &str, cmodev: &str, scalev: &str, smav: &str, cmpv: &str, yearsv: usize| -> String {
-        format!(
-            "/stock/{}?market={}&lang={}&tf={}&cmode={}&scale={}&sma={}&cmp={}&years={}",
-            ticker_owned,
-            market.as_str(),
-            lang_s,
-            tfv,
-            cmodev,
-            scalev,
-            smav,
-            cmpv,
-            yearsv
-        )
-    };
+    let stock_url_ext =
+        |tfv: &str, cmodev: &str, scalev: &str, smav: &str, cmpv: &str, yearsv: usize| -> String {
+            format!(
+                "/stock/{}?market={}&lang={}&tf={}&cmode={}&scale={}&sma={}&cmp={}&years={}",
+                ticker_owned,
+                market.as_str(),
+                lang_s,
+                tfv,
+                cmodev,
+                scalev,
+                smav,
+                cmpv,
+                yearsv
+            )
+        };
     let stock_url = |tfv: &str, cmodev: &str, scalev: &str, smav: &str, yearsv: usize| -> String {
         stock_url_ext(tfv, cmodev, scalev, smav, cmp_v, yearsv)
     };
@@ -6038,8 +6329,12 @@ async fn stock_page(
                 },
             };
             if let Ok((mda, risk)) = crate::sec::fetch_filing_sections(&cik).await {
-                let _ = db_state.db.upsert_section(&t_clone, Market::Us, "mda", &mda);
-                let _ = db_state.db.upsert_section(&t_clone, Market::Us, "risk", &risk);
+                let _ = db_state
+                    .db
+                    .upsert_section(&t_clone, Market::Us, "mda", &mda);
+                let _ = db_state
+                    .db
+                    .upsert_section(&t_clone, Market::Us, "risk", &risk);
                 return Some((mda, risk));
             }
             None
@@ -6209,7 +6504,8 @@ async fn stock_page(
         }
         for w in info.name.to_lowercase().split_whitespace() {
             let w = w.trim_matches(|c: char| !c.is_alphanumeric());
-            if w.len() > 3 && !["inc", "corp", "tbk", "pt", "the", "dan", "ltd", "llc"].contains(&w) {
+            if w.len() > 3 && !["inc", "corp", "tbk", "pt", "the", "dan", "ltd", "llc"].contains(&w)
+            {
                 keywords.push(w.to_string());
             }
         }
@@ -6389,7 +6685,11 @@ async fn stock_page(
     let sma_cls = if sma_on { " active" } else { "" };
     let sma_mark = if sma_on { "✓" } else { "" };
     let sma_href = stock_url(tf, cmode, scale_v, if sma_on { "0" } else { "1" }, years_n);
-    let cmp_bench_lbl = if market == Market::Idx { "IHSG" } else { "S&P 500" };
+    let cmp_bench_lbl = if market == Market::Idx {
+        "IHSG"
+    } else {
+        "S&P 500"
+    };
     let cmp_cls = if cmp_on { " active" } else { "" };
     let cmp_mark = if cmp_on { "✓" } else { "" };
     let cmp_href = stock_url_ext(
@@ -6462,9 +6762,15 @@ async fn stock_page(
     };
     let bench_arg = if cmp_on {
         if market == Market::Idx {
-            ihsg_r.as_ref().ok().map(|b| (info.ticker.as_str(), "IHSG", b))
+            ihsg_r
+                .as_ref()
+                .ok()
+                .map(|b| (info.ticker.as_str(), "IHSG", b))
         } else {
-            spx_r.as_ref().ok().map(|b| (info.ticker.as_str(), "S&P 500", b))
+            spx_r
+                .as_ref()
+                .ok()
+                .map(|b| (info.ticker.as_str(), "S&P 500", b))
         }
     } else {
         None
@@ -6480,7 +6786,9 @@ async fn stock_page(
         )
     } else {
         match &quote {
-            Some(qv) => candle_chart_ext(qv, tf, cmode, log_scale, sma_on, bench_arg, &ref_lines_vec),
+            Some(qv) => {
+                candle_chart_ext(qv, tf, cmode, log_scale, sma_on, bench_arg, &ref_lines_vec)
+            }
             None => format!(
                 r##"<div class="chart-stage"><p class="muted small" style="padding:18px 8px">{}</p></div>"##,
                 pick(
@@ -6802,7 +7110,11 @@ async fn stock_page(
     let filing_brief = if info.is_private {
         None
     } else {
-        state.db.get_filing_brief(&info.ticker, market).ok().flatten()
+        state
+            .db
+            .get_filing_brief(&info.ticker, market)
+            .ok()
+            .flatten()
     };
     let indexed_chunks_cnt = if info.is_private {
         0
@@ -6891,7 +7203,11 @@ async fn stock_page(
         deterministic_qa_grounded(&qa_ctx, &qa_text)
     };
     let qa_mode_stamp = if !qa_text.is_empty() && settings_now.has_key() {
-        format!("BYOK · {} · {}", settings_now.provider.as_str(), qa_layers_badge)
+        format!(
+            "BYOK · {} · {}",
+            settings_now.provider.as_str(),
+            qa_layers_badge
+        )
     } else {
         format!("Grounded · {}", qa_layers_badge)
     };
@@ -7033,9 +7349,13 @@ async fn stock_page(
             let title_trim = n.title.trim();
             let dup_summary = sum_trim.is_empty()
                 || sum_trim.eq_ignore_ascii_case(title_trim)
-                || sum_trim
-                    .to_lowercase()
-                    .starts_with(&title_trim.to_lowercase().chars().take(36).collect::<String>());
+                || sum_trim.to_lowercase().starts_with(
+                    &title_trim
+                        .to_lowercase()
+                        .chars()
+                        .take(36)
+                        .collect::<String>(),
+                );
             s.push_str(&format!(
                 r##"<article class="news-item"><a class="title" href="{}" target="_blank" rel="noopener noreferrer">{}</a><div class="news-meta"><span>{}</span><span>{}</span>{}{}<span class="news-chips"><span class="scorechip" title="Relevance score">{rel}% match</span><span class="scorechip ghost" title="Source confidence">{conf}% conf</span></span></div>{}</article>"##,
                 esc(safe_http_url(&n.link)),
@@ -7417,11 +7737,9 @@ async fn stock_page(
         let esg_pdf = find_pdf(&["_esg", "esg_", "sustain", "keberlanjutan"]);
 
         let pdf_url_for = |fname: &str| -> String {
-            let enc_f = percent_encoding::utf8_percent_encode(
-                fname,
-                percent_encoding::NON_ALPHANUMERIC,
-            )
-            .to_string();
+            let enc_f =
+                percent_encoding::utf8_percent_encode(fname, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
             format!("/pdf/{}/{}", esc(&info.ticker), enc_f)
         };
         let eye_ico = r##"<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>"##;
@@ -7472,7 +7790,8 @@ async fn stock_page(
         );
         // --- financial statements (REAL official PDFs only — never fake summaries) ---
         let (fin_detail, fin_files) = if !fin_pdfs.is_empty() {
-            let detail = if let (Some(first), Some(last)) = (statements.first(), statements.last()) {
+            let detail = if let (Some(first), Some(last)) = (statements.first(), statements.last())
+            {
                 let src_short = short_source(&last.source);
                 pick(
                     &format!(
@@ -7537,14 +7856,18 @@ async fn stock_page(
         };
         // --- annual report (REAL official PDF only) ---
         let (ann_detail, ann_files) = if let Some((name, kb)) = ann_pdf {
-            let mut parts: Vec<String> = vec![pick("1 official PDF", "1 PDF resmi", lang).to_string()];
+            let mut parts: Vec<String> =
+                vec![pick("1 official PDF", "1 PDF resmi", lang).to_string()];
             if !mda_text.is_empty() {
                 parts.push("MD&A".to_string());
             }
             if !risk_text.is_empty() {
                 parts.push(pick("Risk factors", "Faktor risiko", lang).to_string());
             }
-            (parts.join(" · "), list_html(&file_li_pdf(name, &size_s(*kb))))
+            (
+                parts.join(" · "),
+                list_html(&file_li_pdf(name, &size_s(*kb))),
+            )
         } else if l2_done {
             (
                 pick(
@@ -7564,7 +7887,10 @@ async fn stock_page(
                 "1 PDF resmi · Laporan keberlanjutan",
                 lang,
             );
-            (detail.to_string(), list_html(&file_li_pdf(name, &size_s(*kb))))
+            (
+                detail.to_string(),
+                list_html(&file_li_pdf(name, &size_s(*kb))),
+            )
         } else if l3_done {
             (
                 pick(
@@ -7579,9 +7905,19 @@ async fn stock_page(
         };
         let status_html = format!(
             "{}{}{}",
-            row("Financial statements", fin_pdf.is_some(), &fin_detail, &fin_files),
+            row(
+                "Financial statements",
+                fin_pdf.is_some(),
+                &fin_detail,
+                &fin_files
+            ),
             row("Annual report", ann_pdf.is_some(), &ann_detail, &ann_files),
-            row("Sustainability report", esg_pdf.is_some(), &esg_detail, &esg_files)
+            row(
+                "Sustainability report",
+                esg_pdf.is_some(),
+                &esg_detail,
+                &esg_files
+            )
         );
 
         // --- synchronized custom choose-file slots (honest real-PDF status) ---
@@ -7638,41 +7974,68 @@ async fn stock_page(
                 format!("{} PDFs · latest {}", fin_pdfs.len(), fin_pdfs[0].0),
             )
         } else if let Some((n, kb)) = fin_pdf {
-            (true, pick("Loaded", "Termuat", lang), format!("{n} · {}", size_s(*kb)))
+            (
+                true,
+                pick("Loaded", "Termuat", lang),
+                format!("{n} · {}", size_s(*kb)),
+            )
         } else if l1_done {
             (
                 false,
                 pick("No PDF", "Belum PDF", lang),
-                pick("XBRL cached · click Auto-download for PDFs", "Data XBRL ada · klik Unduh otomatis", lang),
+                pick(
+                    "XBRL cached · click Auto-download for PDFs",
+                    "Data XBRL ada · klik Unduh otomatis",
+                    lang,
+                ),
             )
         } else {
             (false, pick("Pending", "Menunggu", lang), no_file.clone())
         };
         let (ann_loaded, ann_badge, ann_slot_txt) = if let Some((n, kb)) = ann_pdf {
-            (true, pick("Loaded", "Termuat", lang), format!("{n} · {}", size_s(*kb)))
+            (
+                true,
+                pick("Loaded", "Termuat", lang),
+                format!("{n} · {}", size_s(*kb)),
+            )
         } else if l2_done {
             (
                 false,
                 pick("No PDF", "Belum PDF", lang),
-                pick("Text cached · click Auto-download for PDF", "Teks ada · klik Unduh otomatis", lang),
+                pick(
+                    "Text cached · click Auto-download for PDF",
+                    "Teks ada · klik Unduh otomatis",
+                    lang,
+                ),
             )
         } else {
             (false, pick("Optional", "Opsional", lang), no_file.clone())
         };
         let (esg_loaded, esg_badge, esg_slot_txt) = if let Some((n, kb)) = esg_pdf {
-            (true, pick("Loaded", "Termuat", lang), format!("{n} · {}", size_s(*kb)))
+            (
+                true,
+                pick("Loaded", "Termuat", lang),
+                format!("{n} · {}", size_s(*kb)),
+            )
         } else if l3_done {
             (
                 false,
                 pick("No PDF", "Belum PDF", lang),
-                pick("ESG text cached · upload or Auto-download PDF", "Teks ESG ada · unggah atau Unduh otomatis", lang),
+                pick(
+                    "ESG text cached · upload or Auto-download PDF",
+                    "Teks ESG ada · unggah atau Unduh otomatis",
+                    lang,
+                ),
             )
         } else {
             (false, pick("Optional", "Opsional", lang), no_file)
         };
-        let fin_view_pair: Option<(String, String)> = fin_pdf.map(|(n, _)| (pdf_url_for(n), n.clone()));
-        let ann_view_pair: Option<(String, String)> = ann_pdf.map(|(n, _)| (pdf_url_for(n), n.clone()));
-        let esg_view_pair: Option<(String, String)> = esg_pdf.map(|(n, _)| (pdf_url_for(n), n.clone()));
+        let fin_view_pair: Option<(String, String)> =
+            fin_pdf.map(|(n, _)| (pdf_url_for(n), n.clone()));
+        let ann_view_pair: Option<(String, String)> =
+            ann_pdf.map(|(n, _)| (pdf_url_for(n), n.clone()));
+        let esg_view_pair: Option<(String, String)> =
+            esg_pdf.map(|(n, _)| (pdf_url_for(n), n.clone()));
         let slots = format!(
             "{}{}{}",
             slot_html(
@@ -7683,7 +8046,9 @@ async fn stock_page(
                 &fin_badge,
                 &fin_slot_txt,
                 !fin_loaded && !l1_done,
-                fin_view_pair.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                fin_view_pair
+                    .as_ref()
+                    .map(|(u, t)| (u.as_str(), t.as_str())),
             ),
             slot_html(
                 "annual",
@@ -7693,7 +8058,9 @@ async fn stock_page(
                 &ann_badge,
                 &ann_slot_txt,
                 false,
-                ann_view_pair.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                ann_view_pair
+                    .as_ref()
+                    .map(|(u, t)| (u.as_str(), t.as_str())),
             ),
             slot_html(
                 "esg",
@@ -7703,7 +8070,9 @@ async fn stock_page(
                 &esg_badge,
                 &esg_slot_txt,
                 false,
-                esg_view_pair.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                esg_view_pair
+                    .as_ref()
+                    .map(|(u, t)| (u.as_str(), t.as_str())),
             ),
         );
         (status_html, slots)
@@ -7753,9 +8122,13 @@ async fn stock_page(
             ("Private / Pre-IPO Profile", "badge amber")
         } else if !l1_done {
             ("Initial Market Snapshot · Filings Pending", "badge")
-        } else if matches!(subj_roe, Some(r) if r >= 0.15) && matches!(pe_diff, Some(d) if d <= -10.0) {
+        } else if matches!(subj_roe, Some(r) if r >= 0.15)
+            && matches!(pe_diff, Some(d) if d <= -10.0)
+        {
             ("High Return · Discount vs Peers", "badge green")
-        } else if matches!(subj_roe, Some(r) if r >= 0.15) && matches!(pe_diff, Some(d) if d >= 15.0) {
+        } else if matches!(subj_roe, Some(r) if r >= 0.15)
+            && matches!(pe_diff, Some(d) if d >= 15.0)
+        {
             ("Quality Compounder · Premium Multiple", "badge amber")
         } else if matches!(subj_roe, Some(r) if r >= 0.12) {
             ("Solid Profitability · Balanced Multiple", "badge green")
@@ -7792,7 +8165,11 @@ async fn stock_page(
                     last_s.revenue.or(last_s.interest_income),
                 ) {
                     (Some(a), Some(b)) if a > 0.0 && b > 0.0 => {
-                        format!(", compounding revenue at <strong>{:.1}% CAGR</strong> over {}", ((b / a).powf(1.0 / sp) - 1.0) * 100.0, span_str)
+                        format!(
+                            ", compounding revenue at <strong>{:.1}% CAGR</strong> over {}",
+                            ((b / a).powf(1.0 / sp) - 1.0) * 100.0,
+                            span_str
+                        )
                     }
                     _ => String::new(),
                 }
@@ -7840,7 +8217,8 @@ async fn stock_page(
                 })
                 .unwrap_or_default();
             let check_str = if claims.is_empty() {
-                "Annual report MD&A & risk disclosures are loaded for qualitative review.".to_string()
+                "Annual report MD&A & risk disclosures are loaded for qualitative review."
+                    .to_string()
             } else {
                 format!(
                     "Checked <strong>{} quantified management claims</strong> against reported statements ({} verified, {} contradicted, {} requiring manual footnote check).",
@@ -7850,7 +8228,9 @@ async fn stock_page(
                     claims.len().saturating_sub(verified_claims + contradicted_claims),
                 )
             };
-            format!("<strong>Annual Report &amp; MD&amp;A (Layer 2):</strong> {check_str}{driver_snip}")
+            format!(
+                "<strong>Annual Report &amp; MD&amp;A (Layer 2):</strong> {check_str}{driver_snip}"
+            )
         } else {
             "<strong>Annual Report &amp; MD&amp;A (Layer 2):</strong> Not loaded yet. Auto-download or upload the Annual Report PDF to audit management's growth narrative and risk factors against financial reality.".to_string()
         };
@@ -7864,7 +8244,8 @@ async fn stock_page(
                 .map(|e| format!("<strong>{}</strong> ({})", esc(&e.issue), esc(&e.dimension)))
                 .collect();
             let top_note = if top_risks.is_empty() {
-                "No high-severity red/amber ESG flags detected in the scanned disclosure.".to_string()
+                "No high-severity red/amber ESG flags detected in the scanned disclosure."
+                    .to_string()
             } else {
                 format!("Primary watchpoints: {}.", top_risks.join(" and "))
             };
@@ -7884,31 +8265,55 @@ async fn stock_page(
         let mut strengths: Vec<String> = Vec::new();
         if let Some(r) = subj_roe {
             if r >= 0.14 {
-                strengths.push(format!("Strong capital efficiency with <strong>{:.1}% ROE</strong> (peer median {}).", r * 100.0, fmt_pct(peer_median.roe)));
+                strengths.push(format!(
+                    "Strong capital efficiency with <strong>{:.1}% ROE</strong> (peer median {}).",
+                    r * 100.0,
+                    fmt_pct(peer_median.roe)
+                ));
             }
         }
-        if let Some(nm) = latest_r.net_margin.or_else(|| cons.and_then(|c| c.profit_margin)) {
+        if let Some(nm) = latest_r
+            .net_margin
+            .or_else(|| cons.and_then(|c| c.profit_margin))
+        {
             if nm >= 0.15 {
-                strengths.push(format!("High profitability at <strong>{:.1}% net margin</strong>.", nm * 100.0));
+                strengths.push(format!(
+                    "High profitability at <strong>{:.1}% net margin</strong>.",
+                    nm * 100.0
+                ));
             }
         }
-        if let Some(g) = latest_r.revenue_growth.or_else(|| cons.and_then(|c| c.revenue_growth)) {
+        if let Some(g) = latest_r
+            .revenue_growth
+            .or_else(|| cons.and_then(|c| c.revenue_growth))
+        {
             if g > 0.03 {
                 strengths.push(format!("Positive top-line momentum (<strong>{:+.1}%</strong> latest YoY revenue growth).", g * 100.0));
             }
         }
         if let Some(dy) = cons.and_then(|c| c.dividend_yield) {
             if dy >= 0.03 {
-                strengths.push(format!("Cash return supported by <strong>{:.1}% dividend yield</strong>.", dy * 100.0));
+                strengths.push(format!(
+                    "Cash return supported by <strong>{:.1}% dividend yield</strong>.",
+                    dy * 100.0
+                ));
             }
         }
         if let Some(d) = pe_diff {
             if d <= -10.0 {
-                strengths.push(format!("Attractive valuation at a <strong>{:.0}% P/E discount</strong> vs {} peers.", d.abs(), esc(&info.sector)));
+                strengths.push(format!(
+                    "Attractive valuation at a <strong>{:.0}% P/E discount</strong> vs {} peers.",
+                    d.abs(),
+                    esc(&info.sector)
+                ));
             }
         }
         if strengths.is_empty() {
-            strengths.push(format!("Active coverage in <strong>{}</strong> with {} comparable industry peers tracked.", esc(&info.sector), peers.len()));
+            strengths.push(format!(
+                "Active coverage in <strong>{}</strong> with {} comparable industry peers tracked.",
+                esc(&info.sector),
+                peers.len()
+            ));
             if l1_done {
                 strengths.push(format!("<strong>{} fiscal years</strong> of financial statements verified in local database.", statements.len()));
             }
@@ -7930,11 +8335,23 @@ async fn stock_page(
                 risks.push(format!("Latest annual free cash flow is negative (<strong>{}</strong>); monitor funding &amp; capex discipline.", fmt_money(fcf, &last_s.currency)));
             }
         }
-        for e in esg_issues.iter().filter(|e| e.traffic == "red" || e.traffic == "amber").take(2) {
-            risks.push(format!("<strong>ESG ({})</strong>: {} — {}", esc(&e.dimension), esc(&e.issue), esc(&e.transmission)));
+        for e in esg_issues
+            .iter()
+            .filter(|e| e.traffic == "red" || e.traffic == "amber")
+            .take(2)
+        {
+            risks.push(format!(
+                "<strong>ESG ({})</strong>: {} — {}",
+                esc(&e.dimension),
+                esc(&e.issue),
+                esc(&e.transmission)
+            ));
         }
         if grey_esg > 0 && risks.len() < 3 {
-            risks.push(format!("<strong>{} undisclosed material ESG topic(s)</strong> require investor follow-up.", grey_esg));
+            risks.push(format!(
+                "<strong>{} undisclosed material ESG topic(s)</strong> require investor follow-up.",
+                grey_esg
+            ));
         }
         if layers_cnt < 3 && !info.is_private {
             risks.push(format!("Only <strong>{}/3 research layers</strong> loaded; complete missing filings for full conviction.", layers_cnt));
@@ -7949,9 +8366,15 @@ async fn stock_page(
         } else {
             bottom.push(format!("Price <strong>{} {}</strong> · P/E <strong>{}</strong> vs peers <strong>{}</strong> · PBV <strong>{}</strong>.", price_s, cur, fmt_num(subj_pe, 1), fmt_num(peer_median.pe, 1), fmt_num(subj_pbv, 2)));
             let rsi_txt = match tech.rsi14 {
-                Some(r) if r >= 70.0 => format!("RSI(14) at <strong>{r:.0} (Overbought)</strong> — momentum stretched."),
-                Some(r) if r <= 30.0 => format!("RSI(14) at <strong>{r:.0} (Oversold)</strong> — potential contrarian setup."),
-                Some(r) => format!("RSI(14) at <strong>{r:.0} (Neutral/Balanced)</strong> technical regime."),
+                Some(r) if r >= 70.0 => {
+                    format!("RSI(14) at <strong>{r:.0} (Overbought)</strong> — momentum stretched.")
+                }
+                Some(r) if r <= 30.0 => format!(
+                    "RSI(14) at <strong>{r:.0} (Oversold)</strong> — potential contrarian setup."
+                ),
+                Some(r) => format!(
+                    "RSI(14) at <strong>{r:.0} (Neutral/Balanced)</strong> technical regime."
+                ),
                 None => "Technical RSI data pending quote history.".to_string(),
             };
             bottom.push(rsi_txt);
@@ -7972,11 +8395,20 @@ async fn stock_page(
                 let mut bullets: Vec<&str> = b
                     .local_brief
                     .lines()
-                    .filter(|l| l.trim_start().starts_with("- [Annual") || l.trim_start().starts_with("- [ESG") || l.trim_start().starts_with("- [Financials"))
+                    .filter(|l| {
+                        l.trim_start().starts_with("- [Annual")
+                            || l.trim_start().starts_with("- [ESG")
+                            || l.trim_start().starts_with("- [Financials")
+                    })
                     .take(5)
                     .collect();
                 if bullets.is_empty() {
-                    bullets = b.local_brief.lines().filter(|l| l.trim_start().starts_with("- ")).take(4).collect();
+                    bullets = b
+                        .local_brief
+                        .lines()
+                        .filter(|l| l.trim_start().starts_with("- "))
+                        .take(4)
+                        .collect();
                 }
                 if bullets.is_empty() {
                     String::new()
@@ -8041,7 +8473,9 @@ async fn stock_page(
 
     // Interactive Valuation / DCF Sandbox widget (toggleable via + Boxes & Presets)
     let dcf_sandbox_html = {
-        if let (Some(last_s), Some(assump), Some(val_res)) = (statements.last(), assump_opt.as_ref(), val_opt.as_ref()) {
+        if let (Some(last_s), Some(assump), Some(val_res)) =
+            (statements.last(), assump_opt.as_ref(), val_opt.as_ref())
+        {
             let shares = last_s
                 .shares_outstanding
                 .or_else(|| cons.and_then(|c| c.shares_outstanding))
@@ -8099,24 +8533,65 @@ async fn stock_page(
                 "s4": (s4_v * 10.0).round() / 10.0,
             })
             .to_string();
-            let (l1, min1, max1, st1, l2, min2, max2, st2, l3, min3, max3, st3, l4, min4, max4, st4, method_tag) =
-                if is_bank {
-                    (
-                        "Sustainable ROE", "5", "30", "0.5",
-                        "Cost of Equity", "7", "18", "0.2",
-                        "Terminal Growth g", "1", "6", "0.2",
-                        "BVPS Stress Adj.", "-20", "20", "1",
-                        "Justified P/B · Bank",
-                    )
-                } else {
-                    (
-                        "5Y Rev Growth", "-5", "35", "0.5",
-                        "EBITDA Margin", "5", "75", "0.5",
-                        "Discount Rate (WACC)", "5", "18", "0.2",
-                        "Terminal Growth g", "1", "6", "0.2",
-                        "5Y FCFF DCF",
-                    )
-                };
+            let (
+                l1,
+                min1,
+                max1,
+                st1,
+                l2,
+                min2,
+                max2,
+                st2,
+                l3,
+                min3,
+                max3,
+                st3,
+                l4,
+                min4,
+                max4,
+                st4,
+                method_tag,
+            ) = if is_bank {
+                (
+                    "Sustainable ROE",
+                    "5",
+                    "30",
+                    "0.5",
+                    "Cost of Equity",
+                    "7",
+                    "18",
+                    "0.2",
+                    "Terminal Growth g",
+                    "1",
+                    "6",
+                    "0.2",
+                    "BVPS Stress Adj.",
+                    "-20",
+                    "20",
+                    "1",
+                    "Justified P/B · Bank",
+                )
+            } else {
+                (
+                    "5Y Rev Growth",
+                    "-5",
+                    "35",
+                    "0.5",
+                    "EBITDA Margin",
+                    "5",
+                    "75",
+                    "0.5",
+                    "Discount Rate (WACC)",
+                    "5",
+                    "18",
+                    "0.2",
+                    "Terminal Growth g",
+                    "1",
+                    "6",
+                    "0.2",
+                    "5Y FCFF DCF",
+                )
+            };
             let init_fv = val_res
                 .base_value
                 .map(|v| format!("{cur} {}", fmt_axis_num(v)))
@@ -8703,7 +9178,12 @@ async fn stock_page(
         job_panel_html = job_panel_html,
         model_btn_html = model_btn_html,
     );
-    Html(page_with_settings(&info.ticker, lang, Some(&settings_now), &body))
+    Html(page_with_settings(
+        &info.ticker,
+        lang,
+        Some(&settings_now),
+        &body,
+    ))
 }
 
 fn fill_missing(dst: &mut FinancialStatement, src: &FinancialStatement) {
@@ -8756,11 +9236,7 @@ async fn auto_download(
     State(state): State<Arc<AppState>>,
     axum::Form(form): axum::Form<std::collections::HashMap<String, String>>,
 ) -> Redirect {
-    let ticker = sanitize_ticker(
-        form.get("ticker")
-            .map(|s| s.as_str())
-            .unwrap_or("BBCA"),
-    );
+    let ticker = sanitize_ticker(form.get("ticker").map(|s| s.as_str()).unwrap_or("BBCA"));
     let ticker = if ticker.is_empty() {
         "BBCA".to_string()
     } else {
@@ -9362,7 +9838,11 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let best_div = peers
         .iter()
-        .filter_map(|p| p.dividend_yield.filter(|v| v.is_finite() && *v > 0.0).map(|v| (p, v)))
+        .filter_map(|p| {
+            p.dividend_yield
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| (p, v))
+        })
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let best_roe = peers
         .iter()
@@ -9378,7 +9858,12 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
     let highlights_html = {
-        let card = |eyebrow: &str, hint: &str, winner: Option<(&PeerRow, f64)>, fmt_val: &dyn Fn(f64) -> String, sub_txt: String| -> String {
+        let card = |eyebrow: &str,
+                    hint: &str,
+                    winner: Option<(&PeerRow, f64)>,
+                    fmt_val: &dyn Fn(f64) -> String,
+                    sub_txt: String|
+         -> String {
             match winner {
                 Some((p, v)) => format!(
                     r##"<a class="comps-win-card" href="/stock/{t}?market={m}&amp;lang={l}">
@@ -9387,7 +9872,10 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
   <div class="comps-win-sub">{sub}</div>
 </a>"##,
                     t = esc(&p.ticker),
-                    m = lookup(&p.ticker, Some(market)).map(|x| x.market).unwrap_or(market).as_str(),
+                    m = lookup(&p.ticker, Some(market))
+                        .map(|x| x.market)
+                        .unwrap_or(market)
+                        .as_str(),
                     l = lang.as_str(),
                     logo = logo_img(&p.ticker, "co-logo-sm"),
                     nm = esc(&p.name),
@@ -9400,7 +9888,9 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
             }
         };
         let pe_sub = match (best_pe, med_pe) {
-            (Some((_, v)), Some(m)) if m > 0.0 => format!("{:.0}% vs group median ({m:.1}x)", (v / m - 1.0) * 100.0),
+            (Some((_, v)), Some(m)) if m > 0.0 => {
+                format!("{:.0}% vs group median ({m:.1}x)", (v / m - 1.0) * 100.0)
+            }
             _ => "Lowest earnings multiple in group".to_string(),
         };
         let roe_sub = match med_roe {
@@ -9417,10 +9907,34 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         };
         format!(
             r##"<div class="comps-highlights">{}{}{}{}</div>"##,
-            card("Lowest P/E", "Cheapest", best_pe, &|v| format!("{v:.1}x"), pe_sub),
-            card("Highest ROE", "Most Profitable", best_roe, &|v| format!("{:.1}%", v * 100.0), roe_sub),
-            card("Best Div Yield", "Income Leader", best_div, &|v| format!("{:.1}%", v * 100.0), div_sub),
-            card("Fastest Growth", "Top Momentum", best_gr, &|v| format!("{:+.1}%", v * 100.0), gr_sub),
+            card(
+                "Lowest P/E",
+                "Cheapest",
+                best_pe,
+                &|v| format!("{v:.1}x"),
+                pe_sub
+            ),
+            card(
+                "Highest ROE",
+                "Most Profitable",
+                best_roe,
+                &|v| format!("{:.1}%", v * 100.0),
+                roe_sub
+            ),
+            card(
+                "Best Div Yield",
+                "Income Leader",
+                best_div,
+                &|v| format!("{:.1}%", v * 100.0),
+                div_sub
+            ),
+            card(
+                "Fastest Growth",
+                "Top Momentum",
+                best_gr,
+                &|v| format!("{:+.1}%", v * 100.0),
+                gr_sub
+            ),
         )
     };
 
@@ -9438,9 +9952,15 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         let pr = &peers[idx];
         let row_logo = logo_img(&info.ticker, "co-logo-xs");
         let is_best_pe = best_pe.map(|(w, _)| w.ticker == pr.ticker).unwrap_or(false);
-        let is_best_pbv = best_pbv.map(|(w, _)| w.ticker == pr.ticker).unwrap_or(false);
-        let is_best_div = best_div.map(|(w, _)| w.ticker == pr.ticker).unwrap_or(false);
-        let is_best_roe = best_roe.map(|(w, _)| w.ticker == pr.ticker).unwrap_or(false);
+        let is_best_pbv = best_pbv
+            .map(|(w, _)| w.ticker == pr.ticker)
+            .unwrap_or(false);
+        let is_best_div = best_div
+            .map(|(w, _)| w.ticker == pr.ticker)
+            .unwrap_or(false);
+        let is_best_roe = best_roe
+            .map(|(w, _)| w.ticker == pr.ticker)
+            .unwrap_or(false);
         let is_best_nm = best_nm.map(|(w, _)| w.ticker == pr.ticker).unwrap_or(false);
         let is_best_gr = best_gr.map(|(w, _)| w.ticker == pr.ticker).unwrap_or(false);
 
@@ -9462,7 +9982,11 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
                 Some(v) if v.is_finite() => {
                     let w_pct = ((v.abs() / max_v).clamp(0.0, 1.0) * 100.0).round();
                     let cls = if is_best { "num is-best" } else { "num" };
-                    let fill_cls = if v < 0.0 { "comps-bar-fill is-neg" } else { "comps-bar-fill" };
+                    let fill_cls = if v < 0.0 {
+                        "comps-bar-fill is-neg"
+                    } else {
+                        "comps-bar-fill"
+                    };
                     format!(
                         r##"<td class="{cls}" data-val="{v:.6}"><div class="comps-bar-cell"><span>{}</span><span class="comps-bar-track"><span class="{fill_cls}" style="width:{w_pct}%"></span></span></div></td>"##,
                         fmt_pct(Some(v))
@@ -9471,7 +9995,11 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
                 _ => r##"<td class="num muted" data-val="">n/a</td>"##.to_string(),
             }
         };
-        let num_val = |o: Option<f64>| o.filter(|v| v.is_finite()).map(|v| format!("{v:.6}")).unwrap_or_default();
+        let num_val = |o: Option<f64>| {
+            o.filter(|v| v.is_finite())
+                .map(|v| format!("{v:.6}"))
+                .unwrap_or_default()
+        };
         rows_html.push_str(&format!(
             r##"<tr class="comps-data-row" data-ticker="{t}" data-name="{nm}">
   <td><a class="co-cell ticker" href="/stock/{t}?market={m}&amp;lang={l}">{row_logo}<span>{t}</span></a> <span class="muted xs">{nm}</span></td>
@@ -9569,7 +10097,9 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
                 t = esc(&p.ticker)
             ));
         }
-        format!(r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="Peer valuation multiples comparison">{s}</svg>"##)
+        format!(
+            r##"<svg class="viz-svg" viewBox="0 0 {w:.1} {h:.1}" role="img" aria-label="Peer valuation multiples comparison">{s}</svg>"##
+        )
     };
 
     let m_idx = if market.as_str() == "IDX" {
@@ -9847,7 +10377,12 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         presets_bar_html = presets_bar_html,
         highlights_html = highlights_html,
     );
-    Html(page_with_settings("Comps", lang, Some(&settings_now), &body))
+    Html(page_with_settings(
+        "Comps",
+        lang,
+        Some(&settings_now),
+        &body,
+    ))
 }
 
 async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<String> {
@@ -9875,9 +10410,15 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
             )
         )
     } else if let Some(t) = &q.test {
-        format!(r##"<div class="notice"><strong>✓</strong> {}</div>"##, esc(t))
+        format!(
+            r##"<div class="notice"><strong>✓</strong> {}</div>"##,
+            esc(t)
+        )
     } else if let Some(e) = &q.err {
-        format!(r##"<div class="notice warn"><strong>!</strong> {}</div>"##, esc(e))
+        format!(
+            r##"<div class="notice warn"><strong>!</strong> {}</div>"##,
+            esc(e)
+        )
     } else {
         String::new()
     };
@@ -9943,7 +10484,11 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
     ]
     .iter()
     .map(|(v, label)| {
-        let sel = if s.search_provider == *v { " selected" } else { "" };
+        let sel = if s.search_provider == *v {
+            " selected"
+        } else {
+            ""
+        };
         format!(r##"<option value="{v}"{sel}>{label}</option>"##)
     })
     .collect::<String>();
@@ -9951,8 +10496,18 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
     let providers: [(&str, &str, &str, &str); 6] = [
         ("gemini", "Gemini", "Google AI", "gemini-2.5-flash"),
         ("openai", "OpenAI", "GPT models", "gpt-4o-mini"),
-        ("anthropic", "Anthropic", "Claude", "claude-3-5-sonnet-latest"),
-        ("openrouter", "OpenRouter", "Multi-model", "google/gemini-2.5-flash"),
+        (
+            "anthropic",
+            "Anthropic",
+            "Claude",
+            "claude-3-5-sonnet-latest",
+        ),
+        (
+            "openrouter",
+            "OpenRouter",
+            "Multi-model",
+            "google/gemini-2.5-flash",
+        ),
         ("ollama", "Ollama", "Local LLM", "llama3.2"),
         ("custom", "Custom", "OpenAI-compat", ""),
     ];
@@ -10469,11 +11024,9 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
         Market::Idx
     };
     if let Some(err_msg) = invalid_pdf_err {
-        let enc_e = percent_encoding::utf8_percent_encode(
-            &err_msg,
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let enc_e =
+            percent_encoding::utf8_percent_encode(&err_msg, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
         return Redirect::to(&format!(
             "/stock/{}?market={}&lang={}&err={}",
             ticker,
@@ -10512,7 +11065,12 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
         job_set(&state2, &job_id2, "Extracting filing PDFs…", 30);
         let settings = state2.settings.read().unwrap().clone();
         let res = crate::analysis::analyze(&state2.db, &settings, &req).await;
-        job_set(&state2, &job_id2, "Building searchable filing index & intelligence brief…", 88);
+        job_set(
+            &state2,
+            &job_id2,
+            "Building searchable filing index & intelligence brief…",
+            88,
+        );
         let inf = lookup(&req.ticker, req.market)
             .unwrap_or_else(|| crate::tickers::generic(&req.ticker, market));
         index_and_distill_filings(
@@ -10595,7 +11153,9 @@ async fn report_pdf_dl(
         lang,
         growth_override: q.growth.filter(|v| v.is_finite() && *v > -0.5 && *v < 1.0),
         wacc_override: q.wacc.filter(|v| v.is_finite() && *v > 0.02 && *v < 0.35),
-        terminal_override: q.terminal.filter(|v| v.is_finite() && *v > -0.02 && *v < 0.12),
+        terminal_override: q
+            .terminal
+            .filter(|v| v.is_finite() && *v > -0.02 && *v < 0.12),
         use_llm: false,
         ..Default::default()
     };
@@ -10606,10 +11166,7 @@ async fn report_pdf_dl(
                 .get_sections(&a.info.ticker, a.info.market)
                 .unwrap_or_default();
             let risk_text = secs.get("risk").cloned().unwrap_or_default();
-            let currency = a
-                .latest
-                .currency
-                .clone();
+            let currency = a.latest.currency.clone();
             let source_summary = a.latest.source.clone();
 
             use std::collections::hash_map::DefaultHasher;
@@ -10619,7 +11176,10 @@ async fn report_pdf_dl(
             a.info.ticker.hash(&mut hasher);
             a.statements.len().hash(&mut hasher);
             a.latest.fiscal_year.hash(&mut hasher);
-            a.valuation.base_value.map(|x| x.to_bits()).hash(&mut hasher);
+            a.valuation
+                .base_value
+                .map(|x| x.to_bits())
+                .hash(&mut hasher);
             a.claims.len().hash(&mut hasher);
             a.esg.len().hash(&mut hasher);
             risk_text.len().hash(&mut hasher);
@@ -10711,7 +11271,9 @@ async fn model_dl(
         lang: Lang::En,
         growth_override: q.growth.filter(|v| v.is_finite() && *v > -0.5 && *v < 1.0),
         wacc_override: q.wacc.filter(|v| v.is_finite() && *v > 0.02 && *v < 0.35),
-        terminal_override: q.terminal.filter(|v| v.is_finite() && *v > -0.02 && *v < 0.12),
+        terminal_override: q
+            .terminal
+            .filter(|v| v.is_finite() && *v > -0.02 && *v < 0.12),
         use_llm: false,
         ..Default::default()
     };
@@ -10733,14 +11295,16 @@ async fn model_dl(
                 if let Some(cik) = a.info.cik.as_deref() {
                     if let Ok((m, r)) = crate::sec::fetch_filing_sections(cik).await {
                         if !m.trim().is_empty() {
-                            let _ = state
-                                .db
-                                .upsert_section(&a.info.ticker, a.info.market, "mda", &m);
+                            let _ =
+                                state
+                                    .db
+                                    .upsert_section(&a.info.ticker, a.info.market, "mda", &m);
                         }
                         if !r.trim().is_empty() {
-                            let _ = state
-                                .db
-                                .upsert_section(&a.info.ticker, a.info.market, "risk", &r);
+                            let _ =
+                                state
+                                    .db
+                                    .upsert_section(&a.info.ticker, a.info.market, "risk", &r);
                         }
                         mda_text = m;
                         risk_text = r;
@@ -10802,11 +11366,14 @@ async fn api_search(Query(q): Query<Q>) -> impl IntoResponse {
     if query.is_empty() {
         return axum::Json(crate::tickers::search_local("", None, 8));
     }
-    let m_filter = q.market.as_deref().and_then(|m| match m.trim().to_uppercase().as_str() {
-        "IDX" => Some(Market::Idx),
-        "US" => Some(Market::Us),
-        _ => None,
-    });
+    let m_filter = q
+        .market
+        .as_deref()
+        .and_then(|m| match m.trim().to_uppercase().as_str() {
+            "IDX" => Some(Market::Idx),
+            "US" => Some(Market::Us),
+            _ => None,
+        });
     let mut results = crate::tickers::search_local(query, m_filter, 8);
     let mut seen: std::collections::HashSet<(String, String)> = results
         .iter()
@@ -11052,10 +11619,7 @@ async fn serve_pdf(AxPath((ticker_raw, filename_raw)): AxPath<(String, String)>)
                 .filter(|c| c.is_ascii_alphanumeric() || "._- ".contains(*c))
                 .collect();
             let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_TYPE,
-                "application/pdf".parse().unwrap(),
-            );
+            headers.insert(header::CONTENT_TYPE, "application/pdf".parse().unwrap());
             headers.insert(
                 header::CONTENT_DISPOSITION,
                 format!("inline; filename=\"{}\"", safe_disp)
@@ -11099,7 +11663,10 @@ async fn serve_filing_pdf(
         _ => &["_esg", "esg_", "sustain", "keberlanjutan"],
     };
     let mut local_candidates: Vec<std::path::PathBuf> = Vec::new();
-    for dir_s in [format!("data/raw/{ticker}"), format!("data/uploads/{ticker}")] {
+    for dir_s in [
+        format!("data/raw/{ticker}"),
+        format!("data/uploads/{ticker}"),
+    ] {
         if let Ok(rd) = std::fs::read_dir(&dir_s) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -11319,7 +11886,10 @@ fn prepare_qa_instant(
     let mut statements = if info.is_private {
         Vec::new()
     } else {
-        state.db.get_statements(&info.ticker, market).unwrap_or_default()
+        state
+            .db
+            .get_statements(&info.ticker, market)
+            .unwrap_or_default()
     };
     statements.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     statements.dedup_by(|a, b| a.period_end == b.period_end);
@@ -11327,7 +11897,10 @@ fn prepare_qa_instant(
     let secs = if info.is_private {
         HashMap::new()
     } else {
-        state.db.get_sections(&info.ticker, market).unwrap_or_default()
+        state
+            .db
+            .get_sections(&info.ticker, market)
+            .unwrap_or_default()
     };
     let mda_text = secs.get("mda").cloned().unwrap_or_default();
     let risk_text = secs.get("risk").cloned().unwrap_or_default();
@@ -11336,7 +11909,11 @@ fn prepare_qa_instant(
     let filing_brief = if info.is_private {
         None
     } else {
-        state.db.get_filing_brief(&info.ticker, market).ok().flatten()
+        state
+            .db
+            .get_filing_brief(&info.ticker, market)
+            .ok()
+            .flatten()
     };
     let fts_chunks = if info.is_private {
         Vec::new()
@@ -11348,7 +11925,10 @@ fn prepare_qa_instant(
     };
 
     // Trigger non-blocking background indexing if PDFs exist on disk without an index yet
-    if !info.is_private && filing_brief.is_none() && !find_latest_local_pdfs(&info.ticker).is_empty() {
+    if !info.is_private
+        && filing_brief.is_none()
+        && !find_latest_local_pdfs(&info.ticker).is_empty()
+    {
         let db_bg = state.db.clone();
         let st_bg = state.settings.read().unwrap().clone();
         let t_bg = info.ticker.clone();
@@ -11492,11 +12072,9 @@ async fn api_qa_stream(
 
     if ticker_clean.is_empty() || question.is_empty() {
         let _ = tx
-            .send(
-                Event::default()
-                    .event("error")
-                    .data(serde_json::json!({"message": "ticker and question are required"}).to_string()),
-            )
+            .send(Event::default().event("error").data(
+                serde_json::json!({"message": "ticker and question are required"}).to_string(),
+            ))
             .await;
     } else {
         let state2 = state.clone();
@@ -11571,10 +12149,7 @@ async fn api_qa_stream(
             }
 
             // Grounded deterministic streaming (instant offline/no-key or LLM fallback)
-            let mode_str = format!(
-                "Grounded · {} · {}ms prep",
-                prep.brief_tag, prep.prep_ms
-            );
+            let mode_str = format!("Grounded · {} · {}ms prep", prep.brief_tag, prep.prep_ms);
             let _ = tx
                 .send(
                     Event::default().event("meta").data(
@@ -11681,12 +12256,21 @@ async fn api_notes_save(
     if ticker.is_empty() {
         return axum::Json(serde_json::json!({"ok": false, "error": "invalid ticker"}));
     }
-    let mkt = match body.market.as_deref().map(|s| s.trim().to_uppercase()).as_deref() {
+    let mkt = match body
+        .market
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .as_deref()
+    {
         Some("US") => Market::Us,
         Some("IDX") => Market::Idx,
-        _ => lookup(&ticker, None).map(|i| i.market).unwrap_or(Market::Idx),
+        _ => lookup(&ticker, None)
+            .map(|i| i.market)
+            .unwrap_or(Market::Idx),
     };
-    let target_buy = body.target_buy.filter(|v| v.is_finite() && *v > 0.0 && *v < 1e12);
+    let target_buy = body
+        .target_buy
+        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e12);
     let thesis: String = body.thesis.chars().take(4000).collect();
     let updated_at = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
     let key = format!("note:{}:{}", mkt.as_str(), ticker);
@@ -11775,10 +12359,16 @@ pub async fn serve(
         .route("/api/logo/{ticker}", get(api_logo))
         .route("/api/qa", post(api_qa))
         .route("/api/qa/stream", post(api_qa_stream))
-        .route("/api/notes/{ticker}", get(api_notes_get).post(api_notes_save))
+        .route(
+            "/api/notes/{ticker}",
+            get(api_notes_get).post(api_notes_save),
+        )
         .route("/api/watchlist/add", post(api_watchlist_add))
         .route("/api/watchlist/remove", post(api_watchlist_remove))
-        .route("/api/prefs/widgets", get(api_get_widgets).post(api_set_widgets))
+        .route(
+            "/api/prefs/widgets",
+            get(api_get_widgets).post(api_set_widgets),
+        )
         .route("/pdf/{ticker}/{filename}", get(serve_pdf))
         .route("/filing-pdf/{ticker}/{kind}", get(serve_filing_pdf))
         .route("/health", get(health))

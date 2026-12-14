@@ -339,26 +339,26 @@ pub async fn fetch_recommended_peers_cached(symbol: &str) -> Vec<String> {
         "https://query2.finance.yahoo.com/v6/finance/recommendationsbysymbol/{}",
         symbol
     );
-    let peers: Vec<String> = match tokio::time::timeout(Duration::from_secs(3), get_json(&url)).await
-    {
-        Ok(Ok(v)) => v
-            .get("finance")
-            .and_then(|f| f.get("result"))
-            .and_then(|r| r.as_array())
-            .and_then(|a| a.first())
-            .and_then(|x| x.get("recommendedSymbols"))
-            .and_then(|s| s.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|it| it.get("symbol").and_then(|s| s.as_str()))
-                    .map(|s| s.trim_end_matches(".JK").to_uppercase())
-                    .filter(|s| !s.contains('^') && !s.contains('='))
-                    .take(5)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let peers: Vec<String> =
+        match tokio::time::timeout(Duration::from_secs(3), get_json(&url)).await {
+            Ok(Ok(v)) => v
+                .get("finance")
+                .and_then(|f| f.get("result"))
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.get("recommendedSymbols"))
+                .and_then(|s| s.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| it.get("symbol").and_then(|s| s.as_str()))
+                        .map(|s| s.trim_end_matches(".JK").to_uppercase())
+                        .filter(|s| !s.contains('^') && !s.contains('='))
+                        .take(5)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
     if let Ok(mut map) = rec_peers_cache().lock() {
         map.insert(key, (Instant::now(), peers.clone()));
     }
@@ -378,7 +378,8 @@ pub async fn search_yahoo_cached(query: &str) -> Vec<crate::tickers::SearchHit> 
             }
         }
     }
-    let enc = percent_encoding::utf8_percent_encode(query.trim(), percent_encoding::NON_ALPHANUMERIC);
+    let enc =
+        percent_encoding::utf8_percent_encode(query.trim(), percent_encoding::NON_ALPHANUMERIC);
     let url = format!(
         "https://query1.finance.yahoo.com/v1/finance/search?q={enc}&quotesCount=10&newsCount=0&listsCount=0"
     );
@@ -403,10 +404,23 @@ pub async fn search_yahoo_cached(query: &str) -> Vec<crate::tickers::SearchHit> 
                             .or_else(|| it.get("exchange"))
                             .and_then(|x| x.as_str())
                             .unwrap_or("");
-                        let is_idx = sym.ends_with(".JK") || exch.eq_ignore_ascii_case("Jakarta") || exch.eq_ignore_ascii_case("JKT");
+                        let is_idx = sym.ends_with(".JK")
+                            || exch.eq_ignore_ascii_case("Jakarta")
+                            || exch.eq_ignore_ascii_case("JKT");
                         let is_us = matches!(
                             exch.to_uppercase().as_str(),
-                            "NYSE" | "NASDAQ" | "NMS" | "NYQ" | "ASE" | "AMEX" | "NGM" | "NCM" | "PCX" | "BTS" | "NYSEARCA" | "NYSEAMERICAN"
+                            "NYSE"
+                                | "NASDAQ"
+                                | "NMS"
+                                | "NYQ"
+                                | "ASE"
+                                | "AMEX"
+                                | "NGM"
+                                | "NCM"
+                                | "PCX"
+                                | "BTS"
+                                | "NYSEARCA"
+                                | "NYSEAMERICAN"
                         ) || (!sym.contains('.') && !is_idx);
                         if !is_idx && !is_us {
                             continue;
@@ -428,8 +442,16 @@ pub async fn search_yahoo_cached(query: &str) -> Vec<crate::tickers::SearchHit> 
                         out.push(crate::tickers::SearchHit {
                             ticker: ticker.clone(),
                             name,
-                            market: if is_idx { "IDX".to_string() } else { "US".to_string() },
-                            exchange: if is_idx { "IDX".to_string() } else { exch.to_string() },
+                            market: if is_idx {
+                                "IDX".to_string()
+                            } else {
+                                "US".to_string()
+                            },
+                            exchange: if is_idx {
+                                "IDX".to_string()
+                            } else {
+                                exch.to_string()
+                            },
                             sector,
                             is_private: false,
                             logo: format!("/api/logo/{ticker}"),
@@ -485,10 +507,12 @@ async fn yahoo_crumb_client() -> Option<(reqwest::Client, String)> {
             return Some((c, cr.clone()));
         }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(4), c.get("https://fc.yahoo.com").send()).await;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(4), c.get("https://fc.yahoo.com").send()).await;
     let resp = tokio::time::timeout(
         Duration::from_secs(4),
-        c.get("https://query2.finance.yahoo.com/v1/test/getcrumb").send(),
+        c.get("https://query2.finance.yahoo.com/v1/test/getcrumb")
+            .send(),
     )
     .await
     .ok()?

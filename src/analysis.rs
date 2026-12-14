@@ -273,10 +273,7 @@ pub async fn analyze(db: &Db, settings: &Settings, req: &AnalysisRequest) -> Res
                 let secs = crate::pdf_worker::extract_pdf_sections(epdf, "esg")
                     .await
                     .unwrap_or_default();
-                let esg_sec = secs
-                    .get("sustainability")
-                    .cloned()
-                    .unwrap_or_default();
+                let esg_sec = secs.get("sustainability").cloned().unwrap_or_default();
                 if !esg_sec.is_empty() {
                     sustainability_text = esg_sec;
                 }
