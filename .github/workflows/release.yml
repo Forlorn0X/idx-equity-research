@@ -2,21 +2,31 @@ name: Release
 on:
   push:
     tags: ["v*"]
-permissions:
-  contents: write
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
+          toolchain: 1.98.1
           components: clippy, rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked -- -D warnings
+      - run: cargo test --locked
+  python-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install PyMuPDF pdfplumber
+      - run: python tests/test_worker.py
   build:
-    needs: test
+    needs: [test, python-worker]
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
@@ -31,13 +41,14 @@ jobs:
             asset: idxresearch-macos-x64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
+          toolchain: 1.98.1
           targets: ${{ matrix.target }}
       - name: Build Rust binary
-        run: cargo build --release --target ${{ matrix.target }}
-      - uses: astral-sh/setup-uv@v5
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
       - name: Build frozen Python PDF worker
         shell: bash
         run: |
@@ -49,11 +60,18 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/idxresearch.exe" dist/ 2>/dev/null || cp "target/${{ matrix.target }}/release/idxresearch" dist/
-          if [ -f idx-pdf-worker.exe ]; then cp idx-pdf-worker.exe dist/; else cp idx-pdf-worker dist/; fi
-          ls dist/idx-pdf-worker* > /dev/null
-          cd dist && zip -r "../${{ matrix.asset }}.zip" . && cd ..
+          # PyInstaller writes dist/idx-pdf-worker(.exe); fail loudly instead of shipping without it
+          if ! ls dist/idx-pdf-worker* > /dev/null 2>&1; then
+            echo "::error::PyInstaller worker missing from dist/"
+            exit 1
+          fi
+          if command -v zip > /dev/null 2>&1; then
+            (cd dist && zip -r "../${{ matrix.asset }}.zip" .)
+          else
+            powershell -NoProfile -Command "Compress-Archive -Path dist/* -DestinationPath '${{ matrix.asset }}.zip' -Force"
+          fi
           sha256sum "${{ matrix.asset }}.zip" > "${{ matrix.asset }}.zip.sha256" || shasum -a 256 "${{ matrix.asset }}.zip" > "${{ matrix.asset }}.zip.sha256"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             ${{ matrix.asset }}.zip
