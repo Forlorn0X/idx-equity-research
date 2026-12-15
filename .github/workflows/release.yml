@@ -62,11 +62,25 @@ jobs:
         run: |
           if [ -f dist/idx-pdf-worker.exe ]; then worker=dist/idx-pdf-worker.exe; else worker=dist/idx-pdf-worker; fi
           "$worker" --version
+      - name: Bundle Windows desktop installer
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          mkdir -p desktop/binaries
+          cp dist/idx-pdf-worker.exe "desktop/binaries/idx-pdf-worker-x86_64-pc-windows-msvc.exe"
+          npm install -g "@tauri-apps/cli@^2"
+          version="${GITHUB_REF_NAME#v}"
+          cd desktop
+          npx tauri build --bundles nsis --config "{\"version\":\"$version\"}"
       - name: Package release zip
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/idxresearch.exe" dist/ 2>/dev/null || cp "target/${{ matrix.target }}/release/idxresearch" dist/
+          # The window app ships in the zip too when it was built (Windows for now)
+          if [ -f "target/${{ matrix.target }}/release/idxresearch-desktop.exe" ]; then
+            cp "target/${{ matrix.target }}/release/idxresearch-desktop.exe" dist/
+          fi
           # PyInstaller writes dist/idx-pdf-worker(.exe); fail loudly instead of shipping without it
           if ! ls dist/idx-pdf-worker* > /dev/null 2>&1; then
             echo "::error::PyInstaller worker missing from dist/"
@@ -83,3 +97,8 @@ jobs:
           files: |
             ${{ matrix.asset }}.zip
             ${{ matrix.asset }}.zip.sha256
+      - name: Upload Windows desktop installer
+        if: matrix.os == 'windows-latest'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: target/release/bundle/nsis/*.exe
