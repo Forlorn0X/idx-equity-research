@@ -12437,19 +12437,17 @@ pub fn app(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(
-    db: Db,
-    settings: Settings,
-    host: String,
-    port: u16,
-    open_browser: bool,
-) -> Result<()> {
-    let state = Arc::new(AppState {
+/// Shared state for the router, without touching the network or the disk.
+pub fn state(db: Db, settings: Settings) -> Arc<AppState> {
+    Arc::new(AppState {
         db,
         settings: std::sync::RwLock::new(settings),
         jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
-    });
-    // Background cache pre-warmer: makes first navigation & search instant
+    })
+}
+
+/// Warm the caches the first page needs. Call from inside a Tokio runtime.
+pub fn spawn_prewarm() {
     tokio::spawn(async {
         let _ = tokio::join!(
             crate::sec::ticker_map(),
@@ -12460,8 +12458,26 @@ pub async fn serve(
             crate::yahoo::fetch_consensus_cached("BBCA.JK"),
         );
     });
-    let app = app(state);
+}
 
+/// Serve the router on an already-bound listener. Used by the CLI and by the
+/// desktop shell, which binds an ephemeral port and loads it in a webview.
+pub async fn serve_on(listener: tokio::net::TcpListener, state: Arc<AppState>) -> Result<()> {
+    axum::serve(listener, app(state))
+        .await
+        .map_err(|e| anyhow::anyhow!("server error: {e}"))
+}
+
+pub async fn serve(
+    db: Db,
+    settings: Settings,
+    host: String,
+    port: u16,
+    open_browser: bool,
+) -> Result<()> {
+    let state = state(db, settings);
+    // Background cache pre-warmer: makes first navigation & search instant
+    spawn_prewarm();
     let mut candidates: Vec<u16> = Vec::with_capacity(48);
     candidates.push(port);
     for off in 1..=30u16 {
@@ -12520,10 +12536,7 @@ pub async fn serve(
             open_url(&url);
         });
     }
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| anyhow::anyhow!("server error: {e}"))?;
-    Ok(())
+    serve_on(listener, state).await
 }
 
 fn open_url(url: &str) {

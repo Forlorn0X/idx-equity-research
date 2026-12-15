@@ -23,6 +23,35 @@ fn test_state(dir: &std::path::Path) -> Arc<AppState> {
 }
 
 #[tokio::test]
+async fn serve_on_answers_on_the_bound_listener() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = test_state(dir.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(idxresearch::web::serve_on(listener, state));
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to server");
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read response");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "unexpected response: {text}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn get_home_returns_200_on_temp_db() {
     let dir = tempfile::tempdir().expect("temp dir");
     let state = test_state(dir.path());
