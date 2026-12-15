@@ -316,6 +316,20 @@ pub async fn fetch_quote_cached(symbol: &str) -> Result<PriceQuote> {
     cached_quote(symbol, "1y", Duration::from_secs(240)).await
 }
 
+/// Run a quote fetch with a UI budget. If a cold fetch exceeds the budget the
+/// task keeps running in the background (warming the cache) and the page
+/// renders without it, instead of waiting on Yahoo retries for 30s or more.
+pub async fn within_budget<F>(budget: Duration, fetch: F) -> Result<PriceQuote>
+where
+    F: std::future::Future<Output = Result<PriceQuote>> + Send + 'static,
+{
+    match tokio::time::timeout(budget, tokio::spawn(fetch)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(anyhow::anyhow!("quote task failed: {e}")),
+        Err(_) => anyhow::bail!("quote budget elapsed"),
+    }
+}
+
 /// Lightweight quote (5d chart): price + day change + volume, no 1Y history.
 /// Used for peers/watchlist/comps where sparklines are not rendered.
 pub async fn fetch_quote_light_cached(symbol: &str) -> Result<PriceQuote> {
@@ -1296,6 +1310,18 @@ mod tests {
             lookup_quote(&key, Duration::ZERO),
             QuoteLookup::Stale(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn within_budget_returns_fast_values_and_times_out_slow_ones() {
+        let quick = within_budget(Duration::from_secs(2), async { Ok(PriceQuote::default()) });
+        assert!(quick.await.is_ok());
+
+        let slow = within_budget(Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(PriceQuote::default())
+        });
+        assert!(slow.await.is_err());
     }
 
     #[test]
