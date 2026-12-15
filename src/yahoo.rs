@@ -229,14 +229,81 @@ fn search_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<crate::tickers
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// How long a background refresh holds its slot before another request may
+/// retry it. A failed or panicked task leaves the timestamp behind, so a dead
+/// symbol is retried at most once per cooldown instead of on every page view.
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn refresh_inflight() -> &'static Mutex<HashMap<String, Instant>> {
+    static R: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug)]
+enum QuoteLookup {
+    Fresh(PriceQuote),
+    Stale(PriceQuote),
+    Miss,
+}
+
+fn lookup_quote(key: &str, ttl: Duration) -> QuoteLookup {
+    let Ok(map) = quote_cache().lock() else {
+        return QuoteLookup::Miss;
+    };
+    match map.get(key) {
+        Some((at, q)) if at.elapsed() < ttl => QuoteLookup::Fresh(q.clone()),
+        Some((_, q)) => QuoteLookup::Stale(q.clone()),
+        None => QuoteLookup::Miss,
+    }
+}
+
+/// Claim the refresh slot for `key`; true means this caller spawns the one
+/// background refresh. Never holds the lock across an await.
+fn claim_refresh(key: &str) -> bool {
+    let Ok(mut map) = refresh_inflight().lock() else {
+        return false;
+    };
+    match map.get(key) {
+        Some(at) if at.elapsed() < REFRESH_COOLDOWN => false,
+        _ => {
+            map.insert(key.to_string(), Instant::now());
+            true
+        }
+    }
+}
+
+fn release_refresh(key: &str) {
+    if let Ok(mut map) = refresh_inflight().lock() {
+        map.remove(key);
+    }
+}
+
 async fn cached_quote(symbol: &str, range: &str, ttl: Duration) -> Result<PriceQuote> {
     let key = format!("{symbol}#{range}");
-    if let Ok(map) = quote_cache().lock() {
-        if let Some((at, q)) = map.get(&key) {
-            if at.elapsed() < ttl {
-                return Ok(q.clone());
+    match lookup_quote(&key, ttl) {
+        QuoteLookup::Fresh(q) => return Ok(q),
+        QuoteLookup::Stale(q) => {
+            // Stale-while-revalidate: answer instantly, refresh in the background.
+            // One refresh per key at a time, so parallel tabs cannot storm Yahoo.
+            if claim_refresh(&key) {
+                let (sym, rng, task_key) = (symbol.to_string(), range.to_string(), key.clone());
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => {
+                        handle.spawn(async move {
+                            if let Ok(fresh) = fetch_quote_range(&sym, &rng).await {
+                                if let Ok(mut map) = quote_cache().lock() {
+                                    map.insert(task_key.clone(), (Instant::now(), fresh));
+                                }
+                                release_refresh(&task_key);
+                            }
+                        });
+                    }
+                    Err(_) => release_refresh(&key),
+                }
             }
+            return Ok(q);
         }
+        QuoteLookup::Miss => {}
     }
     let q = fetch_quote_range(symbol, range).await?;
     if let Ok(mut map) = quote_cache().lock() {
@@ -498,12 +565,8 @@ async fn yahoo_crumb_client() -> Option<(reqwest::Client, String)> {
             }
         }
     }
-    let mut wr = crumb_store().write().await;
-    if let Some((at, ref cr)) = *wr {
-        if at.elapsed() < Duration::from_secs(1500) {
-            return Some((c, cr.clone()));
-        }
-    }
+    // Fetch the crumb without holding the write lock: keeping it across up to
+    // 8s of network made every quote request serialize behind a refresh.
     let _ =
         tokio::time::timeout(Duration::from_secs(4), c.get("https://fc.yahoo.com").send()).await;
     let resp = match tokio::time::timeout(
@@ -532,6 +595,7 @@ async fn yahoo_crumb_client() -> Option<(reqwest::Client, String)> {
     };
     let crumb = text.trim().to_string();
     if crumb.len() >= 5 && crumb.len() <= 64 && !crumb.contains('<') {
+        let mut wr = crumb_store().write().await;
         *wr = Some((Instant::now(), crumb.clone()));
         Some((c, crumb))
     } else {
@@ -1199,4 +1263,54 @@ pub fn technicals(closes: &[f64]) -> Technicals {
         parts.join(", ")
     };
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_key(tag: &str) -> String {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("TEST-{tag}-{n}#1y")
+    }
+
+    #[test]
+    fn lookup_quote_distinguishes_fresh_stale_and_miss() {
+        let key = unique_key("lookup");
+        assert!(matches!(
+            lookup_quote(&key, Duration::from_secs(60)),
+            QuoteLookup::Miss
+        ));
+        quote_cache()
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (Instant::now(), PriceQuote::default()));
+        assert!(matches!(
+            lookup_quote(&key, Duration::from_secs(60)),
+            QuoteLookup::Fresh(_)
+        ));
+        assert!(matches!(
+            lookup_quote(&key, Duration::ZERO),
+            QuoteLookup::Stale(_)
+        ));
+    }
+
+    #[test]
+    fn claim_refresh_dedupes_and_recovers_after_cooldown() {
+        let key = unique_key("claim");
+        assert!(claim_refresh(&key));
+        // A second tab must not spawn a duplicate refresh.
+        assert!(!claim_refresh(&key));
+        release_refresh(&key);
+        assert!(claim_refresh(&key));
+        // A failed task keeps its timestamp; only the cooldown lets it retry.
+        refresh_inflight().lock().unwrap().insert(
+            key.clone(),
+            Instant::now() - REFRESH_COOLDOWN - Duration::from_secs(1),
+        );
+        assert!(claim_refresh(&key));
+    }
 }
