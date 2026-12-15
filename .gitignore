@@ -8,5 +8,6 @@ __pycache__/
 build/
 dist/
 *.spec
+desktop/gen/
 python-worker/.venv/
 .DS_Store

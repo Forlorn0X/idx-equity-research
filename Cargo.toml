@@ -6,6 +6,10 @@ license = "MIT"
 description = "AI-assisted equity research for IDX and US stocks: financial-statement extraction, ratios, DCF/DCF-for-banks, ESG stress test, thesis & monitoring. Local-first; BYOK."
 rust-version = "1.82"
 
+[workspace]
+members = ["desktop"]
+resolver = "2"
+
 [[bin]]
 name = "idxresearch"
 path = "src/main.rs"

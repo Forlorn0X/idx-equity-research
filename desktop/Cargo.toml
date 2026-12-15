@@ -1,0 +1,15 @@
+[package]
+name = "idxresearch-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop window for the IDX Equity Research web dashboard (Tauri shell)."
+
+[dependencies]
+idxresearch = { path = ".." }
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
