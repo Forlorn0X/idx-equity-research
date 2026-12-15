@@ -6249,6 +6249,11 @@ async fn stock_page(
     let lang = lang_of(&q);
     let lang_s = lang.as_str().to_string();
     let (mut info, market) = resolve_ticker_and_market(&q, &ticker).await;
+    // Remember where the user was, so the desktop app can resume this workspace.
+    let _ = state.db.set_pref(
+        "workspace:last",
+        &format!("{}|{}", sanitize_ticker(&info.ticker), market.as_str()),
+    );
     let years_n: usize = match q.years.as_deref() {
         Some("3") => 3,
         _ => 5,
@@ -12398,9 +12403,38 @@ async fn font_route(AxPath(file): AxPath<String>) -> Response {
     ([(header::CONTENT_TYPE, "font/woff2")], bytes).into_response()
 }
 
+/// Where the desktop app should land after the intro: the last workspace the
+/// user opened, else the same BBCA default as the top-nav Workspace link.
+/// The stored value is untrusted (it round-trips through SQLite), so the
+/// ticker is sanitized and the market is mapped to a known enum before it
+/// goes anywhere near a redirect.
+fn workspace_target(last: Option<&str>) -> String {
+    let parsed = last
+        .and_then(|raw| raw.split_once('|'))
+        .map(|(t, m)| (sanitize_ticker(t), m));
+    let (ticker, market) = parsed
+        .filter(|(t, _)| !t.is_empty())
+        .map(|(t, m)| {
+            let market = if m.eq_ignore_ascii_case("US") {
+                Market::Us
+            } else {
+                Market::Idx
+            };
+            (t, market)
+        })
+        .unwrap_or_else(|| ("BBCA".to_string(), Market::Idx));
+    format!("/stock/{ticker}?market={}", market.as_str())
+}
+
+async fn workspace_entry(State(state): State<Arc<AppState>>) -> Redirect {
+    let last = state.db.get_pref("workspace:last");
+    Redirect::to(&workspace_target(last.as_deref()))
+}
+
 pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(home))
+        .route("/workspace", get(workspace_entry))
         .route("/stock/{ticker}", get(stock_page))
         .route("/comps", get(comps_page))
         .route("/settings", get(settings_page))
@@ -12579,6 +12613,24 @@ mod tests {
         let text = body_text(resp).await;
         assert!(!text.contains("upstream timeout"), "body leaked: {text}");
         assert!(!text.contains("1.2.3.4"), "body leaked: {text}");
+    }
+
+    #[test]
+    fn workspace_target_resumes_last_workspace_safely() {
+        assert_eq!(workspace_target(None), "/stock/BBCA?market=IDX");
+        assert_eq!(workspace_target(Some("NVDA|US")), "/stock/NVDA?market=US");
+        assert_eq!(workspace_target(Some("bbca|idx")), "/stock/BBCA?market=IDX");
+        // A hostile or broken stored value never reaches the redirect raw.
+        assert_eq!(
+            workspace_target(Some("../../etc/passwd|US")),
+            "/stock/ETCPASSWD?market=US"
+        );
+        assert_eq!(
+            workspace_target(Some("NVDA|javascript:alert(1)")),
+            "/stock/NVDA?market=IDX"
+        );
+        assert_eq!(workspace_target(Some("|US")), "/stock/BBCA?market=IDX");
+        assert_eq!(workspace_target(Some("garbage")), "/stock/BBCA?market=IDX");
     }
 
     #[tokio::test]
