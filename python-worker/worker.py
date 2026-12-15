@@ -496,17 +496,14 @@ def fetch_us_bundle(ticker, cik, outdir, domain=None):
     - Official Annual Report / Form ARS / 10-K / 20-F PDF
     - Official Corporate Sustainability / ESG Report PDF
     Prints one JSON line on stdout."""
-    import importlib.util
     from pathlib import Path
 
     try:
-        spec = importlib.util.spec_from_file_location(
-            "us_harvester",
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "us_harvester.py"),
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        harv = mod.harvest_us_ticker(
+        # Normal import, not spec_from_file_location: PyInstaller can only bundle
+        # modules it sees statically, and the frozen worker has no .py files on disk.
+        from us_harvester import harvest_us_ticker
+
+        harv = harvest_us_ticker(
             ticker,
             cik,
             Path(outdir),
@@ -866,16 +863,13 @@ def main():
         k = sys.argv[3] if len(sys.argv) >= 4 else ""
         return extract_sections_fast(sys.argv[2], kind=k)
     if len(sys.argv) >= 4 and sys.argv[1] == "--render-pdf":
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "pdf_render",
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_render.py"),
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        # Normal import, not spec_from_file_location: PyInstaller can only bundle
+        # modules it sees statically, and the frozen worker has no .py files on disk.
+        import pdf_render
+
         with open(sys.argv[2], "r", encoding="utf-8") as f:
             payload = json.load(f)
-        pages = mod.render_pdf(payload, sys.argv[3])
+        pages = pdf_render.render_pdf(payload, sys.argv[3])
         emit({"ok": True, "path": sys.argv[3], "pages": pages})
         return 0
     if len(sys.argv) < 2:
