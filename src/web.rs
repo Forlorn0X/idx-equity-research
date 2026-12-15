@@ -9225,6 +9225,11 @@ async fn stock_page(
         job_panel_html = job_panel_html,
         model_btn_html = model_btn_html,
     );
+    // Warm the report narrative while the user reads, so the PDF export does
+    // not wait on the LLM. Deduplicated per ticker/market/model.
+    if !info.is_private {
+        spawn_narrative_warm(&state, &settings_now, &info.ticker, market, lang);
+    }
     Html(page_with_settings(
         &info.ticker,
         lang,
@@ -11183,12 +11188,13 @@ async fn report_dl(
         ticker: ticker.clone(),
         market: Some(market),
         lang,
-        use_llm: settings.has_key(),
+        use_llm: false,
         ..Default::default()
     };
     match crate::analysis::analyze(&state.db, &settings, &req).await {
         Ok(a) => {
-            let md = crate::analysis::render_markdown(&a, lang);
+            let narrative = crate::narrative::build(&settings, &a).await;
+            let md = crate::analysis::render_markdown_with_narrative(&a, lang, Some(&narrative));
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_DISPOSITION,
@@ -11243,52 +11249,53 @@ async fn report_pdf_dl(
             let currency = a.latest.currency.clone();
             let source_summary = a.latest.source.clone();
 
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            "report_v1".hash(&mut hasher);
-            a.info.ticker.hash(&mut hasher);
-            a.statements.len().hash(&mut hasher);
-            a.latest.fiscal_year.hash(&mut hasher);
-            a.valuation
-                .base_value
-                .map(|x| x.to_bits())
-                .hash(&mut hasher);
-            a.claims.len().hash(&mut hasher);
-            a.esg.len().hash(&mut hasher);
-            risk_text.len().hash(&mut hasher);
-            let h = format!("{:016x}", hasher.finish());
-            let out_pdf = crate::paths::data_root()
-                .join("cache/pdfs")
-                .join(format!("{}_report_{}.pdf", a.info.ticker, h));
+            // One validated English narrative, cached by its inputs. The PDF
+            // cache key hashes the whole payload with a stable generated_at,
+            // so a change in any table, flag, or slot produces a fresh file.
+            let narrative = crate::narrative::build(&settings, &a).await;
+            let mut payload = serde_json::json!({
+                "kind": "report",
+                "ticker": a.info.ticker,
+                "name": a.info.name,
+                "market": a.info.market.as_str(),
+                "sector": a.info.sector,
+                "currency": currency,
+                "source_summary": source_summary,
+                "generated_at": "",
+                "price": a.quote.as_ref().and_then(|x| x.price),
+                "pe": a.consensus.as_ref().and_then(|c| c.trailing_pe.or(c.forward_pe)),
+                "pbv": a.consensus.as_ref().and_then(|c| c.pbv),
+                "ev_ebitda": a.consensus.as_ref().and_then(|c| c.ev_ebitda),
+                "roe": a.ratios.last().and_then(|r| r.roe).or_else(|| a.consensus.as_ref().and_then(|c| c.roe)),
+                "valuation": a.valuation,
+                "assumptions": a.assumptions,
+                "statements": a.statements,
+                "ratios": a.ratios,
+                "flags": a.flags,
+                "peers": a.peers,
+                "claims": a.claims,
+                "risk_text": risk_text,
+                "esg_issues": a.esg,
+                "news": a.news,
+                "narrative": narrative,
+            });
+
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(b"report_v2");
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                hasher.update(&bytes);
+            }
+            let h = hex::encode(hasher.finalize());
+            let out_pdf = crate::paths::data_root().join("cache/pdfs").join(format!(
+                "{}_report_{}.pdf",
+                a.info.ticker,
+                &h[..16]
+            ));
 
             if !out_pdf.exists() {
-                let payload = serde_json::json!({
-                    "kind": "report",
-                    "ticker": a.info.ticker,
-                    "name": a.info.name,
-                    "market": a.info.market.as_str(),
-                    "sector": a.info.sector,
-                    "currency": currency,
-                    "source_summary": source_summary,
-                    "generated_at": chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
-                    "price": a.quote.as_ref().and_then(|x| x.price),
-                    "pe": a.consensus.as_ref().and_then(|c| c.trailing_pe.or(c.forward_pe)),
-                    "pbv": a.consensus.as_ref().and_then(|c| c.pbv),
-                    "ev_ebitda": a.consensus.as_ref().and_then(|c| c.ev_ebitda),
-                    "roe": a.ratios.last().and_then(|r| r.roe).or_else(|| a.consensus.as_ref().and_then(|c| c.roe)),
-                    "valuation": a.valuation,
-                    "assumptions": a.assumptions,
-                    "statements": a.statements,
-                    "ratios": a.ratios,
-                    "flags": a.flags,
-                    "peers": a.peers,
-                    "claims": a.claims,
-                    "risk_text": risk_text,
-                    "esg_issues": a.esg,
-                    "news": a.news,
-                    "ai_narrative": a.ai_narrative_en,
-                });
+                payload["generated_at"] =
+                    serde_json::json!(chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string());
                 if let Err(e) = crate::pdf_worker::render_filing_pdf(&payload, &out_pdf).await {
                     return internal_error("render report PDF", e);
                 }
@@ -12489,6 +12496,61 @@ pub fn state(db: Db, settings: Settings) -> Arc<AppState> {
         settings: std::sync::RwLock::new(settings),
         jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
     })
+}
+
+fn narrative_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Pre-build the AI report narrative in the background when a workspace page
+/// is viewed. One task per ticker/market/model; the cached disk result makes
+/// the eventual PDF download instant.
+fn spawn_narrative_warm(
+    state: &Arc<AppState>,
+    settings: &Settings,
+    ticker: &str,
+    market: Market,
+    lang: Lang,
+) {
+    if !settings.has_key() {
+        return;
+    }
+    let key = format!(
+        "{}|{}|{}|{}",
+        ticker,
+        market.as_str(),
+        settings.provider.as_str(),
+        settings.model.trim()
+    );
+    {
+        let mut guard = narrative_inflight()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.insert(key.clone()) {
+            return;
+        }
+    }
+    let state = state.clone();
+    let settings = settings.clone();
+    let ticker = ticker.to_string();
+    tokio::spawn(async move {
+        let req = crate::analysis::AnalysisRequest {
+            ticker: ticker.clone(),
+            market: Some(market),
+            lang,
+            use_llm: false,
+            ..Default::default()
+        };
+        if let Ok(a) = crate::analysis::analyze(&state.db, &settings, &req).await {
+            let _ = crate::narrative::build(&settings, &a).await;
+        }
+        let mut guard = narrative_inflight()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&key);
+    });
 }
 
 /// Warm the caches the first page needs. Call from inside a Tokio runtime.
