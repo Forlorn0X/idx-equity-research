@@ -57,11 +57,21 @@ jobs:
           uv sync --frozen --project python-worker
           uv run --project python-worker --with "pyinstaller==6.20.0" \
             pyinstaller --onefile --name idx-pdf-worker python-worker/worker.py
-      - name: Verify frozen worker handshake
+      - name: Smoke test frozen worker
         shell: bash
         run: |
           if [ -f dist/idx-pdf-worker.exe ]; then worker=dist/idx-pdf-worker.exe; else worker=dist/idx-pdf-worker; fi
-          "$worker" --version
+          out=$("$worker" --version)
+          echo "$out"
+          echo "$out" | grep -q '"protocol": 1'
+          # A real render catches modules PyInstaller failed to bundle (pdf_render etc.)
+          cat > smoke_render.json <<'JSON'
+          {"kind":"report","ticker":"SMOKE","name":"Smoke Test","market":"IDX","currency":"IDR"}
+          JSON
+          "$worker" --render-pdf smoke_render.json smoke_render.pdf > smoke_render.out
+          cat smoke_render.out
+          grep -q '"ok": true' smoke_render.out
+          [ "$(head -c 4 smoke_render.pdf)" = "%PDF" ]
       - name: Bundle Windows desktop installer
         if: matrix.os == 'windows-latest'
         shell: bash
@@ -77,9 +87,15 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/idxresearch.exe" dist/ 2>/dev/null || cp "target/${{ matrix.target }}/release/idxresearch" dist/
-          # The window app ships in the zip too when it was built (Windows for now)
-          if [ -f "target/${{ matrix.target }}/release/idxresearch-desktop.exe" ]; then
-            cp "target/${{ matrix.target }}/release/idxresearch-desktop.exe" dist/
+          # The window app ships in the zip too when it was built (Windows for now).
+          # The Tauri build in the step above runs without --target, so it lands
+          # in target/release (no triple); fail loudly instead of silently skipping it.
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            if [ ! -f "target/release/idxresearch-desktop.exe" ]; then
+              echo "::error::desktop exe missing from target/release"
+              exit 1
+            fi
+            cp "target/release/idxresearch-desktop.exe" dist/
           fi
           # PyInstaller writes dist/idx-pdf-worker(.exe); fail loudly instead of shipping without it
           if ! ls dist/idx-pdf-worker* > /dev/null 2>&1; then
