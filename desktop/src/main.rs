@@ -44,9 +44,9 @@ fn main() {
             });
 
             // Land on the Workspace tab, not the Market overview: the workspace
-            // is where the actual research happens. BBCA/IDX matches the
-            // "Workspace" link in the top navigation.
-            let url = format!("http://127.0.0.1:{port}/stock/BBCA?market=IDX");
+            // is where the actual research happens. /workspace resumes the last
+            // opened ticker (stored in SQLite), falling back to BBCA/IDX.
+            let url = format!("http://127.0.0.1:{port}/workspace");
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 .title("IDX Equity Research")
                 .inner_size(1440.0, 900.0)
