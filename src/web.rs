@@ -4461,19 +4461,30 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
     };
     let watchlist_list = state.db.watchlist().unwrap_or_default();
 
-    // Run ALL network calls concurrently in one parallel join for instant loads
+    // Run ALL network calls concurrently in one parallel join for instant loads.
+    // Each quote has a UI budget: a slow or rate-limited symbol keeps warming
+    // the cache in the background instead of holding the page hostage.
+    const QUOTE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
     let (ihsg, nyse, spx, quotes, watch_results) = tokio::join!(
-        crate::yahoo::fetch_quote_cached("^JKSE"),
-        crate::yahoo::fetch_quote_cached("^NYA"),
-        crate::yahoo::fetch_quote_cached("^GSPC"),
+        crate::yahoo::within_budget(QUOTE_BUDGET, crate::yahoo::fetch_quote_cached("^JKSE")),
+        crate::yahoo::within_budget(QUOTE_BUDGET, crate::yahoo::fetch_quote_cached("^NYA")),
+        crate::yahoo::within_budget(QUOTE_BUDGET, crate::yahoo::fetch_quote_cached("^GSPC")),
         futures_util::future::join_all(active_tickers.iter().cloned().map(|t| async move {
             let info = lookup(&t, Some(active_market))
                 .unwrap_or_else(|| crate::tickers::generic(&t, active_market));
-            crate::yahoo::fetch_quote_cached(&info.yahoo_symbol).await
+            let sym = info.yahoo_symbol.clone();
+            crate::yahoo::within_budget(QUOTE_BUDGET, async move {
+                crate::yahoo::fetch_quote_cached(&sym).await
+            })
+            .await
         })),
         futures_util::future::join_all(watchlist_list.iter().cloned().map(|(t, m)| async move {
             let info = lookup(&t, Some(m)).unwrap_or_else(|| crate::tickers::generic(&t, m));
-            let q = crate::yahoo::fetch_quote_light_cached(&info.yahoo_symbol).await;
+            let sym = info.yahoo_symbol.clone();
+            let q = crate::yahoo::within_budget(QUOTE_BUDGET, async move {
+                crate::yahoo::fetch_quote_light_cached(&sym).await
+            })
+            .await;
             (t, m, info.name, q)
         })),
     );
