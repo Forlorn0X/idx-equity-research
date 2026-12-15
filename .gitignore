@@ -11,3 +11,4 @@ dist/
 desktop/gen/
 python-worker/.venv/
 .DS_Store
+desktop/binaries/
