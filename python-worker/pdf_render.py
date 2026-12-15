@@ -58,25 +58,28 @@ h1 {
 .meta-row b { color: #16181d; }
 .kpi-grid {
     width: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     margin: 10pt 0 14pt 0;
 }
-.kpi-grid td {
-    border: 1px solid #d7dce2;
-    background-color: #f6f7f9;
-    padding: 6pt 8pt;
+.kpi-grid th {
     width: 20%;
-    vertical-align: top;
-}
-.kpi-lbl {
     font-size: 7pt;
+    font-weight: normal;
     text-transform: uppercase;
     letter-spacing: 0.5pt;
     color: #5f6775;
-    display: block;
-    margin-bottom: 2pt;
+    text-align: left;
+    padding: 5pt 8pt 2pt 8pt;
+    border: none;
+    border-bottom: 1px solid #d7dce2;
 }
-.kpi-val {
+.kpi-grid td {
+    width: 20%;
+    padding: 0 8pt 6pt 8pt;
+    vertical-align: top;
+    border: none;
+    border-bottom: 1px solid #d7dce2;
     font-size: 10.5pt;
     font-weight: bold;
     color: #111318;
@@ -99,17 +102,21 @@ h3 {
 }
 table.fin {
     width: 100%;
-    border-collapse: collapse;
+    /* Separate borders keep PyMuPDF from painting a stale row background
+       at the wrong cursor position when a table crosses a page break. */
+    border-collapse: separate;
+    border-spacing: 0;
     margin: 6pt 0 12pt 0;
     font-size: 7.5pt;
 }
 table.fin th {
-    background-color: #16181d;
-    color: #ffffff;
+    background-color: transparent;
+    color: #16181d;
     font-weight: bold;
     text-align: left;
     padding: 4.2pt 4.5pt;
-    border: 1px solid #16181d;
+    border: none;
+    border-bottom: 2px solid #16181d;
 }
 table.fin th.num, table.fin td.num {
     text-align: right;
@@ -120,12 +127,14 @@ table.fin td {
     vertical-align: top;
 }
 table.fin tr.alt td {
-    background-color: #f8f9fb;
+    /* Flat rows: PyMuPDF can repaint zebra fills at stale cursor positions
+       when a table crosses a page break. */
+    background-color: transparent;
 }
 table.fin tr.total td {
     font-weight: bold;
-    background-color: #eef1f5;
-    border-top: 1px solid #b8c0cc;
+    background-color: transparent;
+    border-top: 1.5px solid #b8c0cc;
     border-bottom: 1.5px solid #2b303a;
 }
 table.fin tr.sub td {
@@ -178,7 +187,11 @@ table.fin tr.sub td {
 
 
 def esc(v: Any) -> str:
-    return html.escape("" if v is None else str(v), quote=True)
+    """Escape text for HTML and drop replacement characters left by old
+    PDF extractions, so the report never prints U+FFFD boxes."""
+    s = "" if v is None else str(v)
+    s = s.replace("\ufffd?", "\u2014").replace("\ufffd", "")
+    return html.escape(s, quote=True)
 
 
 def safe_url(u: Optional[str]) -> Optional[str]:
@@ -275,6 +288,32 @@ def badge_html(label: str, status: str) -> str:
     return f'<span class="{cls}">{esc(label)}</span>'
 
 
+def narrative_bullets(items: Any, limit: int = 4) -> List[str]:
+    if not isinstance(items, list):
+        return []
+    out: List[str] = []
+    for item in items[:limit]:
+        s = str(item).strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def narrative_note(nar: Dict[str, Any]) -> str:
+    """Provenance line: say plainly whether the prose is AI-assisted."""
+    src = str(nar.get("source") or "").lower()
+    model = str(nar.get("model") or "").strip()
+    if src in ("ai", "hybrid"):
+        label = f"AI-assisted synthesis ({esc(model)})" if model else "AI-assisted synthesis"
+        detail = "every figure substituted from verified calculations"
+        if src == "hybrid":
+            detail += " · sections without verified support use deterministic text"
+        return f'<p class="muted small">{label} · {detail}.</p>'
+    if src == "deterministic":
+        return '<p class="muted small">Deterministic synthesis from verified figures.</p>'
+    return ""
+
+
 def build_financial_html(data: Dict[str, Any]) -> str:
     ticker = data.get("ticker", "")
     name = data.get("name", ticker)
@@ -331,13 +370,24 @@ def build_financial_html(data: Dict[str, Any]) -> str:
     )
     parts.append(f"""
     <table class="kpi-grid">
-      <tr>
-        <td><span class="kpi-lbl">Last Price</span><span class="kpi-val">{esc(price_s)}</span></td>
-        <td><span class="kpi-lbl">P/E Ratio</span><span class="kpi-val">{esc(fmt_num(pe, 1, 'x'))}</span></td>
-        <td><span class="kpi-lbl">Price / Book</span><span class="kpi-val">{esc(fmt_num(pbv, 2, 'x'))}</span></td>
-        <td><span class="kpi-lbl">EV / EBITDA</span><span class="kpi-val">{esc(fmt_num(ev_ebitda, 1, 'x'))}</span></td>
-        <td><span class="kpi-lbl">Latest ROE</span><span class="kpi-val">{esc(fmt_pct(roe, 1))}</span></td>
-      </tr>
+      <thead>
+        <tr>
+          <th>Last Price</th>
+          <th>P/E Ratio</th>
+          <th>Price / Book</th>
+          <th>EV / EBITDA</th>
+          <th>Latest ROE</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>{esc(price_s)}</td>
+          <td>{esc(fmt_num(pe, 1, 'x'))}</td>
+          <td>{esc(fmt_num(pbv, 2, 'x'))}</td>
+          <td>{esc(fmt_num(ev_ebitda, 1, 'x'))}</td>
+          <td>{esc(fmt_pct(roe, 1))}</td>
+        </tr>
+      </tbody>
     </table>
     """)
 
@@ -664,6 +714,23 @@ def build_report_html(data: Dict[str, Any]) -> str:
     method = val.get("method") or "Intrinsic Valuation"
     digits = 0 if is_idr else 2
 
+    nar = data.get("narrative")
+    if not isinstance(nar, dict):
+        nar = {}
+    nar_thesis = str(nar.get("thesis") or "").strip()
+    nar_valuation = str(nar.get("valuation") or "").strip()
+    nar_peers = str(nar.get("peers") or "").strip()
+    nar_watch = str(nar.get("watch") or "").strip()
+    nar_bull = narrative_bullets(nar.get("bull"), 4)
+    nar_bear = narrative_bullets(nar.get("bear"), 4)
+    nar_catalysts = narrative_bullets(nar.get("catalysts"), 3)
+    nar_risks = narrative_bullets(nar.get("risks"), 4)
+    nar_note = (
+        narrative_note(nar)
+        if (nar_thesis or nar_valuation or nar_peers or nar_watch or nar_bull or nar_bear)
+        else ""
+    )
+
     parts: List[str] = []
     parts.append(f"""
     <div class="hero">
@@ -676,15 +743,35 @@ def build_report_html(data: Dict[str, Any]) -> str:
       </div>
     </div>
     <table class="kpi-grid">
-      <tr>
-        <td><span class="kpi-lbl">Market Price</span><span class="kpi-val">{esc(currency)} {esc(fmt_num(price, digits))}</span></td>
-        <td><span class="kpi-lbl">Base Fair Value</span><span class="kpi-val">{esc(currency)} {esc(fmt_num(base_v, digits))}</span></td>
-        <td><span class="kpi-lbl">Implied Upside</span><span class="kpi-val">{esc(fmt_pct(upside, 1))}</span></td>
-        <td><span class="kpi-lbl">Bear / Bull Range</span><span class="kpi-val">{esc(fmt_num(bear_v, digits))} – {esc(fmt_num(bull_v, digits))}</span></td>
-        <td><span class="kpi-lbl">Margin of Safety</span><span class="kpi-val">{esc(currency)} {esc(fmt_num(mos_v, digits))}</span></td>
-      </tr>
+      <thead>
+        <tr>
+          <th>Market Price</th>
+          <th>Base Fair Value</th>
+          <th>Implied Upside</th>
+          <th>Bear / Bull Range</th>
+          <th>Margin of Safety</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>{esc(currency)} {esc(fmt_num(price, digits))}</td>
+          <td>{esc(currency)} {esc(fmt_num(base_v, digits))}</td>
+          <td>{esc(fmt_pct(upside, 1))}</td>
+          <td>{esc(fmt_num(bear_v, digits))} – {esc(fmt_num(bull_v, digits))}</td>
+          <td>{esc(currency)} {esc(fmt_num(mos_v, digits))}</td>
+        </tr>
+      </tbody>
     </table>
     """)
+
+    if nar_thesis:
+        parts.append("<h2>Executive Thesis</h2>")
+        if nar_note:
+            parts.append(nar_note)
+        parts.append('<div class="prose">')
+        for para in split_paragraphs(nar_thesis, max_chars=2400):
+            parts.append(f"<p>{esc(para)}</p>")
+        parts.append("</div>")
 
     # Valuation Scenarios & Key Assumptions
     parts.append("<h2>1. Executive Valuation &amp; Scenario Analysis</h2>")
@@ -699,6 +786,11 @@ def build_report_html(data: Dict[str, Any]) -> str:
     )
     if val.get("note_en"):
         parts.append(f'<div class="callout">{esc(val.get("note_en"))}</div>')
+    if nar_valuation:
+        parts.append('<div class="prose">')
+        for para in split_paragraphs(nar_valuation, max_chars=2400):
+            parts.append(f"<p>{esc(para)}</p>")
+        parts.append("</div>")
 
     # Forecast cash flows if available (non-bank DCF)
     forecast = val.get("forecast") or []
@@ -720,12 +812,37 @@ def build_report_html(data: Dict[str, Any]) -> str:
             )
         parts.append("</tbody></table>")
 
-    # Optional AI / Executive narrative if present
+    # Narrative sections: validated AI slots, or deterministic fallback text.
+    sec = 2
+    if nar_bull or nar_bear:
+        parts.append(f"<h2>{sec}. Investment Drivers</h2>")
+        parts.append(
+            '<table class="fin"><thead><tr><th style="width:50%">Bull case</th>'
+            '<th style="width:50%">Bear case</th></tr></thead><tbody><tr>'
+        )
+        for items in (nar_bull, nar_bear):
+            if items:
+                cell = "".join(
+                    f'<p style="margin:0 0 4pt 0">• {esc(x)}</p>' for x in items
+                )
+            else:
+                cell = '<p class="muted">—</p>'
+            parts.append(f"<td>{cell}</td>")
+        parts.append("</tr></tbody></table>")
+        sec += 1
+    if nar_peers:
+        parts.append(f'<h2>{sec}. Relative Positioning</h2><div class="prose">')
+        for para in split_paragraphs(nar_peers, max_chars=1800):
+            parts.append(f"<p>{esc(para)}</p>")
+        parts.append("</div>")
+        sec += 1
+
+    # Older analysis-time narrative, kept for callers that do not send slots.
     ai_nar = (data.get("ai_narrative") or "").strip()
-    if ai_nar:
-        parts.append("<h2>2. Research Synthesis Narrative</h2><div class=\"prose\">")
-        for p in split_paragraphs(ai_nar, max_chars=8000):
-            parts.append(f"<p>{esc(p)}</p>")
+    if ai_nar and not nar_thesis:
+        parts.append(f'<h2>{sec}. Research Synthesis Narrative</h2><div class="prose">')
+        for para in split_paragraphs(ai_nar, max_chars=8000):
+            parts.append(f"<p>{esc(para)}</p>")
         parts.append("</div>")
 
     # Layer 1 Financials + Ratios + Flags + Peers (reuse clean table engine without duplicate hero)
@@ -776,6 +893,28 @@ def build_report_html(data: Dict[str, Any]) -> str:
         parts.append("</tbody></table>")
     else:
         parts.append('<div class="callout">No sustainability disclosure loaded yet. Upload the Sustainability Report PDF to stress-test ESG exposures.</div>')
+
+    # Narrative risks, catalysts and invalidation triggers
+    if nar_catalysts or nar_risks or nar_watch:
+        parts.append("<h2>Catalysts, Risks &amp; What Would Change the View</h2>")
+        if nar_catalysts:
+            parts.append('<div class="prose"><h3>Catalyst watch</h3>')
+            for item in nar_catalysts:
+                parts.append(f"<p>• {esc(item)}</p>")
+            parts.append("</div>")
+        if nar_risks:
+            parts.append('<div class="prose"><h3>Key risks</h3>')
+            for item in nar_risks:
+                parts.append(f"<p>• {esc(item)}</p>")
+            parts.append("</div>")
+        if nar_watch:
+            parts.append('<div class="prose"><h3>What would change the view</h3>')
+            for para in split_paragraphs(nar_watch, max_chars=1800):
+                parts.append(f"<p>{esc(para)}</p>")
+            parts.append("</div>")
+
+    if nar_note and not nar_thesis:
+        parts.append(nar_note)
 
     # Recent Catalysts / News
     if news:

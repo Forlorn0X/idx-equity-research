@@ -668,7 +668,11 @@ fn pick(en: &str, id: &str, lang: Lang) -> String {
     }
 }
 
-fn render_doc(a: &FullAnalysis, lang: Lang) -> String {
+fn render_doc(
+    a: &FullAnalysis,
+    lang: Lang,
+    narrative: Option<&crate::narrative::Narrative>,
+) -> String {
     let t = |k: &str| tr(k, lang);
     let mut s = String::new();
     let latest = &a.latest;
@@ -732,27 +736,37 @@ fn render_doc(a: &FullAnalysis, lang: Lang) -> String {
         latest.period_end, latest.fiscal_year, latest.source
     ));
 
-    // AI narrative
-    let ai = match lang {
-        Lang::En => &a.ai_narrative_en,
-        Lang::Id => &a.ai_narrative_id,
-        Lang::Bilingual => &a.ai_narrative_en,
-    };
-    if let Some(text) = ai {
-        s.push_str(&format!(
-            "## {}\n\n{}\n\n",
-            pick(
-                "AI summary (numbers verified above)",
-                "Ringkasan AI (angka terverifikasi di atas)",
-                lang
-            ),
-            text
-        ));
-    } else if let Some(err) = &a.ai_error {
-        s.push_str(&format!(
-            "> AI narrative unavailable: {}\n\n",
-            err.chars().take(200).collect::<String>()
-        ));
+    // AI narrative. A validated report narrative wins; the older analysis-time
+    // text stays as a fallback for callers that still request it.
+    if let Some(n) = narrative {
+        let heading = match lang {
+            Lang::Id => "Ringkasan riset (English)",
+            _ if n.is_ai() => "AI-assisted research synthesis",
+            _ => "Research synthesis",
+        };
+        s.push_str(&crate::narrative::render_markdown(n, heading));
+    } else {
+        let ai = match lang {
+            Lang::En => &a.ai_narrative_en,
+            Lang::Id => &a.ai_narrative_id,
+            Lang::Bilingual => &a.ai_narrative_en,
+        };
+        if let Some(text) = ai {
+            s.push_str(&format!(
+                "## {}\n\n{}\n\n",
+                pick(
+                    "AI summary (numbers verified above)",
+                    "Ringkasan AI (angka terverifikasi di atas)",
+                    lang
+                ),
+                text
+            ));
+        } else if let Some(err) = &a.ai_error {
+            s.push_str(&format!(
+                "> AI narrative unavailable: {}\n\n",
+                err.chars().take(200).collect::<String>()
+            ));
+        }
     }
 
     // Layer 1
@@ -1190,14 +1204,23 @@ fn render_doc(a: &FullAnalysis, lang: Lang) -> String {
 }
 
 pub fn render_markdown(a: &FullAnalysis, lang: Lang) -> String {
+    render_markdown_with_narrative(a, lang, None)
+}
+
+/// Markdown export with the validated report narrative inserted near the top.
+pub fn render_markdown_with_narrative(
+    a: &FullAnalysis,
+    lang: Lang,
+    narrative: Option<&crate::narrative::Narrative>,
+) -> String {
     match lang {
         Lang::Bilingual => {
             format!(
                 "# English\n\n{}\n\n---\n\n# Bahasa Indonesia\n\n{}",
-                render_doc(a, Lang::En),
-                render_doc(a, Lang::Id)
+                render_doc(a, Lang::En, narrative),
+                render_doc(a, Lang::Id, None)
             )
         }
-        other => render_doc(a, other),
+        other => render_doc(a, other, narrative),
     }
 }
