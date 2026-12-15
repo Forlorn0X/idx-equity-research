@@ -28,6 +28,8 @@ jobs:
     permissions:
       contents: write
     strategy:
+      # One OS failing must not cancel the others: each platform reports on its own.
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest

@@ -5,5 +5,8 @@ outputs/
 *.pdf
 !tests/fixtures/*.pdf
 __pycache__/
+build/
+dist/
+*.spec
 python-worker/.venv/
 .DS_Store
