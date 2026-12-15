@@ -16,6 +16,7 @@ pub mod http_retry;
 pub mod idx;
 pub mod llm;
 pub mod models;
+pub mod paths;
 pub mod pdf_worker;
 pub mod ratios;
 pub mod sec;

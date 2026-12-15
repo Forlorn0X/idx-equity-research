@@ -5065,9 +5065,10 @@ fn instant_peer_median(info: &TickerInfo, db: &Db) -> PeerRow {
 /// Find the latest real local PDF per kind (`financial`, `annual`, `esg`) on disk for a ticker.
 async fn find_latest_local_pdfs(ticker: &str) -> HashMap<&'static str, std::path::PathBuf> {
     let mut all_pdfs: Vec<std::path::PathBuf> = Vec::new();
+    let root = crate::paths::data_root();
     for dir_s in [
-        format!("data/raw/{ticker}"),
-        format!("data/uploads/{ticker}"),
+        root.join("raw").join(ticker),
+        root.join("uploads").join(ticker),
     ] {
         if let Ok(mut rd) = tokio::fs::read_dir(&dir_s).await {
             while let Ok(Some(e)) = rd.next_entry().await {
@@ -7703,9 +7704,10 @@ async fn stock_page(
         // data/uploads/<TICKER> (manually uploaded) so both the status panel
         // AND the choose-file slots stay completely synchronized.
         let mut local_pdfs: Vec<(String, u64)> = Vec::new();
+        let root = crate::paths::data_root();
         for dir_s in [
-            format!("data/raw/{}", info.ticker),
-            format!("data/uploads/{}", info.ticker),
+            root.join("raw").join(&info.ticker),
+            root.join("uploads").join(&info.ticker),
         ] {
             if let Ok(mut rd) = tokio::fs::read_dir(&dir_s).await {
                 while let Ok(Some(e)) = rd.next_entry().await {
@@ -9396,7 +9398,7 @@ async fn auto_download(
 
             // Download REAL official company PDFs (5Y SEC Audited Financial Statements,
             // official Annual Report / Form ARS / 10-K or 20-F, and official Sustainability Report)
-            let outdir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
+            let outdir = crate::paths::data_root().join("raw").join(&ticker);
             let domain = crate::tickers::domain_for(&ticker)
                 .or_else(|| crate::yahoo::cached_domain_from_profile(&ticker));
             let bundle = if let Some(cik) = &info.cik {
@@ -9573,7 +9575,7 @@ async fn auto_download(
                 55,
             );
             // Always run the 5-year IDX harvester (GetFinancialReport periode=audit for FY2021..FY2025 + arf + sr)
-            let outdir = std::path::PathBuf::from(format!("data/raw/{}", ticker));
+            let outdir = crate::paths::data_root().join("raw").join(&ticker);
             let bundle = crate::pdf_worker::fetch_idx_bundle(&ticker, &outdir)
                 .await
                 .unwrap_or_default();
@@ -11085,7 +11087,7 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
     }
     let mut saved_files: HashMap<String, std::path::PathBuf> = HashMap::new();
     for (name, fname, bytes) in pending_files {
-        let dir = std::path::PathBuf::from(format!("data/uploads/{}", ticker));
+        let dir = crate::paths::data_root().join("uploads").join(&ticker);
         let _ = tokio::fs::create_dir_all(&dir).await;
         let path = dir.join(format!(
             "{}_{}",
@@ -11240,10 +11242,9 @@ async fn report_pdf_dl(
             a.esg.len().hash(&mut hasher);
             risk_text.len().hash(&mut hasher);
             let h = format!("{:016x}", hasher.finish());
-            let out_pdf = std::path::PathBuf::from(format!(
-                "data/cache/pdfs/{}_report_{}.pdf",
-                a.info.ticker, h
-            ));
+            let out_pdf = crate::paths::data_root()
+                .join("cache/pdfs")
+                .join(format!("{}_report_{}.pdf", a.info.ticker, h));
 
             if !out_pdf.exists() {
                 let payload = serde_json::json!({
@@ -11331,11 +11332,15 @@ async fn model_dl(
     };
     match crate::analysis::analyze(&state.db, &settings, &req).await {
         Ok(a) => {
-            let _ = tokio::fs::create_dir_all("outputs").await;
-            let path = format!(
-                "outputs/model_{}_{}.xlsx",
-                a.info.ticker, a.latest.fiscal_year
-            );
+            let out_dir = crate::paths::outputs_dir();
+            let _ = tokio::fs::create_dir_all(&out_dir).await;
+            let path = out_dir
+                .join(format!(
+                    "model_{}_{}.xlsx",
+                    a.info.ticker, a.latest.fiscal_year
+                ))
+                .to_string_lossy()
+                .into_owned();
             let secs = state
                 .db
                 .get_sections(&a.info.ticker, a.info.market)
@@ -11548,7 +11553,9 @@ async fn api_logo(AxPath(ticker_raw): AxPath<String>) -> Response {
                 .into_response();
         }
     }
-    let disk_path = std::path::PathBuf::from(format!("data/cache/logos/{clean}.png"));
+    let disk_path = crate::paths::data_root()
+        .join("cache/logos")
+        .join(format!("{clean}.png"));
     if let Ok(bytes) = tokio::fs::read(&disk_path).await {
         if bytes.len() > 100 {
             if let Ok(mut map) = cache.lock() {
@@ -11608,7 +11615,10 @@ async fn api_logo(AxPath(ticker_raw): AxPath<String>) -> Response {
                     if let Ok(bytes) = resp.bytes().await {
                         if bytes.len() > 160 {
                             let vec_b = bytes.to_vec();
-                            let _ = tokio::fs::create_dir_all("data/cache/logos").await;
+                            let _ = tokio::fs::create_dir_all(
+                                crate::paths::data_root().join("cache/logos"),
+                            )
+                            .await;
                             let _ = tokio::fs::write(&disk_path, &vec_b).await;
                             if let Ok(mut map) = cache.lock() {
                                 map.insert(clean.clone(), ("image/png", vec_b.clone()));
@@ -11663,9 +11673,10 @@ async fn serve_pdf(AxPath((ticker_raw, filename_raw)): AxPath<(String, String)>)
     {
         return (StatusCode::BAD_REQUEST, "Invalid PDF path").into_response();
     }
+    let root = crate::paths::data_root();
     let candidates = [
-        std::path::PathBuf::from(format!("data/raw/{ticker}")).join(&filename),
-        std::path::PathBuf::from(format!("data/uploads/{ticker}")).join(&filename),
+        root.join("raw").join(&ticker).join(&filename),
+        root.join("uploads").join(&ticker).join(&filename),
     ];
     for path in &candidates {
         if let Ok(bytes) = tokio::fs::read(path).await {
@@ -11718,9 +11729,10 @@ async fn serve_filing_pdf(
         _ => &["_esg", "esg_", "sustain", "keberlanjutan"],
     };
     let mut local_candidates: Vec<std::path::PathBuf> = Vec::new();
+    let root = crate::paths::data_root();
     for dir_s in [
-        format!("data/raw/{ticker}"),
-        format!("data/uploads/{ticker}"),
+        root.join("raw").join(&ticker),
+        root.join("uploads").join(&ticker),
     ] {
         if let Ok(mut rd) = tokio::fs::read_dir(&dir_s).await {
             while let Ok(Some(e)) = rd.next_entry().await {
