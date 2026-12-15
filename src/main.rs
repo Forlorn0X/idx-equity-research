@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use idxresearch::{
     analysis, config, db, excel, llm,
     models::{Lang, Market},
-    web,
+    paths, web,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -112,9 +112,14 @@ fn parse_market(s: &Option<String>) -> Option<Market> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    std::fs::create_dir_all("data/cache")?;
-    std::fs::create_dir_all("data/uploads")?;
-    std::fs::create_dir_all("outputs")?;
+    let data_root = paths::data_root();
+    paths::ensure_dirs(&data_root)?;
+    if paths::import_legacy_data(&data_root)? {
+        eprintln!(
+            "paths: imported the old data/ folder into {}",
+            data_root.display()
+        );
+    }
     let database = db::Db::open()?;
     let settings = config::Settings::load();
 

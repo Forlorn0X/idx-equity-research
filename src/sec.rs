@@ -43,19 +43,21 @@ pub async fn ticker_map() -> Result<HashMap<String, (String, String)>> {
             return Ok(m.clone());
         }
     }
-    let cache = std::path::PathBuf::from("data/cache/sec_tickers.json");
+    let cache = crate::paths::data_root()
+        .join("cache")
+        .join("sec_tickers.json");
     let parsed = if let Ok(txt) = tokio::fs::read_to_string(&cache).await {
         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
             parse_ticker_map(&v)?
         } else {
             let v = get_json("https://www.sec.gov/files/company_tickers.json").await?;
-            let _ = tokio::fs::create_dir_all("data/cache").await;
+            let _ = tokio::fs::create_dir_all(crate::paths::data_root().join("cache")).await;
             let _ = tokio::fs::write(&cache, serde_json::to_string(&v).unwrap_or_default()).await;
             parse_ticker_map(&v)?
         }
     } else {
         let v = get_json("https://www.sec.gov/files/company_tickers.json").await?;
-        let _ = tokio::fs::create_dir_all("data/cache").await;
+        let _ = tokio::fs::create_dir_all(crate::paths::data_root().join("cache")).await;
         let _ = tokio::fs::write(&cache, serde_json::to_string(&v).unwrap_or_default()).await;
         parse_ticker_map(&v)?
     };
@@ -387,7 +389,9 @@ const PPE: &[&str] = &[
 ];
 
 pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<FinancialStatement>> {
-    let cache = std::path::PathBuf::from(format!("data/cache/sec_{}.json", cik10));
+    let cache = crate::paths::data_root()
+        .join("cache")
+        .join(format!("sec_{}.json", cik10));
     let facts: Value = if let Ok(txt) = tokio::fs::read_to_string(&cache).await {
         match serde_json::from_str(&txt) {
             Ok(v) => v,
@@ -405,7 +409,7 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
             cik10
         ))
         .await?;
-        let _ = tokio::fs::create_dir_all("data/cache").await;
+        let _ = tokio::fs::create_dir_all(crate::paths::data_root().join("cache")).await;
         let _ = tokio::fs::write(&cache, serde_json::to_string(&v).unwrap_or_default()).await;
         v
     };
@@ -590,7 +594,9 @@ pub async fn fetch_statements(ticker: &str, cik10: &str) -> Result<Vec<Financial
 
 /// Return (url, form, filing_date) for the latest 10-K / 20-F / 40-F of a CIK, cached on disk.
 pub async fn latest_10k_meta(cik10: &str) -> Result<(String, String, String)> {
-    let cache = std::path::PathBuf::from(format!("data/cache/sec_10k_meta_{}.json", cik10));
+    let cache = crate::paths::data_root()
+        .join("cache")
+        .join(format!("sec_10k_meta_{}.json", cik10));
     if let Ok(txt) = tokio::fs::read_to_string(&cache).await {
         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
             if let (Some(u), Some(f), Some(d)) = (
@@ -650,7 +656,7 @@ pub async fn latest_10k_meta(cik10: &str) -> Result<(String, String, String)> {
         "https://www.sec.gov/Archives/edgar/data/{}/{}/{}",
         cik_int, accession_nodash, primary
     );
-    let _ = tokio::fs::create_dir_all("data/cache").await;
+    let _ = tokio::fs::create_dir_all(crate::paths::data_root().join("cache")).await;
     let _ = tokio::fs::write(
         &cache,
         serde_json::json!({"url": url, "form": form, "date": filing_date}).to_string(),
@@ -662,10 +668,12 @@ pub async fn latest_10k_meta(cik10: &str) -> Result<(String, String, String)> {
 /// Download latest 10-K (or 20-F / 40-F) primary document, strip HTML to text,
 /// return (mda_snippet, risk_snippet) up to 28,000 chars each.
 pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
-    let cache_mda =
-        std::path::PathBuf::from(format!("data/cache/sec_sections_v2_{}_mda.txt", cik10));
-    let cache_risk =
-        std::path::PathBuf::from(format!("data/cache/sec_sections_v2_{}_risk.txt", cik10));
+    let cache_mda = crate::paths::data_root()
+        .join("cache")
+        .join(format!("sec_sections_v2_{}_mda.txt", cik10));
+    let cache_risk = crate::paths::data_root()
+        .join("cache")
+        .join(format!("sec_sections_v2_{}_risk.txt", cik10));
     if let (Ok(m), Ok(r)) = (
         tokio::fs::read_to_string(&cache_mda).await,
         tokio::fs::read_to_string(&cache_risk).await,
@@ -699,7 +707,7 @@ pub async fn fetch_filing_sections(cik10: &str) -> Result<(String, String)> {
         &["item 1a", "item 3.d", "item 3d", "risk factors"],
         24000,
     );
-    let _ = tokio::fs::create_dir_all("data/cache").await;
+    let _ = tokio::fs::create_dir_all(crate::paths::data_root().join("cache")).await;
     let _ = tokio::fs::write(&cache_mda, &mda).await;
     let _ = tokio::fs::write(&cache_risk, &risk).await;
     Ok((mda, risk))

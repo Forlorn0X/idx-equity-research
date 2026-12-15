@@ -112,7 +112,7 @@ pub struct Db {
 
 impl Db {
     pub fn open() -> Result<Self> {
-        let dir = PathBuf::from("data");
+        let dir = crate::paths::data_root();
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("idxresearch.db");
         Self::open_at(path)
