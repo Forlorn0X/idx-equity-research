@@ -93,6 +93,19 @@ fn ensure_schema(c: &Connection) -> Result<()> {
                 section TEXT NOT NULL,
                 text TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_doc_chunks_tm ON doc_chunks(ticker, market, doc_kind);
+             CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT '',
+                ticker TEXT NOT NULL DEFAULT '',
+                href TEXT NOT NULL DEFAULT '',
+                stage TEXT NOT NULL DEFAULT '',
+                pct INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'running',
+                error TEXT,
+                note TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, updated_at);
              CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(
                 ticker UNINDEXED,
                 market UNINDEXED,
@@ -127,7 +140,7 @@ impl Db {
         Ok(db)
     }
 
-    fn conn(&self) -> Result<Connection> {
+    pub(crate) fn conn(&self) -> Result<Connection> {
         let c = Connection::open(&self.path)?;
         let _ = c.busy_timeout(std::time::Duration::from_secs(5));
         Ok(c)
