@@ -82,6 +82,41 @@ pub async fn fetch_quote(symbol: &str) -> Result<PriceQuote> {
     fetch_quote_range(symbol, "1y").await
 }
 
+/// Build daily OHLC candles aligned index-by-index. A null in any of the four
+/// price fields drops that day only, never the whole series: Yahoo returns a
+/// null close for the in-progress session, which used to empty `ohlc`
+/// completely and made the Candlesticks toggle fall back to the line chart.
+fn build_daily_ohlc(
+    opens: &[Option<f64>],
+    highs: &[Option<f64>],
+    lows: &[Option<f64>],
+    closes: &[Option<f64>],
+    vols: &[Option<f64>],
+    stamps: &[i64],
+) -> (Vec<[f64; 4]>, Vec<f64>, Vec<String>) {
+    let mut o = Vec::new();
+    let mut v = Vec::new();
+    let mut d = Vec::new();
+    for i in 0..opens.len() {
+        if let (Some(op), Some(hi), Some(lo), Some(cl)) = (
+            opens.get(i).copied().flatten(),
+            highs.get(i).copied().flatten(),
+            lows.get(i).copied().flatten(),
+            closes.get(i).copied().flatten(),
+        ) {
+            o.push([op, hi, lo, cl]);
+            v.push(vols.get(i).copied().flatten().unwrap_or(0.0));
+            let ts = stamps.get(i).copied().unwrap_or(0);
+            d.push(
+                chrono::DateTime::from_timestamp(ts, 0)
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    (o, v, d)
+}
+
 pub async fn fetch_quote_range(symbol: &str, range: &str) -> Result<PriceQuote> {
     let url = format!(
         "https://query1.finance.yahoo.com/v8/finance/chart/{}?range={}&interval=1d",
@@ -106,22 +141,6 @@ pub async fn fetch_quote_range(symbol: &str, range: &str) -> Result<PriceQuote> 
             pct.map(|x| x / 100.0)
         }
     };
-    let closes: Vec<f64> = result
-        .get("indicators")
-        .and_then(|i| i.get("quote"))
-        .and_then(|q| q.as_array())
-        .and_then(|a| a.first())
-        .and_then(|q| q.get("close"))
-        .and_then(|c| c.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    // Day change from the last two daily closes (chartPreviousClose on a 1Y
-    // range is the year-ago close, not yesterday's).
-    let prev_close_day = if closes.len() >= 2 {
-        Some(closes[closes.len() - 2])
-    } else {
-        prev
-    };
     let (ohlc, volumes, dates): (Vec<[f64; 4]>, Vec<f64>, Vec<String>) = {
         let quote0 = result
             .get("indicators")
@@ -140,36 +159,24 @@ pub async fn fetch_quote_range(symbol: &str, range: &str) -> Result<PriceQuote> 
         let opens = arr("open");
         let highs = arr("high");
         let lows = arr("low");
+        let raw_closes = arr("close");
         let vols = arr("volume");
         let stamps: Vec<i64> = result
             .get("timestamp")
             .and_then(|x| x.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
             .unwrap_or_default();
-        let mut o = Vec::new();
-        let mut v = Vec::new();
-        let mut d = Vec::new();
-        for i in 0..opens.len() {
-            if let (Some(op), Some(hi), Some(lo), Some(cl)) = (
-                opens.get(i).copied().flatten(),
-                highs.get(i).copied().flatten(),
-                lows.get(i).copied().flatten(),
-                closes.get(i).copied(),
-            ) {
-                // closes vec already filtered nulls; only align when counts match
-                if closes.len() == opens.len() {
-                    o.push([op, hi, lo, cl]);
-                    v.push(vols.get(i).copied().flatten().unwrap_or(0.0));
-                    let ts = stamps.get(i).copied().unwrap_or(0);
-                    d.push(
-                        chrono::DateTime::from_timestamp(ts, 0)
-                            .map(|dt| dt.format("%Y-%m-%d").to_string())
-                            .unwrap_or_default(),
-                    );
-                }
-            }
-        }
-        (o, v, d)
+        build_daily_ohlc(&opens, &highs, &lows, &raw_closes, &vols, &stamps)
+    };
+    // `ohlc` is aligned with `closes` (documented in models.rs), so derive the
+    // close series from the candles rather than filtering raw closes separately.
+    let closes: Vec<f64> = ohlc.iter().map(|c| c[3]).collect();
+    // Day change from the last two daily closes (chartPreviousClose on a 1Y
+    // range is the year-ago close, not yesterday's).
+    let prev_close_day = if closes.len() >= 2 {
+        Some(closes[closes.len() - 2])
+    } else {
+        prev
     };
     let day_change_pct = match (closes.last(), prev_close_day) {
         (Some(last), Some(pr)) if pr != 0.0 => Some(last / pr - 1.0),
@@ -1322,6 +1329,24 @@ mod tests {
             Ok(PriceQuote::default())
         });
         assert!(slow.await.is_err());
+    }
+
+    #[test]
+    fn daily_ohlc_skips_null_rows_instead_of_emptying_series() {
+        // Yahoo returns a null close for the in-progress session; the old
+        // parser compared filtered closes to raw opens and produced zero
+        // candles, which made the Candlesticks toggle show a line chart.
+        let opens = vec![Some(1.0), Some(2.0), Some(3.0)];
+        let highs = vec![Some(1.5), Some(2.5), Some(3.5)];
+        let lows = vec![Some(0.5), Some(1.5), Some(2.5)];
+        let closes = vec![Some(1.2), None, Some(3.2)];
+        let vols = vec![Some(10.0), Some(20.0), Some(30.0)];
+        let stamps = vec![0i64, 86_400, 172_800];
+        let (ohlc, volumes, dates) = build_daily_ohlc(&opens, &highs, &lows, &closes, &vols, &stamps);
+        assert_eq!(ohlc.len(), 2);
+        assert_eq!(ohlc[1], [3.0, 3.5, 2.5, 3.2]);
+        assert_eq!(volumes, vec![10.0, 30.0]);
+        assert_eq!(dates[1], "1970-01-03");
     }
 
     #[test]
