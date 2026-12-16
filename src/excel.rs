@@ -237,6 +237,7 @@ struct Ctx<'a> {
     exit_mult: f64,
     hist_years: [i64; 5],
     fcst_years: [i64; 5],
+    annual_suffix: Option<String>,
     statements: &'a [FinancialStatement],
     ratios: &'a [Ratios],
     assumptions: &'a Assumptions,
@@ -247,8 +248,94 @@ struct Ctx<'a> {
     extras: ResearchExtras<'a>,
 }
 
+/// The `-MM-DD` suffix shared by most statements: this company's fiscal year
+/// end (e.g. `-12-31`). Used to tell an annual statement from an interim that
+/// carries the same fiscal year.
+fn annual_suffix_of(statements: &[FinancialStatement]) -> Option<String> {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for s in statements {
+        if s.period_end.len() < 6 {
+            continue;
+        }
+        let suffix = &s.period_end[s.period_end.len() - 6..];
+        if suffix.starts_with('-') && suffix.chars().filter(|c| c.is_ascii_digit()).count() == 4 {
+            *counts.entry(suffix).or_insert(0) += 1;
+        }
+    }
+    // Most common suffix wins; a tie prefers the later date.
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(k, _)| k.to_string())
+}
+
+/// Ranking of two statements that share a fiscal year: an annual statement
+/// (period end at the fiscal year end) beats an interim, then the later
+/// period end wins. `pick_index` keeps the maximum, so higher is better.
+fn stmt_rank<'a>(s: &'a FinancialStatement, annual_suffix: Option<&str>) -> (u8, &'a str) {
+    let annual = annual_suffix
+        .map(|suf| s.period_end.ends_with(suf))
+        .unwrap_or(false);
+    (u8::from(annual), s.period_end.as_str())
+}
+
+/// Index of the statement to use for a fiscal year (see [`stmt_rank`]).
+fn pick_index(
+    statements: &[FinancialStatement],
+    fy: i64,
+    annual_suffix: Option<&str>,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, s) in statements.iter().enumerate() {
+        if s.fiscal_year != fy {
+            continue;
+        }
+        best = match best {
+            None => Some(i),
+            Some(b) => {
+                if stmt_rank(s, annual_suffix) > stmt_rank(&statements[b], annual_suffix) {
+                    Some(i)
+                } else {
+                    Some(b)
+                }
+            }
+        };
+    }
+    best
+}
+
+/// The last five fiscal years that actually have a statement, right-aligned so
+/// `[4]` is the latest. Short histories are padded backwards with earlier years
+/// so no header ever reads `FY0A`; a company with fewer than five years of
+/// filings simply shows empty columns for the padded years.
+fn hist_years_from(statements: &[FinancialStatement]) -> [i64; 5] {
+    let mut years: Vec<i64> = statements
+        .iter()
+        .map(|s| s.fiscal_year)
+        .filter(|y| *y > 0)
+        .collect();
+    years.sort_unstable();
+    years.dedup();
+    if years.is_empty() {
+        return [0i64; 5];
+    }
+    let mut out = [0i64; 5];
+    let take = years.len().min(5);
+    for (i, y) in years[years.len() - take..].iter().enumerate() {
+        out[5 - take + i] = *y;
+    }
+    for j in (0..5 - take).rev() {
+        out[j] = (out[j + 1] - 1).max(1);
+    }
+    out
+}
+
+fn st_index(ctx: &Ctx, fy: i64) -> Option<usize> {
+    pick_index(ctx.statements, fy, ctx.annual_suffix.as_deref())
+}
+
 fn st<'a>(ctx: &Ctx<'a>, fy: i64) -> Option<&'a FinancialStatement> {
-    ctx.statements.iter().find(|s| s.fiscal_year == fy)
+    st_index(ctx, fy).map(|i| &ctx.statements[i])
 }
 fn mn(v: Option<f64>) -> Option<f64> {
     v.map(|x| x / 1e6)
@@ -257,8 +344,17 @@ fn hist(ctx: &Ctx, fy: i64, f: fn(&FinancialStatement) -> Option<f64>) -> Option
     st(ctx, fy).and_then(f).map(|x| x / 1e6)
 }
 fn ratio_at<'a>(ctx: &'a Ctx<'a>, fy: i64) -> Option<&'a Ratios> {
-    let idx = ctx.statements.iter().position(|s| s.fiscal_year == fy)?;
-    ctx.ratios.get(idx)
+    st_index(ctx, fy).and_then(|idx| ctx.ratios.get(idx))
+}
+
+/// True when the company is a bank that actually reports deposits: the
+/// balance sheet then relabels its "other current liabilities" row.
+fn bank_deposits(ctx: &Ctx) -> bool {
+    ctx.is_bank
+        && ctx
+            .statements
+            .iter()
+            .any(|s| s.deposits.unwrap_or(0.0) > 0.0)
 }
 
 fn wstr(ws: &mut Worksheet, r: u32, c: u16, v: &str, f: &Format) -> Result<()> {
@@ -307,8 +403,16 @@ fn wform_hist(
 ) -> Result<()> {
     match cached {
         Some(v) => wformv(ws, r, c, formula, f, v),
-        None => wform(ws, r, c, formula, f),
+        // No cached value: the library default result is "0", which reads as a
+        // real zero before Excel recalculates. Cache "n/a" instead; Excel
+        // replaces it with the real value on the first recalculation.
+        None => wform_cached(ws, r, c, formula, f, "n/a"),
     }
+}
+/// The same format, but showing `n/a` instead of a zero. Applied only to cells
+/// whose value is unknown, so a reported zero is never hidden.
+fn f_na(f: &Format) -> Format {
+    f.clone().set_num_format("\"n/a\"")
 }
 fn wblank(ws: &mut Worksheet, r: u32, c: u16, f: &Format) -> Result<()> {
     ws.write_blank(r, c, f)?;
@@ -317,7 +421,18 @@ fn wblank(ws: &mut Worksheet, r: u32, c: u16, f: &Format) -> Result<()> {
 fn winput(ws: &mut Worksheet, r: u32, c: u16, v: Option<f64>, f: &Format) -> Result<()> {
     match v {
         Some(x) => wnum(ws, r, c, x, f),
-        None => Ok(()),
+        // A skipped cell reads as a reported zero. Keep the numeric 0 so every
+        // dependent formula still evaluates, but display n/a.
+        None => wnum(ws, r, c, 0.0, &f_na(f)),
+    }
+}
+/// Like [`winput`], for cells that are only ever aggregated (MEDIAN/AVERAGE,
+/// which ignore text): writes a literal n/a so a missing figure is not
+/// averaged in as a zero.
+fn winput_agg(ws: &mut Worksheet, r: u32, c: u16, v: Option<f64>, f: &Format) -> Result<()> {
+    match v {
+        Some(x) => wnum(ws, r, c, x, f),
+        None => wstr(ws, r, c, "n/a", &f_unit()),
     }
 }
 
@@ -356,6 +471,15 @@ fn section_row(ws: &mut Worksheet, row: u32, text: &str, ncols: u16) -> Result<(
 }
 
 fn stmt_header(ws: &mut Worksheet, ctx: &Ctx) -> Result<()> {
+    // Missing fiscal years are kept as columns so the sheet stays aligned, but
+    // they are labelled n/a rather than a year that would read as a zero.
+    let year_label = |fy: i64, suffix: &str| -> String {
+        if fy > 0 {
+            format!("{fy}{suffix}")
+        } else {
+            "n/a".to_string()
+        }
+    };
     for c in 2..7 {
         wblank(ws, 3, c, &f_banner("1F4E79"))?;
     }
@@ -390,14 +514,14 @@ fn stmt_header(ws: &mut Worksheet, ctx: &Ctx) -> Result<()> {
             ws,
             4,
             2 + j as u16,
-            &format!("{}A", ctx.hist_years[j]),
+            &year_label(ctx.hist_years[j], "A"),
             &f_colhead(),
         )?;
         wstr(
             ws,
             4,
             7 + j as u16,
-            &format!("{}E", ctx.fcst_years[j]),
+            &year_label(ctx.fcst_years[j], "E"),
             &f_colhead(),
         )?;
     }
@@ -829,12 +953,17 @@ fn write_model_inner(
         "\"Rp\"#,##0;\\(\"Rp\"#,##0\\);\"-\"".to_string()
     };
     let latest_fy = latest.fiscal_year;
-    let mut hist_years = [0i64; 5];
-    let mut fcst_years = [0i64; 5];
-    for j in 0..5 {
-        hist_years[j] = latest_fy - 4 + j as i64;
-        fcst_years[j] = latest_fy + 1 + j as i64;
-    }
+    let hist_years = hist_years_from(statements);
+    // Forecast off the latest year actually present, not off `statements.last()`
+    // (an interim with a higher period_end can carry an older fiscal year).
+    let base_fy = hist_years
+        .iter()
+        .copied()
+        .filter(|y| *y > 0)
+        .max()
+        .unwrap_or(latest_fy);
+    let fcst_years = [1, 2, 3, 4, 5].map(|j| base_fy + j);
+    let annual_suffix = annual_suffix_of(statements);
     let empty_val = Valuation::default();
     let empty_asm = Assumptions {
         revenue_growth: 0.08,
@@ -901,6 +1030,7 @@ fn write_model_inner(
         exit_mult,
         hist_years,
         fcst_years,
+        annual_suffix,
         statements,
         ratios,
         assumptions,
@@ -2450,6 +2580,12 @@ fn build_income(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// (other_current_assets, other_noncurrent_assets, other_current_liab,
+/// other_noncurrent_liab, recv_for_wc, payables, deposits).
+///
+/// `other_current_liab` still contains deposits (the filer's liabilities
+/// residual is what it is); deposits are returned separately so the workbook
+/// can label and memo them without changing any total.
 fn bs_components(
     ctx: &Ctx,
     fy: i64,
@@ -2460,8 +2596,8 @@ fn bs_components(
     Option<f64>,
     Option<f64>,
     Option<f64>,
+    Option<f64>,
 ) {
-    // (other_current_assets, other_noncurrent_assets, other_current_liab, other_noncurrent_liab, recv_for_wc, payables)
     let s = st(ctx, fy);
     let (recv, pay) = match s {
         Some(s) => (s.receivables.or(s.loans).map(|x| x / 1e6), mn(s.payables)),
@@ -2484,13 +2620,24 @@ fn bs_components(
     let other_nca = total_assets_mn.map(|ta| ta - ca_total - fixed);
     let lt_debt = s.and_then(|x| mn(x.total_debt)).unwrap_or(0.0);
     let total_liab_mn = s.and_then(|x| mn(x.total_liabilities));
-    let other_cl = match s.and_then(|x| x.current_liabilities) {
+    let raw_other_cl = match s.and_then(|x| x.current_liabilities) {
         Some(cl) => Some(cl / 1e6 - pay_v),
         None => total_liab_mn.map(|tl| (tl - pay_v - lt_debt).max(0.0)),
     };
+    // Deposits sit inside Other Current Liabilities (no separate balance-sheet
+    // row, so no total changes); they are memo'd and fed into bank metrics.
+    let deposits = if bank_deposits(ctx) {
+        s.and_then(|x| mn(x.deposits))
+            .map(|d| d.min(raw_other_cl.unwrap_or(f64::MAX).max(0.0)).max(0.0))
+    } else {
+        None
+    };
+    let other_cl = raw_other_cl;
     let cl_total = pay_v + other_cl.unwrap_or(0.0);
     let other_ncl = total_liab_mn.map(|tl| tl - cl_total - lt_debt);
-    (other_ca, other_nca, other_cl, other_ncl, recv, pay)
+    (
+        other_ca, other_nca, other_cl, other_ncl, recv, pay, deposits,
+    )
 }
 
 fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
@@ -2536,7 +2683,13 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     label(ws, 21, "Current Liabilities", "", true)?;
     label(ws, 22, "Short-Term Debt", unit, false)?;
     label(ws, 23, "Trade Payables", unit, false)?;
-    label(ws, 24, "Other Current Liabilities", unit, false)?;
+    label(
+        ws,
+        24,
+        "Other Current Liabilities (incl. Deposits)",
+        unit,
+        false,
+    )?;
     label_total_row(ws, 25, "Total Current Liabilities", unit, false)?;
     label(ws, 26, "Non-Current Liabilities", "", true)?;
     label(ws, 27, "Long-Term Debt", unit, false)?;
@@ -2557,12 +2710,22 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
     label(ws, 45, "Current Ratio", "x", true)?;
     label(ws, 46, "Debt/Equity", "x", true)?;
     label(ws, 47, "Net Debt/EBITDA", "x", true)?;
-
+    if bank_deposits(ctx) {
+        section_row(
+            ws,
+            49,
+            "MEMO: BANK-SPECIFIC (DEPOSITS ARE INSIDE OTHER CURRENT LIABILITIES)",
+            12,
+        )?;
+        label(ws, 50, "Customer Deposits (memo)", unit, false)?;
+        label(ws, 51, "Gross Loans (memo)", unit, false)?;
+        label(ws, 52, "Loan / Deposit Ratio", "x", true)?;
+    }
     // historical inputs / plugs
     for j in 0..5 {
         let fy = ctx.hist_years[j];
         let c = 2 + j as u16;
-        let (other_ca, other_nca, other_cl, other_ncl, _, _) = bs_components(ctx, fy);
+        let (other_ca, other_nca, other_cl, other_ncl, _, _, _) = bs_components(ctx, fy);
         winput(ws, 7, c, hist(ctx, fy, |s| s.cash), &f_in_hist(m))?;
         winput(ws, 8, c, Some(0.0), &f_in_hist(m))?;
         winput(ws, 11, c, other_ca, &f_in_hist(m))?;
@@ -2673,7 +2836,7 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &format!("=SUM({l}8:{l}12)"),
             &f_total(m, false),
             hist_st(ctx, c).map(|s| {
-                let (oca, _, _, _, _, _) = bs_components(ctx, s.fiscal_year);
+                let (oca, _, _, _, _, _, _) = bs_components(ctx, s.fiscal_year);
                 mn(s.cash).unwrap_or(0.0)
                     + mn(s.receivables.or(s.loans)).unwrap_or(0.0)
                     + mn(s.inventory).unwrap_or(0.0)
@@ -2687,7 +2850,7 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &format!("=SUM({l}15:{l}18)"),
             &f_total(m, false),
             hist_st(ctx, c).map(|s| {
-                let (_, onca, _, _, _, _) = bs_components(ctx, s.fiscal_year);
+                let (_, onca, _, _, _, _, _) = bs_components(ctx, s.fiscal_year);
                 mn(s.net_ppe).unwrap_or(0.0) + onca.unwrap_or(0.0)
             }),
         )?;
@@ -2706,7 +2869,7 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &format!("=SUM({l}23:{l}25)"),
             &f_total(m, false),
             hist_st(ctx, c).map(|s| {
-                let (_, _, ocl, _, _, pay) = bs_components(ctx, s.fiscal_year);
+                let (_, _, ocl, _, _, pay, _) = bs_components(ctx, s.fiscal_year);
                 pay.unwrap_or(0.0) + ocl.unwrap_or(0.0)
             }),
         )?;
@@ -2717,7 +2880,7 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
             &format!("=SUM({l}28:{l}29)"),
             &f_total(m, false),
             hist_st(ctx, c).map(|s| {
-                let (_, _, _, oncl, _, _) = bs_components(ctx, s.fiscal_year);
+                let (_, _, _, oncl, _, _, _) = bs_components(ctx, s.fiscal_year);
                 mn(s.total_debt).unwrap_or(0.0) + oncl.unwrap_or(0.0)
             }),
         )?;
@@ -2855,12 +3018,30 @@ fn build_balance(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
                 None
             },
         )?;
+        if bank_deposits(ctx) {
+            let s = hist_st(ctx, c);
+            let dep = s.and_then(|s| bs_components(ctx, s.fiscal_year).6);
+            let loans = s.and_then(|s| s.loans).map(|x| x / 1e6);
+            winput(ws, 50, c, dep, &f_in_hist(m))?;
+            winput(ws, 51, c, loans, &f_in_hist(m))?;
+            wform_hist(
+                ws,
+                52,
+                c,
+                &format!("=IFERROR({l}52/{l}51,0)"),
+                &f_formula_grey(MULT),
+                match (loans, dep) {
+                    (Some(l), Some(d)) if d != 0.0 => Some(l / d),
+                    _ => None,
+                },
+            )?;
+        }
     }
     Ok(())
 }
 
 fn prior_stmt<'a>(ctx: &'a Ctx, fy: i64) -> Option<&'a FinancialStatement> {
-    ctx.statements.iter().find(|s| s.fiscal_year == fy - 1)
+    st_index(ctx, fy - 1).map(|i| &ctx.statements[i])
 }
 
 fn build_cashflow(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
@@ -6645,20 +6826,22 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
         wstr(ws, r, 1, &p.name, &f_label())?;
         winput(ws, r, 2, p.price, &f_in_cream(&ctx.eps_fmt))?;
         winput(ws, r, 3, p.change_pct, &f_in_cream(SIGNEDPCT))?;
-        winput(
+        // Columns 4..11 feed MEDIAN/AVERAGE below: a missing peer figure must be
+        // text, or it would be averaged in as a zero.
+        winput_agg(
             ws,
             r,
             4,
             p.market_cap.map(|v| v / ctx.big_div_raw),
             &f_in_cream(MN2),
         )?;
-        winput(ws, r, 5, p.pe, &f_in_cream(MULT))?;
-        winput(ws, r, 6, p.pbv, &f_in_cream(MULT))?;
-        winput(ws, r, 7, p.ev_ebitda, &f_in_cream(MULT))?;
-        winput(ws, r, 8, p.dividend_yield, &f_in_cream(PCT1))?;
-        winput(ws, r, 9, p.roe, &f_in_cream(PCT1))?;
-        winput(ws, r, 10, p.net_margin, &f_in_cream(PCT1))?;
-        winput(ws, r, 11, p.revenue_growth, &f_in_cream(PCT1))?;
+        winput_agg(ws, r, 5, p.pe, &f_in_cream(MULT))?;
+        winput_agg(ws, r, 6, p.pbv, &f_in_cream(MULT))?;
+        winput_agg(ws, r, 7, p.ev_ebitda, &f_in_cream(MULT))?;
+        winput_agg(ws, r, 8, p.dividend_yield, &f_in_cream(PCT1))?;
+        winput_agg(ws, r, 9, p.roe, &f_in_cream(PCT1))?;
+        winput_agg(ws, r, 10, p.net_margin, &f_in_cream(PCT1))?;
+        winput_agg(ws, r, 11, p.revenue_growth, &f_in_cream(PCT1))?;
     }
     let peer_end_er = if peer_count > 0 {
         peer_start_r + peer_count as u32 // 1-indexed last peer row
@@ -6721,6 +6904,101 @@ fn build_ratios_peers(wb: &mut Workbook, ctx: &Ctx) -> Result<()> {
                 &format!("=IFERROR({l}{subj_er}-{l}{med_er},0)"),
                 &f_total(SIGNEDPCT, true),
             )?;
+        }
+    }
+
+    // Section 3: bank-specific metrics (only for banks that report them)
+    if ctx.is_bank {
+        let b_sec = rel_r + 2;
+        section_row(
+            ws,
+            b_sec,
+            "3. BANK-SPECIFIC METRICS (NIM PROXY, LDR, BOPO, CAR, NPL)",
+            12,
+        )?;
+        for (c, h) in [(0u16, "Bank Metric"), (1, "Unit")] {
+            wstr(ws, b_sec + 1, c, h, &f_colhead())?;
+        }
+        for j in 0..5 {
+            wstr(
+                ws,
+                b_sec + 1,
+                2 + j as u16,
+                &if ctx.hist_years[j] > 0 {
+                    format!("{}A", ctx.hist_years[j])
+                } else {
+                    "n/a".to_string()
+                },
+                &f_colhead(),
+            )?;
+        }
+        // (label, unit, fmt, cached value per column, live formula; empty = no
+        // formula, the cached value is written as a number or n/a)
+        let bank_rows: [(&str, &str, &str, fn(Option<&Ratios>) -> Option<f64>, &str); 5] = [
+            (
+                "Net Interest Margin proxy",
+                "%",
+                PCT1,
+                |r| r.and_then(|r| r.nim_proxy),
+                "=IFERROR(Income_Statement!{l}7/Balance_Sheet!{l}9,0)",
+            ),
+            (
+                "Loan / Deposit Ratio",
+                "x",
+                MULT,
+                |r| r.and_then(|r| r.ldr),
+                "=IFERROR(Balance_Sheet!{l}52/Balance_Sheet!{l}51,0)",
+            ),
+            (
+                "Cost-to-Income (BOPO)",
+                "%",
+                PCT1,
+                |r| r.and_then(|r| r.bopo),
+                "=IFERROR(Income_Statement!{l}15/Income_Statement!{l}7,0)",
+            ),
+            (
+                "Capital Adequacy Ratio (CAR)",
+                "%",
+                PCT1,
+                |r| r.and_then(|r| r.car),
+                "",
+            ),
+            (
+                "Gross NPL Ratio",
+                "%",
+                PCT1,
+                |r| r.and_then(|r| r.npl_gross),
+                "",
+            ),
+        ];
+        for (i, (name, unit, fmt, cached, formula)) in bank_rows.iter().enumerate() {
+            let r = b_sec + 2 + i as u32;
+            label(ws, r, name, unit, false)?;
+            for c in 2..7u16 {
+                let l = col_l(c);
+                let cached_v = if c < 7 {
+                    cached(ratio_at(ctx, ctx.hist_years[(c - 2) as usize]))
+                } else {
+                    None
+                };
+                if formula.is_empty() {
+                    // No statement line backs this ratio: show the reported
+                    // figure when there is one, and say n/a otherwise.
+                    match cached_v {
+                        Some(v) => wnum(ws, r, c, v, &f_formula_grey(fmt))?,
+                        None => wstr(ws, r, c, "n/a", &f_unit())?,
+                    }
+                } else {
+                    wform_hist(
+                        ws,
+                        r,
+                        c,
+                        &formula.replace("{l}", l),
+                        &f_formula_grey(fmt),
+                        cached_v,
+                    )?;
+                }
+            }
         }
     }
     Ok(())

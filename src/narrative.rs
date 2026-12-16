@@ -22,11 +22,20 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Bump when the prompt, slot schema, or validation rules change.
-pub const PROMPT_VERSION: &str = "narrative-v1";
+pub const PROMPT_VERSION: &str = "narrative-v2";
 
 /// One model call is allowed to take this long; afterwards the deterministic
 /// narrative is used and the next request tries again.
 const LLM_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Budget for the first call and for the single corrective retry. Eight slots of
+/// prose plus JSON overhead do not fit in the old 1600, which truncated replies.
+const FIRST_TOKENS: u32 = 2600;
+const RETRY_TOKENS: u32 = 2600;
+
+/// A cached deterministic fallback is retried after this long, so a transient
+/// model or timeout failure does not pin the report forever.
+const FALLBACK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Narrative slots rendered by the report PDF and the Markdown export.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -491,7 +500,7 @@ fn prompt(f: &Facts) -> (String, String) {
     let system = "You are a senior equity research analyst writing the synthesis sections of an institutional research report. \
 You write in English. You are given only verified, deterministic data. Never invent facts, figures, dates, events, guidance, \
 products, management statements or price targets that are not in the data. Never give investment advice. \
-Do not type digits anywhere: every number must be one of the supplied {{placeholder}} tokens. \
+Do not type digits anywhere, not even inside a placeholder name: every number must be one of the supplied {{placeholder}} tokens. \
 Return strict JSON only, with no markdown fences and no commentary.";
 
     let mut d = String::new();
@@ -609,6 +618,8 @@ PLACEHOLDER TOKENS (the only numbers you may use; they are replaced with formatt
 RULES\n\
 - English only. Plain prose; no markdown, headings, bullet characters or code fences inside strings.\n\
 - Use zero digits (0-9) in every string. For the year write {{{{fy}}}}. Spell out counts as words only if needed.\n\
+  WRONG: \"P/E of 12\" or \"up 17%\" or \"FY2025\". RIGHT: \"a P/E of {{{{pe}}}}\" or \"upside of {{{{upside}}}}\" or \"in {{{{fy}}}}\".\n\
+  A digit anywhere rejects that whole slot and wastes the report.\n\
 - Use only facts present in DATA. Do not mention events, products, guidance, management statements or logic not present there.\n\
 - thesis: 2-3 sentences (max 85 words) on what the market may be mispricing and why the risk/reward is asymmetric or balanced.\n\
 - valuation: 2-3 sentences (max 85 words) on the gap between price and base value, the bear-bull range, and the assumptions that drive the result.\n\
@@ -620,6 +631,27 @@ RULES\n\
 - watch: 2-3 sentences on what would confirm or invalidate the thesis, using the supplied metrics.\n\n\
 Return JSON with exactly these keys: thesis (string), valuation (string), bull (array of strings), bear (array of strings), \
 peers (string), catalysts (array of strings), risks (array of strings), watch (string).",
+    );
+    (system.to_string(), user)
+}
+
+/// The one corrective follow-up: the original task plus the exact rejection
+/// reasons, so a model that merely typed "P/E of 12" can fix it instead of
+/// losing the whole slot.
+fn retry_prompt(system: &str, user: &str, previous: &str, rejects: &[String]) -> (String, String) {
+    let prev = clip(previous.trim(), 4000);
+    let mut reasons = String::new();
+    for r in rejects.iter().take(16) {
+        reasons.push_str("- ");
+        reasons.push_str(r);
+        reasons.push('\n');
+    }
+    let user = format!(
+        "{user}\n\
+         CORRECTION\nThe previous reply was rejected by the validator for these reasons:\n{reasons}\n\
+         Previous reply (fix it, do not repeat these mistakes):\n<<<\n{prev}\n>>>\n\
+         Return the full JSON again with every key. Use the {{{{placeholder}}}} tokens for all numbers, keep each string within its limit, \
+         and keep bull/bear at least two items each. JSON only.",
     );
     (system.to_string(), user)
 }
@@ -646,30 +678,57 @@ fn banned_re() -> &'static Regex {
     })
 }
 
+/// Boolean form of [`slot_reason`], kept for the validator tests.
+#[cfg(test)]
 fn valid_slot(raw: &str, max_chars: usize, values: &HashMap<&'static str, String>) -> bool {
+    slot_reason(raw, max_chars, values).is_none()
+}
+
+/// Why a slot was rejected, or `None` when it is valid. One reason per slot,
+/// shortest first, so the corrective retry can quote it back to the model.
+fn slot_reason(
+    raw: &str,
+    max_chars: usize,
+    values: &HashMap<&'static str, String>,
+) -> Option<String> {
     let text = raw.trim();
-    if text.is_empty() || text.chars().count() > max_chars {
-        return false;
+    if text.is_empty() {
+        return Some("is empty".to_string());
     }
-    if digit_re().is_match(text) || banned_re().is_match(text) {
-        return false;
+    if text.chars().count() > max_chars {
+        return Some(format!("is longer than {max_chars} characters"));
     }
-    let mut all_known = true;
-    let stripped = placeholder_re().replace_all(text, |caps: &regex::Captures| {
+    if let Some(m) = digit_re().find(text) {
+        return Some(format!(
+            "contains the digit '{}'; write every number as a {{{{placeholder}}}} token",
+            m.as_str()
+        ));
+    }
+    if banned_re().is_match(text) {
+        return Some("uses a banned phrase (AI/disclaimer boilerplate)".to_string());
+    }
+    let mut unknown: Option<String> = None;
+    placeholder_re().replace_all(text, |caps: &regex::Captures| {
         if values.contains_key(&caps[1]) {
             ""
         } else {
-            all_known = false;
+            unknown.get_or_insert_with(|| caps[1].to_string());
             ""
         }
     });
-    if !all_known {
-        return false;
+    if let Some(name) = unknown {
+        return Some(format!(
+            "uses the unknown placeholder {{{{{name}}}}}; use only supplied tokens"
+        ));
     }
-    if stripped.contains('{') || stripped.contains('}') || stripped.contains("```") {
-        return false;
+    let stripped = placeholder_re().replace_all(text, "");
+    if stripped.contains('{') || stripped.contains('}') {
+        return Some("has a stray brace outside a {{placeholder}}".to_string());
     }
-    true
+    if stripped.contains("```") {
+        return Some("contains a code fence".to_string());
+    }
+    None
 }
 
 fn substitute(raw: &str, values: &HashMap<&'static str, String>) -> Option<String> {
@@ -694,9 +753,12 @@ fn slot(
     raw: Option<String>,
     max_chars: usize,
     values: &HashMap<&'static str, String>,
+    field: &str,
+    rejects: &mut Vec<String>,
 ) -> Option<String> {
     let text = raw?;
-    if !valid_slot(&text, max_chars, values) {
+    if let Some(why) = slot_reason(&text, max_chars, values) {
+        rejects.push(format!("{field} {why}"));
         return None;
     }
     substitute(&text, values)
@@ -709,13 +771,27 @@ fn list_slot(
     max_chars: usize,
     values: &HashMap<&'static str, String>,
     require_placeholder: bool,
+    field: &str,
+    rejects: &mut Vec<String>,
 ) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    for item in raw {
+    if raw.len() < min_items {
+        rejects.push(format!("{field} needs at least {min_items} items"));
+    }
+    for (i, item) in raw.into_iter().enumerate() {
         if require_placeholder && !placeholder_re().is_match(&item) {
+            rejects.push(format!(
+                "{field}[{i}] has no {{{{placeholder}}}}; tie it to a supplied figure"
+            ));
             continue;
         }
-        if let Some(s) = slot(Some(item), max_chars, values) {
+        if let Some(s) = slot(
+            Some(item),
+            max_chars,
+            values,
+            &format!("{field}[{i}]"),
+            rejects,
+        ) {
             out.push(s);
         }
         if out.len() >= max_items {
@@ -725,6 +801,10 @@ fn list_slot(
     if out.len() >= min_items {
         Some(out)
     } else {
+        rejects.push(format!(
+            "{field} kept only {} of {min_items} required items",
+            out.len()
+        ));
         None
     }
 }
@@ -764,57 +844,128 @@ fn str_vec_field(v: Option<&serde_json::Value>) -> Vec<String> {
 }
 
 /// Validate the model's JSON and assemble a narrative, keeping deterministic
-/// text for slots that fail validation. Returns `None` when nothing usable is
-/// left.
-fn assemble(raw: &str, f: &Facts) -> Option<Narrative> {
-    let json = extract_json(raw)?;
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let obj = value.as_object()?;
+/// text for slots that fail validation. The rejection reasons are always
+/// returned (even when the narrative itself is `None`) so the caller can ask
+/// the model once more with concrete feedback.
+fn assemble(raw: &str, f: &Facts) -> (Option<Narrative>, Vec<String>) {
+    let mut rejects: Vec<String> = Vec::new();
+    let Some(json) = extract_json(raw) else {
+        rejects.push("the reply was not JSON; return one JSON object with the keys below".into());
+        return (None, rejects);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        rejects.push("the JSON did not parse; check quotes, commas and no trailing text".into());
+        return (None, rejects);
+    };
+    let Some(obj) = value.as_object() else {
+        rejects.push("the top-level JSON value must be an object".into());
+        return (None, rejects);
+    };
     let values = f.values();
     let mut n = deterministic(f);
 
     let mut ai_slots = 0usize;
-    if let Some(s) = slot(str_field(obj.get("thesis")), 900, &values) {
+    if let Some(s) = slot(
+        str_field(obj.get("thesis")),
+        900,
+        &values,
+        "thesis",
+        &mut rejects,
+    ) {
         n.thesis = s;
         ai_slots += 1;
     }
-    if let Some(s) = slot(str_field(obj.get("valuation")), 900, &values) {
+    if let Some(s) = slot(
+        str_field(obj.get("valuation")),
+        900,
+        &values,
+        "valuation",
+        &mut rejects,
+    ) {
         n.valuation = s;
         ai_slots += 1;
     }
-    if let Some(s) = slot(str_field(obj.get("peers")), 700, &values) {
+    if let Some(s) = slot(
+        str_field(obj.get("peers")),
+        700,
+        &values,
+        "peers",
+        &mut rejects,
+    ) {
         n.peers = s;
         ai_slots += 1;
     }
-    if let Some(s) = slot(str_field(obj.get("watch")), 800, &values) {
+    if let Some(s) = slot(
+        str_field(obj.get("watch")),
+        800,
+        &values,
+        "watch",
+        &mut rejects,
+    ) {
         n.watch = s;
         ai_slots += 1;
     }
-    if let Some(items) = list_slot(str_vec_field(obj.get("bull")), 2, 4, 280, &values, true) {
+    if let Some(items) = list_slot(
+        str_vec_field(obj.get("bull")),
+        2,
+        4,
+        280,
+        &values,
+        true,
+        "bull",
+        &mut rejects,
+    ) {
         n.bull = items;
         ai_slots += 1;
     }
-    if let Some(items) = list_slot(str_vec_field(obj.get("bear")), 2, 4, 280, &values, true) {
+    if let Some(items) = list_slot(
+        str_vec_field(obj.get("bear")),
+        2,
+        4,
+        280,
+        &values,
+        true,
+        "bear",
+        &mut rejects,
+    ) {
         n.bear = items;
         ai_slots += 1;
     }
     let catalysts = str_vec_field(obj.get("catalysts"));
     if !catalysts.is_empty() {
-        if let Some(items) = list_slot(catalysts, 1, 3, 260, &values, false) {
+        if let Some(items) = list_slot(
+            catalysts,
+            1,
+            3,
+            260,
+            &values,
+            false,
+            "catalysts",
+            &mut rejects,
+        ) {
             n.catalysts = items;
             ai_slots += 1;
         }
     }
-    if let Some(items) = list_slot(str_vec_field(obj.get("risks")), 2, 4, 300, &values, false) {
+    if let Some(items) = list_slot(
+        str_vec_field(obj.get("risks")),
+        2,
+        4,
+        300,
+        &values,
+        false,
+        "risks",
+        &mut rejects,
+    ) {
         n.risks = items;
         ai_slots += 1;
     }
 
     if ai_slots == 0 {
-        return None;
+        return (None, rejects);
     }
     n.source = if ai_slots >= 6 { "ai" } else { "hybrid" }.to_string();
-    Some(n)
+    (Some(n), rejects)
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,6 +1477,20 @@ async fn read_cache(path: &Path) -> Option<Narrative> {
     if n.thesis.trim().is_empty() || n.source.trim().is_empty() {
         return None;
     }
+    // A cached fallback is only trusted for a while: the old code never cached
+    // it, so a stale fallback would otherwise pin the report forever.
+    if n.source == "deterministic" {
+        let fresh = tokio::fs::metadata(path)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age < FALLBACK_TTL)
+            .unwrap_or(false);
+        if !fresh {
+            return None;
+        }
+    }
     Some(n)
 }
 
@@ -1375,41 +1540,99 @@ pub async fn build(settings: &Settings, a: &FullAnalysis) -> Narrative {
         return cached;
     }
 
-    let (system, user) = prompt(&facts);
-    let result = tokio::time::timeout(
-        LLM_TIMEOUT,
-        crate::llm::complete(settings, &system, &user, 1600),
-    )
-    .await;
-    let raw = match result {
-        Ok(Ok(text)) => text,
-        Ok(Err(e)) => {
-            eprintln!("narrative: LLM call failed: {e}");
-            let mut n = deterministic(&facts);
-            n.cache_key = key;
-            return n;
+    let n = resolve_model(settings, &facts, |system, user, max_tokens| {
+        let settings = settings.clone();
+        let system = system.to_string();
+        let user = user.to_string();
+        async move {
+            tokio::time::timeout(
+                LLM_TIMEOUT,
+                crate::llm::complete(&settings, &system, &user, max_tokens),
+            )
+            .await
         }
-        Err(_) => {
-            eprintln!("narrative: LLM call timed out");
-            let mut n = deterministic(&facts);
-            n.cache_key = key;
-            return n;
+    })
+    .await;
+    let mut n = n;
+    n.cache_key = key.clone();
+    // Cache deterministic fallbacks too: otherwise every PDF click re-pays the
+    // LLM timeout for the same inputs. A later retry after a bump of
+    // PROMPT_VERSION produces a new key and a fresh attempt.
+    write_cache(&path, &n).await;
+    n
+}
+
+/// Ask the model, validate, and retry at most once with the rejection reasons.
+/// Falls back to deterministic text when nothing validates. Pure of I/O apart
+/// from the injected `complete`, so it is unit-testable.
+async fn resolve_model<F, Fut>(settings: &Settings, facts: &Facts, complete: F) -> Narrative
+where
+    F: Fn(String, String, u32) -> Fut,
+    Fut: std::future::Future<
+        Output = std::result::Result<
+            std::result::Result<String, anyhow::Error>,
+            tokio::time::error::Elapsed,
+        >,
+    >,
+{
+    let (system, user) = prompt(facts);
+    let raw = match call(&complete, &system, &user, FIRST_TOKENS).await {
+        Ok(text) => text,
+        Err(reason) => {
+            eprintln!("narrative: LLM call failed: {reason}");
+            return deterministic(facts);
         }
     };
-
-    match assemble(&raw, &facts) {
+    let (mut parsed, rejects) = assemble(&raw, facts);
+    if !rejects.is_empty() {
+        let (rs, ru) = retry_prompt(&system, &user, &raw, &rejects);
+        match call(&complete, &rs, &ru, RETRY_TOKENS).await {
+            Ok(text) => {
+                let (retry_parsed, retry_rejects) = assemble(&text, facts);
+                if retry_parsed.is_some() {
+                    parsed = retry_parsed;
+                    if !retry_rejects.is_empty() {
+                        eprintln!(
+                            "narrative: kept deterministic text for {} slot(s) after retry",
+                            retry_rejects.len()
+                        );
+                    }
+                }
+            }
+            Err(reason) => eprintln!("narrative: corrective retry failed: {reason}"),
+        }
+    }
+    match parsed {
         Some(mut n) => {
             n.model = model_name(settings);
-            n.cache_key = key.clone();
-            write_cache(&path, &n).await;
             n
         }
         None => {
             eprintln!("narrative: model response failed validation; using deterministic text");
-            let mut n = deterministic(&facts);
-            n.cache_key = key;
-            n
+            deterministic(facts)
         }
+    }
+}
+
+async fn call<F, Fut>(
+    complete: &F,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String>
+where
+    F: Fn(String, String, u32) -> Fut,
+    Fut: std::future::Future<
+        Output = std::result::Result<
+            std::result::Result<String, anyhow::Error>,
+            tokio::time::error::Elapsed,
+        >,
+    >,
+{
+    match complete(system.to_string(), user.to_string(), max_tokens).await {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timed out".to_string()),
     }
 }
 
@@ -1583,13 +1806,15 @@ mod tests {
             "risks": ["Leverage is elevated.", "Margin execution matters."],
             "watch": "Watch {{net_debt_ebitda}} and {{margin}}."
         }"#;
-        let n = assemble(raw, &facts()).expect("some slots should validate");
+        let (n, rejects) = assemble(raw, &facts());
+        let n = n.expect("some slots should validate");
         // Unknown placeholder kills only the thesis slot.
         assert!(n.thesis.contains("Bank Central Asia"));
         assert!(n.valuation.contains("IDR 11,200"));
         assert_eq!(n.bull.len(), 3);
         assert_eq!(n.catalysts, vec!["Recent quarterly results."]);
         assert!(n.is_ai());
+        assert!(rejects.iter().any(|r| r.starts_with("thesis")));
     }
 
     #[test]
@@ -1604,12 +1829,130 @@ mod tests {
             "risks": ["Leverage is elevated.", "Margins can compress."],
             "watch": "Watch the next filing."
         }"#;
-        let n = assemble(raw, &facts()).expect("valid slots remain");
+        let (n, rejects) = assemble(raw, &facts());
+        let n = n.expect("valid slots remain");
         assert!(!n.thesis.contains("9500"));
         assert!(n.valuation.contains("IDR 11,200"));
         // The whole bull list is rejected because only one item survives.
         assert_eq!(n.bull.len(), 3);
         assert!(n.bull[0].contains("Revenue growth"));
+        assert!(rejects.iter().any(|r| r.contains("digit")));
+    }
+
+    #[test]
+    fn slot_reasons_name_the_specific_failure() {
+        let v = values();
+        let digit = slot_reason("P/E of 12 looks cheap.", 200, &v).unwrap();
+        assert!(digit.contains("digit '1'"), "{digit}");
+        let unknown = slot_reason("Base is {{nope}}.", 200, &v).unwrap();
+        assert!(
+            unknown.contains("{{nope}}") || unknown.contains("nope"),
+            "{unknown}"
+        );
+        let brace = slot_reason("Unclosed {{base", 200, &v).unwrap();
+        assert!(brace.contains("brace"), "{brace}");
+        assert!(slot_reason("Base is {{base}}.", 200, &v).is_none());
+    }
+
+    fn reply(json: &str) -> std::result::Result<String, anyhow::Error> {
+        Ok(json.to_string())
+    }
+
+    fn good_reply() -> &'static str {
+        r#"{"thesis":"The market may underprice resilience at {{pe}} against {{base}}.","valuation":"Base {{base}} against {{price}}.","bull":["Growth {{growth}}.","ROE {{roe}}."],"bear":["Leverage {{ev_ebitda}}.","Margin {{margin}}."],"peers":"P/E {{pe}} versus {{peer_pe}}.","catalysts":[],"risks":["Leverage is elevated.","Margin execution matters."],"watch":"Watch {{ev_ebitda}} and {{margin}}."}"#
+    }
+
+    #[tokio::test]
+    async fn resolve_retries_once_and_accepts_the_fixed_reply() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let c = calls.clone();
+        let n = resolve_model(&Settings::default(), &facts(), move |_s, user, _tokens| {
+            let c = c.clone();
+            async move {
+                c.lock().unwrap().push(user);
+                std::result::Result::<
+                    std::result::Result<String, anyhow::Error>,
+                    tokio::time::error::Elapsed,
+                >::Ok(if c.lock().unwrap().len() == 1 {
+                    reply("{\"thesis\":\"Price of 9500 is cheap.\"}")
+                } else {
+                    reply(good_reply())
+                })
+            }
+        })
+        .await;
+        assert_eq!(calls.lock().unwrap().len(), 2, "exactly one retry");
+        let retry = &calls.lock().unwrap()[1];
+        assert!(retry.contains("CORRECTION"), "reasons are fed back");
+        assert!(retry.contains("digit"), "the digit rejection is quoted");
+        assert_eq!(n.source, "ai");
+        assert!(n.thesis.contains("18.2x") && n.thesis.contains("IDR 11,200"));
+    }
+
+    #[tokio::test]
+    async fn resolve_caps_at_one_retry_then_falls_back() {
+        let count = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let c = count.clone();
+        let n = resolve_model(&Settings::default(), &facts(), move |_s, _user, _tokens| {
+            let c = c.clone();
+            async move {
+                *c.lock().unwrap() += 1;
+                std::result::Result::<
+                    std::result::Result<String, anyhow::Error>,
+                    tokio::time::error::Elapsed,
+                >::Ok(reply("{\"thesis\":\"Price of 9500 is cheap.\"}"))
+            }
+        })
+        .await;
+        assert_eq!(
+            *count.lock().unwrap(),
+            2,
+            "first call plus one retry, no loop"
+        );
+        assert_eq!(n.source, "deterministic");
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_the_retry_when_the_first_reply_is_valid() {
+        let count = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let c = count.clone();
+        let n = resolve_model(&Settings::default(), &facts(), move |_s, _user, _tokens| {
+            let c = c.clone();
+            async move {
+                *c.lock().unwrap() += 1;
+                std::result::Result::<
+                    std::result::Result<String, anyhow::Error>,
+                    tokio::time::error::Elapsed,
+                >::Ok(reply(good_reply()))
+            }
+        })
+        .await;
+        assert_eq!(*count.lock().unwrap(), 1);
+        assert!(n.is_ai());
+    }
+
+    #[tokio::test]
+    async fn deterministic_fallback_is_cached_for_the_ttl() {
+        let dir = std::env::temp_dir().join(format!("idx-narrative-cache-{}", std::process::id()));
+        let path = dir.join("fallback.json");
+        let mut n = deterministic(&facts());
+        n.cache_key = "k".into();
+        write_cache(&path, &n).await;
+        let cached = read_cache(&path).await.expect("fresh fallback is cached");
+        assert_eq!(cached.source, "deterministic");
+        // Backdate the file past the TTL: a stale fallback must not be reused.
+        let old = std::time::SystemTime::now() - FALLBACK_TTL - Duration::from_secs(60);
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(old).unwrap();
+        assert!(
+            read_cache(&path).await.is_none(),
+            "expired fallback is retried"
+        );
+        // An AI narrative is kept regardless of age.
+        n.source = "ai".into();
+        write_cache(&path, &n).await;
+        assert!(read_cache(&path).await.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

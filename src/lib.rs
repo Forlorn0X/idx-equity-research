@@ -14,6 +14,7 @@ pub mod esg;
 pub mod excel;
 pub mod http_retry;
 pub mod idx;
+pub mod jobs;
 pub mod llm;
 pub mod models;
 pub mod narrative;

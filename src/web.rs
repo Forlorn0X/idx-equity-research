@@ -21,6 +21,8 @@ use std::sync::{Arc, PoisonError};
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0a0b0d"/><rect x="1" y="1" width="62" height="62" rx="13" fill="none" stroke="#25282e" stroke-width="1.5"/><g fill="#eceef0"><circle cx="15.5" cy="15.5" r="1.8"/><circle cx="26.5" cy="15.5" r="1.8"/><circle cx="37.5" cy="15.5" r="2.8"/><circle cx="48.5" cy="15.5" r="5.3"/><circle cx="15.5" cy="26.5" r="1.8"/><circle cx="26.5" cy="26.5" r="2.3"/><circle cx="37.5" cy="26.5" r="4.1"/><circle cx="48.5" cy="26.5" r="5.0"/><circle cx="15.5" cy="37.5" r="3.3"/><circle cx="26.5" cy="37.5" r="4.1"/><circle cx="37.5" cy="37.5" r="4.9"/><circle cx="48.5" cy="37.5" r="2.4"/><circle cx="15.5" cy="48.5" r="5.1"/><circle cx="26.5" cy="48.5" r="5.1"/><circle cx="37.5" cy="48.5" r="2.2"/><circle cx="48.5" cy="48.5" r="2.2"/></g></svg>"##;
 
 const CSS: &str = include_str!("../assets/style.css");
+const NAV_JS: &str = include_str!("../assets/nav.js");
+const HALFTONE_JS: &str = include_str!("../assets/halftone.js");
 const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/plex-sans-var.woff2");
 const FONT_MONO_400: &[u8] = include_bytes!("../assets/fonts/plex-mono-400.woff2");
 const FONT_MONO_500: &[u8] = include_bytes!("../assets/fonts/plex-mono-500.woff2");
@@ -42,11 +44,10 @@ pub struct Job {
     pub updated: std::time::Instant,
 }
 
-fn new_job(state: &AppState) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let id = format!("{}-{}", chrono::Utc::now().timestamp_millis(), n);
+/// Create a persistent job row (SQLite is the source of truth) and mirror it
+/// into the in-memory map so in-process polling stays fast.
+fn new_job_with(state: &AppState, kind: &str, ticker: &str, href: &str) -> String {
+    let id = crate::jobs::create(&state.db, kind, ticker, href);
     if let Ok(mut map) = state.jobs.lock() {
         map.retain(|_, j| j.updated.elapsed() < std::time::Duration::from_secs(600));
         map.insert(
@@ -65,6 +66,7 @@ fn new_job(state: &AppState) -> String {
 }
 
 fn job_set(state: &AppState, id: &str, stage: &str, pct: u8) {
+    crate::jobs::set(&state.db, id, stage, pct);
     if let Ok(mut map) = state.jobs.lock() {
         if let Some(j) = map.get_mut(id) {
             j.stage = stage.to_string();
@@ -95,6 +97,7 @@ fn analysis_error(context: &str, err: impl std::fmt::Display) -> Response {
 }
 
 fn job_set_note(state: &AppState, id: &str, note: &str) {
+    crate::jobs::set_note(&state.db, id, note);
     if let Ok(mut map) = state.jobs.lock() {
         if let Some(j) = map.get_mut(id) {
             j.note = Some(note.to_string());
@@ -104,6 +107,7 @@ fn job_set_note(state: &AppState, id: &str, note: &str) {
 }
 
 fn job_finish(state: &AppState, id: &str, error: Option<String>) {
+    crate::jobs::finish(&state.db, id, error.clone());
     if let Ok(mut map) = state.jobs.lock() {
         if let Some(j) = map.get_mut(id) {
             j.done = true;
@@ -205,6 +209,25 @@ pub struct Q {
     pub growth: Option<f64>,
     pub wacc: Option<f64>,
     pub terminal: Option<f64>,
+}
+
+// Task-local flag set by [`partial_nav`] for the duration of a request that
+// asked for just the `#main-content` fragment (see `assets/nav.js`).
+tokio::task_local! {
+    static PARTIAL: bool;
+}
+
+fn is_partial_nav() -> bool {
+    PARTIAL.try_with(|p| *p).unwrap_or(false)
+}
+
+async fn partial_nav(req: Request, next: Next) -> Response {
+    let wants_fragment = req.headers().get("x-partial").is_some_and(|v| v == "1");
+    if wants_fragment {
+        PARTIAL.scope(true, next.run(req)).await
+    } else {
+        next.run(req).await
+    }
 }
 
 fn lang_of(q: &Q) -> Lang {
@@ -524,6 +547,11 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
         Lang::Id => "Lewati ke konten utama",
         _ => "Skip to main content",
     };
+    // A partial-navigation request only needs the #main-content fragment; the
+    // shell (topbar, scripts, canvas) is already in the document.
+    if is_partial_nav() {
+        return format!("<meta name=\"idx-nav-title\" content=\"{h1text}\">\n{body}");
+    }
     format!(
         r##"<!DOCTYPE html>
 <html lang="{lang_attr}">
@@ -531,6 +559,20 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
 <title>IDX Research | {h1text}</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>{CSS}</style>
+<style>
+.job-indicator{{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 10px;border:1px solid var(--border);border-radius:var(--radius-ctrl);background:var(--surface);color:var(--ink);font:500 11px/1 var(--font-mono,monospace);cursor:default;max-width:260px;overflow:hidden;white-space:nowrap}}
+.job-indicator[hidden]{{display:none}}
+.job-indicator[data-href]{{cursor:pointer}}
+.job-indicator[data-href]:hover{{border-color:var(--border-strong);background:var(--surface-elevated)}}
+.job-indicator-dot{{width:7px;height:7px;border-radius:50%;background:var(--ice);flex:none}}
+.job-indicator[data-state="running"] .job-indicator-dot{{animation:job-pulse 1.1s ease-in-out infinite}}
+.job-indicator[data-state="done"] .job-indicator-dot{{background:var(--up)}}
+.job-indicator[data-state="error"] .job-indicator-dot{{background:var(--down)}}
+.job-indicator-label{{overflow:hidden;text-overflow:ellipsis;color:var(--ink-muted)}}
+.job-indicator-pct{{color:var(--ink);font-variant-numeric:tabular-nums;flex:none}}
+@keyframes job-pulse{{0%,100%{{opacity:1;transform:scale(1)}}50%{{opacity:.35;transform:scale(.75)}}}}
+@media (max-width:720px){{.job-indicator{{max-width:120px}}}}
+</style>
 <script>(function(){{var d=document.documentElement;d.dataset.theme=(localStorage.getItem('idx-theme')==='light')?'light':'dark';d.dataset.fx=(localStorage.getItem('idx-fx')==='off')?'off':'on';var f=localStorage.getItem('idx-font');if(f==='lg'||f==='xl')d.dataset.font=f;var force=location.search.indexOf('intro=1')!==-1;var nav=performance.getEntriesByType&&performance.getEntriesByType('navigation')[0];var isReload=nav&&nav.type==='reload';var seen=false;try{{seen=sessionStorage.getItem('idx-intro-seen')==='1';}}catch(e){{}}if(force||isReload||!seen){{d.classList.add('intro-active');}}}})();</script></head>
 <body>
 <div id="idxIntroOverlay" class="intro-overlay" role="presentation" aria-hidden="true">
@@ -570,13 +612,18 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
         <div id="topbarAcMenu" class="ac-menu" role="listbox" aria-label="Search results"></div>
       </form>
       <nav class="topnav" aria-label="Primary navigation">
-        <a class="topnav-link{act_stock}" href="/stock/BBCA?market=IDX&amp;lang={lang_s}" aria-current="{aria_stock}">Workspace</a>
-        <a class="topnav-link{act_market}" href="/?lang={lang_s}" aria-current="{aria_market}">Market</a>
-        <a class="topnav-link{act_comps}" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}" aria-current="{aria_comps}">Comps</a>
-        <a class="topnav-link{act_settings}" href="/settings?lang={lang_s}" aria-current="{aria_settings}">Settings</a>
+        <a class="topnav-link{act_stock}" href="/stock/BBCA?market=IDX&amp;lang={lang_s}" aria-current="{aria_stock}" data-nav-active data-nav="partial">Workspace</a>
+        <a class="topnav-link{act_market}" href="/?lang={lang_s}" aria-current="{aria_market}" data-nav-active data-nav="partial">Market</a>
+        <a class="topnav-link{act_comps}" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}" aria-current="{aria_comps}" data-nav-active data-nav="partial">Comps</a>
+        <a class="topnav-link{act_settings}" href="/settings?lang={lang_s}" aria-current="{aria_settings}" data-nav-active data-nav="partial">Settings</a>
       </nav>
     </div>
     <div class="topbar-right">
+      <div id="jobIndicator" class="job-indicator" data-state="idle" role="status" aria-live="polite" hidden>
+        <span class="job-indicator-dot" aria-hidden="true"></span>
+        <span class="job-indicator-label" id="jobIndicatorLabel">Working…</span>
+        <span class="job-indicator-pct" id="jobIndicatorPct"></span>
+      </div>
       <div class="slash-group" role="group" aria-label="Language selector">
         <button type="button" class="slash-item lang-btn{lang_en_cls}" data-lang="en">EN</button>
         <span class="slash-sep">/</span>
@@ -607,14 +654,16 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       <div id="mobileAcMenu" class="ac-menu" role="listbox"></div>
     </form>
     <nav class="mobile-drawer-nav" aria-label="Mobile navigation">
-      <a class="btn btn-sm" href="/stock/BBCA?market=IDX&amp;lang={lang_s}">Workspace</a>
-      <a class="btn btn-sm" href="/?lang={lang_s}">Market</a>
-      <a class="btn btn-sm" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}">Comps</a>
-      <a class="btn btn-sm" href="/settings?lang={lang_s}">Settings</a>
+      <a class="btn btn-sm" href="/stock/BBCA?market=IDX&amp;lang={lang_s}" data-nav="partial">Workspace</a>
+      <a class="btn btn-sm" href="/?lang={lang_s}" data-nav="partial">Market</a>
+      <a class="btn btn-sm" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}" data-nav="partial">Comps</a>
+      <a class="btn btn-sm" href="/settings?lang={lang_s}" data-nav="partial">Settings</a>
     </nav>
   </div>
 </header>
 <main id="main-content" class="content">{body}</main>
+<script src="/nav.js" defer></script>
+<script src="/halftone.js" defer></script>
 <footer class="footer">
   <span>Research aid only, not investment advice. Data may be delayed; verify against primary filings.</span>
   <span>Sources: Yahoo Finance · SEC EDGAR · IDX (idx.co.id) · Local BYOK</span>
@@ -745,7 +794,45 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
   bindStockAutocomplete(document.getElementById('sq'),document.getElementById('topbarAcMenu'));
   bindStockAutocomplete(document.getElementById('sqm'),document.getElementById('mobileAcMenu'));
 
+  // ---------- Persistent Global Job Indicator (polls /jobs/active) ----------
+  (function(){{
+    var box=document.getElementById('jobIndicator');
+    if(!box)return;
+    var label=document.getElementById('jobIndicatorLabel');
+    var pctEl=document.getElementById('jobIndicatorPct');
+    var timer=null, lastCount=0, flashUntil=0;
+    function render(jobs){{
+      var running=jobs.filter(function(j){{ return j.status==='running'; }});
+      var list=running.length?running:jobs;
+      if(!list.length){{ box.hidden=true; box.dataset.state='idle'; lastCount=0; return; }}
+      var j=list[0];
+      box.hidden=false;
+      box.dataset.state=j.status==='running'?'running':(j.status==='failed'||j.status==='interrupted'?'error':'done');
+      box.title=(j.kind||'Job')+(j.ticker?' · '+j.ticker:'')+'\n'+(j.stage||'')+(j.error?'\n'+j.error:'');
+      if(label)label.textContent=(list.length>1?(list.length+' jobs · '):'')+(j.ticker?j.ticker+' · ':'')+(j.stage||j.status);
+      if(pctEl)pctEl.textContent=j.status==='running'?(j.pct+'%'):(j.status==='done'?'✓':'!');
+      if(j.href)box.dataset.href=j.href; else delete box.dataset.href;
+      lastCount=list.length;
+    }}
+    function poll(){{
+      fetch('/jobs/active',{{headers:{{'Accept':'application/json'}}}}).then(function(r){{ return r.ok?r.json():null; }}).then(function(d){{
+        if(d&&Array.isArray(d.jobs))render(d.jobs);
+        var any=(d&&Array.isArray(d.jobs))?d.jobs.some(function(j){{ return j.status==='running'; }}):false;
+        clearTimeout(timer);
+        timer=setTimeout(poll, any?1200:4000);
+      }}).catch(function(){{ clearTimeout(timer); timer=setTimeout(poll,6000); }});
+    }}
+    box.addEventListener('click',function(){{
+      if(box.dataset.href) location.href=box.dataset.href;
+    }});
+    document.addEventListener('visibilitychange',function(){{
+      if(!document.hidden){{ clearTimeout(timer); poll(); }}
+    }});
+    poll();
+  }})();
+
   // ---------- Interactive Chart Hover Crosshair (Date + Price HUD) ----------
+  function bindChartHover(){{
   document.querySelectorAll('.chart-stage[data-chart]').forEach(function(stage){{
     var data;
     try{{ data=JSON.parse(stage.dataset.chart); }}catch(e){{ return; }}
@@ -821,8 +908,10 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       if(ohlcEl&&origOhlc)ohlcEl.innerHTML=origOhlc;
     }});
   }});
+  }}
 
   // ---------- Custom Filing Upload Slots Status + Instant Local Preview ----------
+  function bindFileSlots(){{
   var eyeSvg='<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>';
   document.querySelectorAll('.file-slot-native').forEach(function(inp){{
     inp.addEventListener('change',function(){{
@@ -857,6 +946,7 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       }}
     }});
   }});
+  }}
 
   // ---------- In-App Monochrome PDF Viewer Modal ----------
   var pdfModal=document.getElementById('pdfModal');
@@ -1679,276 +1769,9 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
     }}
   }})();
 
-  // ---------- Interactive Full-Screen Halftone Glowing-Dots 3D Wave Canvas ----------
-  (function(){{
-    var canvas=document.getElementById('halftoneBg');
-    if(!canvas||!canvas.getContext)return;
-    var ctx=canvas.getContext('2d',{{alpha:false}});
-    if(!ctx)return;
-    var fxBtn=document.getElementById('fxBtn');
-    var fxOn=localStorage.getItem('idx-fx')!=='off';
-    document.documentElement.dataset.fx=fxOn?'on':'off';
-    if(fxBtn)fxBtn.classList.toggle('is-active',fxOn);
-
-    var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    var W=0, H=0, DPR=1, COLS=112, ROWS=72, N=0;
-    var twFreq, twPhase, twAmp, projX, projY;
-    var ptr={{ x:-9999, y:-9999, tx:-9999, ty:-9999, active:false, speed:0 }};
-    var ripples=[];
-    var rafId=0, t=0;
-
-    // Pre-rendered crisp circular halftone dot + soft radial glow sprites (GPU-fast)
-    function makeSprite(size,rgb,soft){{
-      var c=document.createElement('canvas');
-      c.width=size; c.height=size;
-      var g=c.getContext('2d');
-      var half=size*0.5;
-      var gr=g.createRadialGradient(half,half,0,half,half,half);
-      if(soft){{
-        gr.addColorStop(0,'rgba('+rgb+',0.62)');
-        gr.addColorStop(0.35,'rgba('+rgb+',0.24)');
-        gr.addColorStop(1,'rgba('+rgb+',0)');
-      }} else {{
-        gr.addColorStop(0,'rgba('+rgb+',1)');
-        gr.addColorStop(0.72,'rgba('+rgb+',0.96)');
-        gr.addColorStop(1,'rgba('+rgb+',0)');
-      }}
-      g.fillStyle=gr;
-      g.fillRect(0,0,size,size);
-      return c;
-    }}
-    var dotDark=makeSprite(24,'255,255,255',false);
-    var glowDark=makeSprite(48,'255,255,255',true);
-    var dotLight=makeSprite(24,'20,23,28',false);
-    var glowLight=makeSprite(48,'20,23,28',true);
-
-    function rebuildGrid(){{
-      DPR=Math.min(window.devicePixelRatio||1,2);
-      W=window.innerWidth;
-      H=window.innerHeight;
-      canvas.width=Math.max(1,Math.floor(W*DPR));
-      canvas.height=Math.max(1,Math.floor(H*DPR));
-      ctx.setTransform(DPR,0,0,DPR,0,0);
-      // Scale dot density smoothly with viewport size (~8,000+ crisp dots on desktop, full edge-to-edge)
-      COLS=W<720?68:Math.min(132,Math.max(106,Math.round(W/12.8)));
-      ROWS=W<720?48:Math.min(88,Math.max(70,Math.round(H/12.2)));
-      N=COLS*ROWS;
-      twFreq=new Float32Array(N);
-      twPhase=new Float32Array(N);
-      twAmp=new Float32Array(N);
-      projX=new Float32Array(N);
-      projY=new Float32Array(N);
-      for(var i=0;i<N;i++){{
-        var h1=Math.sin(i*12.9898+78.233)*43758.5453;
-        var r1=h1-Math.floor(h1);
-        var h2=Math.sin(i*39.3468+11.135)*24634.6345;
-        var r2=h2-Math.floor(h2);
-        var h3=Math.sin(i*91.113+27.719)*15731.743;
-        var r3=h3-Math.floor(h3);
-        twFreq[i]=0.75+r1*2.6;
-        twPhase[i]=r2*6.28318;
-        twAmp[i]=r3>0.82?1.0:(r3>0.58?0.48:0.12);
-      }}
-    }}
-
-    window.addEventListener('resize',rebuildGrid,{{passive:true}});
-    window.addEventListener('pointermove',function(e){{
-      var dx=ptr.active?(e.clientX-ptr.tx):0;
-      var dy=ptr.active?(e.clientY-ptr.ty):0;
-      ptr.speed=Math.min(54,ptr.speed*0.65+Math.hypot(dx,dy)*0.55);
-      ptr.tx=e.clientX;
-      ptr.ty=e.clientY;
-      if(!ptr.active){{ ptr.x=e.clientX; ptr.y=e.clientY; ptr.active=true; }}
-    }},{{passive:true}});
-    window.addEventListener('pointerdown',function(e){{
-      if(!fxOn)return;
-      ripples.push({{ x:e.clientX, y:e.clientY, r:14, maxR:Math.max(W,H)*0.40, life:1.0 }});
-      if(ripples.length>4)ripples.shift();
-    }},{{passive:true}});
-    window.addEventListener('pointerleave',function(){{ ptr.active=false; }});
-
-    function renderFrame(ts){{
-      if(!fxOn){{ rafId=0; return; }}
-      if(!reduced)t=ts*0.00058;
-      var isLight=document.documentElement.dataset.theme==='light';
-      ctx.globalAlpha=1;
-      ctx.fillStyle=isLight?'#e9ecef':'#030405';
-      ctx.fillRect(0,0,W,H);
-
-      if(ptr.active){{
-        ptr.x+=(ptr.tx-ptr.x)*0.17;
-        ptr.y+=(ptr.ty-ptr.y)*0.17;
-        ptr.speed*=0.90;
-      }} else {{
-        ptr.speed*=0.85;
-      }}
-      for(var ri=ripples.length-1;ri>=0;ri--){{
-        var rp=ripples[ri];
-        rp.r+=7.0;
-        rp.life=1.0-rp.r/rp.maxR;
-        if(rp.life<=0)ripples.splice(ri,1);
-      }}
-
-      var rgb=isLight?'20,23,28':'255,255,255';
-      var dotImg=isLight?dotLight:dotDark;
-      var glowImg=isLight?glowLight:glowDark;
-      var nearNodes=[];
-      var interactR=Math.min(245,Math.max(165,W*0.165))+ptr.speed*1.7;
-      var interactR2=interactR*interactR;
-
-      // Subtle ambient cursor illumination across the halftone field
-      if(ptr.active){{
-        var cg=ctx.createRadialGradient(ptr.x,ptr.y,0,ptr.x,ptr.y,interactR*1.18);
-        cg.addColorStop(0,isLight?'rgba(18,22,28,0.085)':'rgba(255,255,255,0.095)');
-        cg.addColorStop(0.5,isLight?'rgba(18,22,28,0.03)':'rgba(255,255,255,0.03)');
-        cg.addColorStop(1,'rgba(0,0,0,0)');
-        ctx.fillStyle=cg;
-        ctx.beginPath();
-        ctx.arc(ptr.x,ptr.y,interactR*1.18,0,6.28318);
-        ctx.fill();
-      }}
-
-      // Full-bleed undulating 3D perspective halftone dot sheet covering 100% of the screen
-      var padX=W*0.14;
-      var padY=H*0.16;
-      var spanX=W+padX*2;
-      var spanY=H+padY*2;
-      var idx=0;
-
-      for(var r=0;r<ROWS;r++){{
-        var vn=r/(ROWS-1); // 0=top horizon, 1=bottom foreground
-        var persp=0.72+vn*0.56; // subtle perspective expansion toward foreground
-        var baseY=-padY+vn*spanY;
-        for(var c=0;c<COLS;c++,idx++){{
-          var un=c/(COLS-1); // 0..1 across full width
-          var uCentered=(un-0.5)*2.0;
-
-          // Multi-octave organic data-terrain waves sweeping across the full viewport
-          var w1=Math.sin(un*7.2+vn*4.2+t*1.15)*0.42;
-          var w2=Math.cos(un*11.4-vn*6.8-t*0.82)*0.26;
-          var w3=Math.sin((un*5.4-vn*7.6)+t*0.62)*0.22;
-          var w4=Math.cos((un*3.1+vn*5.2)*1.7-t*0.48)*0.18;
-          var elev=w1+w2+w3+w4; // approx -1.08 .. +1.08
-
-          // Perspective-folded screen projection: crests bunch densely like halftone fabric
-          var sx=W*0.5+uCentered*(spanX*0.5)*persp+w2*18.0*persp;
-          var sy=baseY-elev*(H*0.072)*persp;
-
-          if(sx<-20||sx>W+20||sy<-20||sy>H+20)continue;
-
-          // Organic halftone luminance: ridge crests glow vividly, deep troughs dim to near-black
-          var crest=Math.max(0,Math.min(1,0.42+elev*0.46));
-          var crestCurve=crest*crest;
-
-          // Randomly glowing data dots pulsing across the full screen
-          var tw=Math.sin(t*twFreq[idx]*2.7+twPhase[idx]);
-          var spark=(tw>0.76)?Math.pow((tw-0.76)/0.24,2)*twAmp[idx]:0;
-
-          // Real-time cursor interaction: magnetic displacement + crest lift + luminous glow
-          var curBoost=0;
-          if(ptr.active){{
-            var dx=sx-ptr.x;
-            var dy=sy-ptr.y;
-            var d2=dx*dx+dy*dy;
-            if(d2<interactR2){{
-              var d=Math.sqrt(d2)+0.001;
-              var q=1.0-d/interactR;
-              var q2=q*q;
-              var push=(22+ptr.speed*0.95)*q2;
-              var lift=Math.sin(q*3.14159)*16*q;
-              sx+=(dx/d)*push;
-              sy+=(dy/d)*push-lift;
-              curBoost=q2;
-              if(curBoost>0.34&&nearNodes.length<30){{ nearNodes.push(idx); }}
-            }}
-          }}
-
-          // Click shockwave ripples
-          var ripBoost=0;
-          for(var k=0;k<ripples.length;k++){{
-            var rp2=ripples[k];
-            var rdx=sx-rp2.x, rdy=sy-rp2.y;
-            var rd=Math.sqrt(rdx*rdx+rdy*rdy)+0.001;
-            var band=Math.abs(rd-rp2.r);
-            if(band<50){{
-              var rb=(1.0-band/50)*rp2.life;
-              sy-=rb*18;
-              sx+=(rdx/rd)*rb*10;
-              if(rb>ripBoost)ripBoost=rb;
-            }}
-          }}
-
-          var depthAlpha=0.58+vn*0.42;
-          var alpha=(0.10+crestCurve*0.66)*depthAlpha+spark*0.78+curBoost*0.86+ripBoost*0.68;
-          if(alpha<0.05)continue;
-          if(alpha>1.0)alpha=1.0;
-
-          var rad=(0.70+vn*0.58+crestCurve*0.88)+spark*1.20+curBoost*1.85+ripBoost*1.25;
-          projX[idx]=sx;
-          projY[idx]=sy;
-
-          // Soft glowing white halo for random sparkling dots & cursor-activated dots
-          var glow=spark+curBoost*0.95+ripBoost*0.85;
-          if(glow>0.30){{
-            var gr=rad*3.4;
-            ctx.globalAlpha=Math.min(0.65,glow*0.58);
-            ctx.drawImage(glowImg,sx-gr,sy-gr,gr*2,gr*2);
-          }}
-
-          ctx.globalAlpha=alpha;
-          ctx.drawImage(dotImg,sx-rad,sy-rad,rad*2,rad*2);
-        }}
-      }}
-
-      // Ultra-fine geometric telemetry filaments linking cursor-excited nodes
-      if(nearNodes.length>2){{
-        ctx.globalAlpha=1;
-        ctx.lineWidth=0.7;
-        for(var a=0;a<nearNodes.length;a++){{
-          var ia=nearNodes[a], ax=projX[ia], ay=projY[ia];
-          for(var b=a+1;b<nearNodes.length;b++){{
-            var ib=nearNodes[b], bx=projX[ib], by=projY[ib];
-            var ld=Math.hypot(ax-bx,ay-by);
-            if(ld>10&&ld<78){{
-              var la=(1.0-ld/78)*0.26;
-              ctx.strokeStyle='rgba('+rgb+','+la.toFixed(3)+')';
-              ctx.beginPath();
-              ctx.moveTo(ax,ay);
-              ctx.lineTo(bx,by);
-              ctx.stroke();
-            }}
-          }}
-        }}
-      }}
-      ctx.globalAlpha=1;
-
-      if(!reduced&&fxOn&&!document.hidden){{
-        rafId=requestAnimationFrame(renderFrame);
-      }} else {{
-        rafId=0;
-      }}
-    }}
-
-    function startLoop(){{
-      if(!fxOn||rafId)return;
-      rafId=requestAnimationFrame(renderFrame);
-    }}
-    document.addEventListener('visibilitychange',function(){{
-      if(!document.hidden&&fxOn)startLoop();
-    }});
-    if(fxBtn)fxBtn.addEventListener('click',function(){{
-      fxOn=!fxOn;
-      localStorage.setItem('idx-fx',fxOn?'on':'off');
-      document.documentElement.dataset.fx=fxOn?'on':'off';
-      fxBtn.classList.toggle('is-active',fxOn);
-      if(fxOn){{ rebuildGrid(); startLoop(); }}
-      else if(rafId){{ cancelAnimationFrame(rafId); rafId=0; }}
-    }});
-    rebuildGrid();
-    if(fxOn)startLoop();
-  }})();
 
   // ---------- Customizable Watchlist (Search to Add + Hover to Remove) ----------
+  function bindWatchlist(){{
   (function(){{
     var wlInp=document.getElementById('wlSearchInput');
     var wlMenu=document.getElementById('wlAcMenu');
@@ -2045,8 +1868,10 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       }}).catch(function(){{}});
     }});
   }})();
+  }}
 
   // ---------- Customizable Workspace Boxes Engine (Drag, Swap, Presets, Add/Hide · SQLite + localStorage) ----------
+  function bindWorkspace(){{
   (function(){{
     var KEY='idx-hidden-widgets';
     var LAYOUT_KEY='idx-workspace-layout';
@@ -2580,8 +2405,10 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       window.dispatchEvent(new CustomEvent('idx-widgets-synced',{{detail:Array.from(hidden)}}));
     }}).catch(function(){{}});
   }})();
+  }}
 
   // ---------- Live Streaming SSE Filing Q&A (Pre-Analyzed Brief + FTS5) ----------
+  function bindQa(){{
   (function(){{
     var panel=document.getElementById('ai-assistant');
     var form=document.getElementById('qaAjaxForm');
@@ -2777,8 +2604,10 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       }});
     }});
   }})();
+  }}
 
   // ---------- Live Interactive Valuation / DCF Sandbox ----------
+  function bindDcf(){{
   (function(){{
     var box=document.getElementById('dcfSandbox');
     if(!box||!box.dataset.dcf)return;
@@ -2886,8 +2715,10 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
     }});
     recalc();
   }})();
+  }}
 
   // ---------- Personal Thesis Notes & Target Buy Price (SQLite-Persisted) ----------
+  function bindThesisNotes(){{
   (function(){{
     var form=document.getElementById('thesisNotesForm');
     if(!form)return;
@@ -2922,6 +2753,20 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       }}).catch(function(){{ if(stEl)stEl.textContent='Save failed'; }});
     }});
   }})();
+  }}
+
+  // Re-run content binders after a partial navigation swaps #main-content.
+  function bindContent(){{
+    try {{ bindChartHover(); }} catch(e) {{}}
+    try {{ bindFileSlots(); }} catch(e) {{}}
+    try {{ bindWatchlist(); }} catch(e) {{}}
+    try {{ bindWorkspace(); }} catch(e) {{}}
+    try {{ bindQa(); }} catch(e) {{}}
+    try {{ bindDcf(); }} catch(e) {{}}
+    try {{ bindThesisNotes(); }} catch(e) {{}}
+  }}
+  bindContent();
+  document.addEventListener('idx:navigated',bindContent);
 }})();
 </script>
 </body></html>"##,
@@ -9314,7 +9159,7 @@ async fn auto_download(
         lang_s
     );
     use anyhow::Context as _;
-    let job_id = new_job(&state);
+    let job_id = new_job_with(&state, "Auto-download", &ticker, &base);
     let state2 = state.clone();
     let job_id2 = job_id.clone();
     let settings = state2
@@ -11119,7 +10964,17 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
             saved_files.insert(name, path);
         }
     }
-    let job_id = new_job(&state);
+    let job_id = new_job_with(
+        &state,
+        "Filing analysis",
+        &ticker,
+        &format!(
+            "/stock/{}?market={}&lang={}",
+            ticker.to_uppercase(),
+            market.as_str(),
+            lang_s
+        ),
+    );
     let state2 = state.clone();
     let job_id2 = job_id.clone();
     let req = crate::analysis::AnalysisRequest {
@@ -11429,6 +11284,19 @@ async fn model_dl(
 }
 
 async fn job_status(State(state): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    if let Some(j) = crate::jobs::get(&state.db, &id) {
+        return axum::Json(serde_json::json!({
+            "stage": j.stage,
+            "pct": j.pct,
+            "done": j.is_finished(),
+            "error": j.error,
+            "note": j.note,
+            "status": j.status,
+        }))
+        .into_response();
+    }
+    // Fall back to the in-memory mirror for jobs created before persistence
+    // was wired up in this process (or if a DB write failed).
     let jobs = state.jobs.lock().unwrap_or_else(PoisonError::into_inner);
     match jobs.get(&id) {
         Some(j) => axum::Json(serde_json::json!({
@@ -11441,6 +11309,26 @@ async fn job_status(State(state): State<Arc<AppState>>, AxPath(id): AxPath<Strin
         .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Compact list backing the persistent topbar job indicator.
+async fn jobs_active(State(state): State<Arc<AppState>>) -> Response {
+    let jobs: Vec<serde_json::Value> = crate::jobs::active(&state.db)
+        .into_iter()
+        .map(|j| {
+            serde_json::json!({
+                "id": j.id,
+                "kind": j.kind,
+                "ticker": j.ticker,
+                "href": j.href,
+                "stage": j.stage,
+                "pct": j.pct,
+                "status": j.status,
+                "error": j.error,
+            })
+        })
+        .collect();
+    axum::Json(serde_json::json!({ "jobs": jobs })).into_response()
 }
 
 async fn api_search(Query(q): Query<Q>) -> impl IntoResponse {
@@ -12400,6 +12288,26 @@ async fn style_route() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css")], CSS)
 }
 
+async fn nav_js_route() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        NAV_JS,
+    )
+}
+
+async fn halftone_js_route() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        HALFTONE_JS,
+    )
+}
+
 async fn favicon_route() -> impl IntoResponse {
     (
         [
@@ -12464,6 +12372,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/report-pdf/{ticker}", get(report_pdf_dl))
         .route("/model/{ticker}", get(model_dl))
         .route("/job/{id}/status", get(job_status))
+        .route("/jobs/active", get(jobs_active))
         .route("/api/search", get(api_search))
         .route("/api/logo/{ticker}", get(api_logo))
         .route("/api/qa", post(api_qa))
@@ -12483,14 +12392,23 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/favicon.svg", get(favicon_route))
         .route("/style.css", get(style_route))
+        .route("/nav.js", get(nav_js_route))
+        .route("/halftone.js", get(halftone_js_route))
         .route("/fonts/{file}", get(font_route))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
+        .layer(middleware::from_fn(partial_nav))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
 /// Shared state for the router, without touching the network or the disk.
 pub fn state(db: Db, settings: Settings) -> Arc<AppState> {
+    // Jobs are rows in SQLite now: anything still "running" from a previous
+    // process is stale, and old finished rows can be pruned.
+    if let Err(e) = crate::jobs::mark_interrupted(&db) {
+        eprintln!("[web] mark interrupted jobs: {e}");
+    }
+    crate::jobs::prune(&db);
     Arc::new(AppState {
         db,
         settings: std::sync::RwLock::new(settings),

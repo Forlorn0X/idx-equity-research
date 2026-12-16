@@ -119,6 +119,10 @@ const WORKER_PROTOCOL: u32 = 1;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 const TIMEOUT_FETCH: Duration = Duration::from_secs(180);
 const TIMEOUT_EXTRACT: Duration = Duration::from_secs(60);
+/// PID-wait timeout for PDF rendering only: a cold PyInstaller onefile start plus
+/// a 30-page PyMuPDF Story render can approach a minute on slow machines. The
+/// extraction timeout above stays tight on purpose.
+const TIMEOUT_RENDER: Duration = Duration::from_secs(150);
 /// The host parses stdout only from this marker on; warnings go to stderr.
 const JSON_MARKER: &str = "IDXJSON:";
 
@@ -489,30 +493,61 @@ pub async fn extract_pdf_sections(pdf_path: &Path, kind: &str) -> Result<HashMap
 
 /// Render a clean multi-page institutional PDF dossier (financial / annual / esg)
 /// from a verified JSON payload via the Python PyMuPDF worker.
+///
+/// The worker writes `out_pdf` itself, so a killed worker could leave a
+/// truncated file at the cache path, which the caller would then treat as a
+/// finished PDF. The worker therefore writes into a unique partial path, and
+/// only a complete, well-formed PDF is renamed onto `out_pdf` atomically.
 pub async fn render_filing_pdf(payload: &serde_json::Value, out_pdf: &Path) -> Result<()> {
     if let Some(parent) = out_pdf.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
     let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let json_path = out_pdf.with_extension(format!("req_{stamp}.json"));
+    let partial = out_pdf.with_extension(format!("partial_{stamp}.pdf"));
     let json_bytes = serde_json::to_vec(payload)?;
     tokio::fs::write(&json_path, &json_bytes).await?;
 
     let args = vec![
         OsString::from("--render-pdf"),
         json_path.clone().into_os_string(),
-        out_pdf.as_os_str().to_os_string(),
+        partial.clone().into_os_string(),
     ];
-    let res = run_blocking(args, worker_timeout(TIMEOUT_EXTRACT)).await;
+    let res = run_blocking(args, worker_timeout(TIMEOUT_RENDER)).await;
     let _ = tokio::fs::remove_file(&json_path).await;
-    let _stdout = res?;
-    let bytes = tokio::fs::read(out_pdf)
+    // The worker stages `<partial>.raw.pdf` and `<partial>.part` and removes the
+    // raw file on success; clean any leftovers on every path. The names carry
+    // this call's stamp, so nothing unrelated is touched.
+    let raw_tmp = PathBuf::from(format!("{}.raw.pdf", partial.display()));
+    let final_tmp = PathBuf::from(format!("{}.part", partial.display()));
+    let _ = tokio::fs::remove_file(&raw_tmp).await;
+    let _ = tokio::fs::remove_file(&final_tmp).await;
+    if let Err(e) = res {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(e);
+    }
+    let bytes = tokio::fs::read(&partial)
         .await
         .context("reading rendered PDF")?;
-    if !bytes.starts_with(b"%PDF") {
-        anyhow::bail!("rendered file is not a valid PDF");
+    if !is_complete_pdf(&bytes) {
+        let _ = tokio::fs::remove_file(&partial).await;
+        anyhow::bail!("rendered file is not a complete PDF");
     }
+    tokio::fs::rename(&partial, out_pdf)
+        .await
+        .context("moving rendered PDF into place")?;
     Ok(())
+}
+
+/// A real PDF starts with `%PDF` and ends with the `%%EOF` trailer (possibly
+/// followed by whitespace). A truncated write fails one of the two checks.
+fn is_complete_pdf(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"%PDF") || bytes.len() < 64 {
+        return false;
+    }
+    let tail_start = bytes.len().saturating_sub(1024);
+    let tail = String::from_utf8_lossy(&bytes[tail_start..]);
+    tail.trim_end().ends_with("%%EOF")
 }
 
 fn getf(out: &WorkerOutput, key: &str) -> Option<f64> {
@@ -675,6 +710,19 @@ mod tests {
         assert_eq!(tail("abcdef", 3), "def");
         assert_eq!(tail("ab", 3), "ab");
         assert_eq!(tail("żółć", 2), "łć");
+    }
+
+    #[test]
+    fn only_a_complete_pdf_counts() {
+        let mut good = b"%PDF-1.7\n".to_vec();
+        good.extend(std::iter::repeat_n(b'x', 200));
+        good.extend_from_slice(b"\nstartxref\n0\n%%EOF\n");
+        assert!(is_complete_pdf(&good));
+        // A truncated write keeps the header but loses the trailer.
+        let truncated = &good[..good.len() - 12];
+        assert!(!is_complete_pdf(truncated));
+        assert!(!is_complete_pdf(b"not a pdf"));
+        assert!(!is_complete_pdf(b"%PDF-1.7 short"));
     }
 
     #[cfg(windows)]
