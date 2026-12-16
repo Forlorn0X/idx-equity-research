@@ -85,7 +85,36 @@ def test_worker_end_to_end():
         print("worker end-to-end ok:", {k: v["value"] for k, v in list(f.items())[:5]})
 
 
+def test_us_harvester_pymupdf_fallback():
+    """Regression: the PyMuPDF fallback must land the PDF at its final name.
+
+    DocumentWriter keeps the .part.pdf handle open; on Windows the final
+    os.replace then fails with WinError 32 and the old code swallowed it,
+    leaving only *.part.pdf files and zero downloaded financial statements.
+    """
+    import us_harvester as UH
+
+    html = (
+        "<html><body><h1>Test statements</h1>"
+        "<table><tr><td>Revenue</td><td>100</td></tr>"
+        "<tr><td>Net income</td><td>10</td></tr></table>"
+        "<p>" + ("Financial statement body text. " * 60) + "</p>"
+        "<p>" + ("More audited table text. " * 60) + "</p>"
+        "</body></html>"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, "TEST_financial_2025.pdf")
+        assert UH.html_to_pdf_pymupdf(html, __import__("pathlib").Path(out)) is True
+        assert os.path.exists(out), "fallback PDF missing at final path"
+        leftovers = [n for n in os.listdir(td) if n.endswith(".part.pdf")]
+        assert not leftovers, f"staging leftovers: {leftovers}"
+        ok, _, pages = UH.validate_pdf(__import__("pathlib").Path(out), min_bytes=8_000, min_pages=1)
+        assert ok and pages >= 1
+    print("us_harvester pymupdf fallback ok")
+
+
 if __name__ == "__main__":
     test_parse_number()
     test_worker_end_to_end()
+    test_us_harvester_pymupdf_fallback()
     print("ALL WORKER TESTS PASSED")

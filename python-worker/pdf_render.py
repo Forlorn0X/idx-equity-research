@@ -971,6 +971,10 @@ def render_pdf(payload: Dict[str, Any], out_path: str) -> int:
         writer.end_page()
         page_count += 1
     writer.close()
+    # Drop the writer reference: it keeps tmp_raw open on Windows, which made
+    # the cleanup os.remove below fail silently and left *.raw.pdf litter.
+    writer = None
+    story = None
 
     # Stamp crisp running header & footer with page X of Y
     doc = pymupdf.open(tmp_raw)
