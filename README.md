@@ -6,6 +6,16 @@ Download a release zip from GitHub Releases, unzip, run `idxresearch`, and your 
 
 > Research aid only — **not investment advice**. Market data may be delayed. Always verify figures against primary filings (IDX / SEC EDGAR).
 
+## Screenshots
+
+| Market overview | Stock workspace |
+|---|---|
+| ![Market overview](docs/screenshots/market-overview.png) | ![Stock workspace](docs/screenshots/stock-workspace.png) |
+
+| Comps dashboard |
+|---|
+| ![Comps dashboard](docs/screenshots/comps-dashboard.png) |
+
 ## What it does
 
 One analysis, three layers, then a model — in this enforced order:
@@ -17,6 +27,8 @@ One analysis, three layers, then a model — in this enforced order:
 5. **Stress-test & monitor** — red-flag engine (receivables vs sales, cash conversion, accounting/governance flags), peer benchmarking, and a quarterly KPI monitoring plan with explicit invalidation thresholds.
 
 Plus: multi-asset **comps dashboard** (P/E, EV/EBITDA, PBV, margins, growth), **per-stock related news** (click any ticker — Yahoo news + official IDX announcements, deduped and tagged), market overview (IHSG, movers), consensus-vs-actuals when available, and one-click **Markdown report + Excel model** downloads. Reports are available in **English, Bahasa Indonesia, or bilingual**.
+
+For US stocks, **Auto-download** saves official PDFs only — the SEC filing or the company's own published PDF, byte for byte. If no official PDF exists for a fiscal year, that file is left missing with a warning instead of an app-printed substitute.
 
 ## Quick start (end users)
 

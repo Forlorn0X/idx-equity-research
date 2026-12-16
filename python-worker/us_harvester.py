@@ -2,16 +2,19 @@
 """
 us_harvester.py — Real official company filing PDF harvester for US & Global ADR stocks.
 
-Downloads genuine official company documents (never synthetic 1-page stubs) into `outdir`:
+Downloads genuine official company documents (official PDF bytes only; the app
+never prints HTML to PDF and never titles an app-rendered file "Official") into `outdir`:
   1. <TICKER>_financial_<FY>.pdf (up to 5 years) + <TICKER>_financial.pdf
-     -> Official verbatim SEC EDGAR audited financial statements (Cover, Audit Info,
-        all Statements from FilingSummary.xml + key accounting Notes) printed cleanly
-        to PDF via headless Chromium/Edge (or PyMuPDF fallback).
+     -> Official PDF bytes for that fiscal year: SEC primary-document PDF, an
+        official PDF in the SEC submission index, the SEC Form ARS PDF for that
+        period, or the company IR 10-K/20-F PDF. The full official filing PDF is
+        shipped as-is (statement-page extraction is unreliable across filers).
+        If no official PDF exists for a FY, the file is left missing with a warning.
   2. <TICKER>_annual.pdf
      -> Priority 1: Official SEC EDGAR Form ARS (glossy Annual Report PDF).
-     -> Priority 2: Official Company Investor Relations Annual Report / 20-F / 10-K PDF.
-     -> Priority 3: Complete verbatim SEC EDGAR Form 10-K / 20-F / 40-F primary document
-        printed to PDF via headless Chromium/Edge.
+     -> Priority 2: Official SEC primary-document PDF (10-K / 20-F / 40-F filed as PDF).
+     -> Priority 3: Official Company Investor Relations Annual Report / 20-F / 10-K PDF.
+     -> HTML-only filers get annual=None plus a warning; HTML is never printed.
   3. <TICKER>_esg.pdf
      -> Official Company Sustainability / ESG / Environmental / Impact Report PDF
         discovered from official corporate ESG portals (curated + dynamic domain crawler),
@@ -26,6 +29,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -46,6 +50,11 @@ CURATED_ESG_PAGES: dict[str, list[str]] = {
     "TSM": [
         "https://esg.tsmc.com/en/resources/documents.html",
         "https://esg.tsmc.com/en/update/greenManufacturing/caseStudy/index.html",
+    ],
+    # Verified live: tesla.com/impact links the official Impact Report PDFs
+    # (e.g. https://tesla.com/ns_videos/2025-tesla-impact-report.pdf).
+    "TSLA": [
+        "https://www.tesla.com/impact",
     ],
     "NVDA": [
         "https://www.nvidia.com/en-us/sustainability/",
@@ -243,6 +252,96 @@ def pdf_front_text(path: Path, max_pages: int = 4) -> str:
         return ""
 
 
+def is_official_pdf_url(url: str) -> bool:
+    """True when the URL path itself names a PDF (query/fragment ignored)."""
+    try:
+        return urlparse(url).path.lower().endswith(".pdf")
+    except Exception:
+        return False
+
+
+def pdf_producer(path: Path) -> str:
+    try:
+        import pymupdf as fitz
+
+        doc = fitz.open(str(path))
+        prod = str(doc.metadata.get("producer") or "")
+        doc.close()
+        return prod
+    except Exception:
+        return ""
+
+
+def is_app_printed_producer(producer: str) -> bool:
+    """Chromium (Skia/PDF) and PyMuPDF/MuPDF stamps mark PDFs this app printed.
+
+    Official downloads must never carry those producers; an app-printed file
+    titled 'Official' was exactly the incident behind this rework.
+    """
+    p = (producer or "").lower()
+    return "skia" in p or "mupdf" in p
+
+
+def save_official_pdf_bytes(
+    content: bytes, out_pdf: Path, min_bytes: int, min_pages: int
+) -> tuple[bool, int]:
+    """Validate official PDF *bytes* and atomically place them at out_pdf.
+
+    Rejects non-PDFs, stubs, and app-printed producers (Skia/MuPDF).
+    """
+    if not content or content[:4] != b"%PDF" or len(content) < min_bytes:
+        return False, 0
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_pdf.with_suffix(".part.pdf")
+    try:
+        tmp.write_bytes(content)
+        ok, _, pages = validate_pdf(tmp, min_bytes=min_bytes, min_pages=min_pages)
+        if not ok:
+            tmp.unlink(missing_ok=True)
+            return False, pages
+        if is_app_printed_producer(pdf_producer(tmp)):
+            tmp.unlink(missing_ok=True)
+            return False, pages
+        os.replace(tmp, out_pdf)
+        return True, pages
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return False, 0
+
+
+def download_official_pdf(
+    get_fn, url: str, out_pdf: Path, min_bytes: int, min_pages: int, timeout: int = 90
+) -> tuple[bool, int]:
+    """GET url via get_fn(timeout=...) and save validated official PDF bytes."""
+    try:
+        r = get_fn(url, timeout=timeout)
+    except TypeError:
+        r = get_fn(url)
+    if getattr(r, "status_code", 0) != 200 or not getattr(r, "content", None):
+        return False, 0
+    return save_official_pdf_bytes(r.content, out_pdf, min_bytes, min_pages)
+
+
+def purge_stale_us_rows(store: "UsManifest", ticker: str) -> int:
+    """Drop pre-v3 cache rows for a ticker (printed/rebuilt or non-PDF sources).
+
+    v3 keys are ``sec_fin:v3:...``, ``us_ann:v3:...``, ``us_esg:v3:...`` and every
+    surviving row must point at a .pdf source URL. Returns rows deleted.
+    """
+    rows = store.db.execute(
+        "SELECT cache_key, source_url FROM us_docs WHERE ticker=?", (ticker,)
+    ).fetchall()
+    doomed = [
+        k for k, u in rows
+        if ":v3:" not in (k or "") or not is_official_pdf_url(u or "")
+    ]
+    for k in doomed:
+        store.db.execute("DELETE FROM us_docs WHERE cache_key=?", (k,))
+    if doomed:
+        store.db.commit()
+    return len(doomed)
+
+
 def html_to_pdf_chromium(html_str: str, out_pdf: Path, timeout_sec: int = 90) -> bool:
     """Render official SEC HTML verbatim to PDF using headless Edge/Chrome."""
     browser = find_chromium()
@@ -273,21 +372,28 @@ def html_to_pdf_chromium(html_str: str, out_pdf: Path, timeout_sec: int = 90) ->
             f"--print-to-pdf={part_pdf}",
             file_uri,
         ]
-        # Suppress console window flashes on Windows. Browser output goes to
-        # DEVNULL: when launched from the Rust host, stdout/stderr are pipes
-        # reserved for the worker's own JSON protocol.
+        # Suppress console window flashes on Windows. stdout must stay clean
+        # (Rust host JSON protocol), but stderr is captured so a failed render
+        # leaves a reason instead of failing silently.
         creationflags = 0x08000000 if os.name == "nt" else 0
         for headless_flag in ("--headless=new", "--headless"):
             cmd[1] = headless_flag
             try:
-                subprocess.run(
+                proc = subprocess.run(
                     cmd,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     timeout=timeout_sec,
                     creationflags=creationflags,
                 )
-            except Exception:
+                if proc.returncode != 0:
+                    tail = (proc.stderr or b"")[-400:].decode("utf-8", "replace")
+                    print(
+                        f"[sec-pdf] chromium failed rc={proc.returncode}: {tail}",
+                        file=sys.stderr,
+                    )
+            except Exception as exc:
+                print(f"[sec-pdf] chromium error: {exc}", file=sys.stderr)
                 continue
             if part_pdf.exists() and part_pdf.stat().st_size > 10_000:
                 ok, _, _ = validate_pdf(part_pdf, min_bytes=10_000, min_pages=1)
@@ -319,7 +425,8 @@ def html_to_pdf_pymupdf(html_str: str, out_pdf: Path, max_pages: int = 80) -> bo
         out_abs = out_pdf.resolve()
         out_abs.parent.mkdir(parents=True, exist_ok=True)
         tmp = out_abs.with_suffix(".part.pdf")
-        mediabox = pymupdf.paper_rect("a4")
+        # Landscape: SEC statement tables are wide; portrait clips them.
+        mediabox = pymupdf.paper_rect("a4-l")
         where = mediabox + (28, 32, -28, -32)
         story = pymupdf.Story(html=html_str)
         writer = pymupdf.DocumentWriter(str(tmp))
@@ -332,6 +439,17 @@ def html_to_pdf_pymupdf(html_str: str, out_pdf: Path, max_pages: int = 80) -> bo
             writer.end_page()
             n += 1
         writer.close()
+        if more:
+            # Story still had content left when the page cap hit: the output
+            # would be silently truncated, so fail instead of shipping it.
+            writer = None
+            story = None
+            tmp.unlink(missing_ok=True)
+            print(
+                f"[sec-pdf] pymupdf render truncated at {max_pages} pages",
+                file=sys.stderr,
+            )
+            return False
         # Drop the writer/story references before touching the file again:
         # DocumentWriter keeps the output file open, and on Windows the
         # validate/os.replace below then fails with WinError 32 (sharing
@@ -356,9 +474,96 @@ def html_to_pdf_pymupdf(html_str: str, out_pdf: Path, max_pages: int = 80) -> bo
 
 
 def render_html_to_pdf(html_str: str, out_pdf: Path, timeout_sec: int = 90) -> bool:
-    if html_to_pdf_chromium(html_str, out_pdf, timeout_sec=timeout_sec):
+    # Chromium only. The PyMuPDF Story fallback ignores @page landscape and
+    # page-break rules and clips wide SEC tables (see TSM FY2025 incident):
+    # a loud failure beats a corrupt PDF. html_to_pdf_pymupdf remains for
+    # small synthetic documents and tests.
+    return html_to_pdf_chromium(html_str, out_pdf, timeout_sec=timeout_sec)
+
+
+def render_sections_to_pdf(
+    section_htmls: list[str], banner_html: str, out_pdf: Path, timeout_sec: int = 45
+) -> bool:
+    """Render each SEC section with Chromium (landscape) and merge.
+
+    One giant combined HTML previously timed out in headless Chromium and
+    the silent fallback shipped a clipped portrait PDF. Per-section jobs
+    bound memory/time and make the failing section identifiable.
+    """
+    import pymupdf as fitz
+
+    out_abs = out_pdf.resolve()
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="idx_sec_merge_"))
+    parts: list[Path] = []
+    try:
+        for i, sec_html in enumerate(section_htmls):
+            part = tmp_dir / f"part{i:03d}.pdf"
+            first = banner_html if i == 0 else ""
+            if not render_html_to_pdf(first + sec_html, part, timeout_sec=timeout_sec):
+                print(f"[sec-pdf] section {i} render failed", file=sys.stderr)
+                return False
+            parts.append(part)
+        merged = fitz.open()
+        for part in parts:
+            src = fitz.open(str(part))
+            merged.insert_pdf(src)
+            src.close()
+        tmp_out = tmp_dir / "merged.pdf"
+        merged.save(str(tmp_out), deflate=True)
+        merged.close()
+        ok, _, _ = validate_pdf(tmp_out, min_bytes=12_000, min_pages=2)
+        if not ok:
+            return False
+        shutil.copy2(tmp_out, out_abs)
         return True
-    return html_to_pdf_pymupdf(html_str, out_pdf)
+    except Exception as exc:
+        print(f"[sec-pdf] section merge failed: {exc}", file=sys.stderr)
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def validate_financial_pdf(path: Path, expected_names: list[str]) -> tuple[bool, str, int]:
+    """Completeness gate for SEC financial PDFs (beyond size/page checks)."""
+    ok, reason, pages = validate_pdf(path, min_bytes=12_000, min_pages=2)
+    if not ok:
+        return ok, reason, pages
+    try:
+        import pymupdf as fitz
+
+        doc = fitz.open(str(path))
+        texts = [p.get_text() or "" for p in doc]
+        n = len(doc)
+        # Every selected section heading must be present in the output.
+        def norm(s: str) -> str:
+            return re.sub(r"[^A-Z0-9]", "", s.upper())
+
+        haystack = norm(" ".join(texts))
+        missing = [nm for nm in expected_names if norm(nm) not in haystack]
+        if missing:
+            doc.close()
+            return False, f"missing_sections:{missing[:3]}", n
+        # Trailing "(Continued)" means the last table was cut off mid-flow.
+        if texts and texts[-1].rstrip().endswith("(Continued)"):
+            doc.close()
+            return False, "truncated_last_page", n
+        # Header-only ghost pages indicate a broken table/page split.
+        near_empty = sum(1 for t in texts if len(t.strip()) < 120)
+        if near_empty > max(1, n // 20):
+            doc.close()
+            return False, f"near_empty_pages:{near_empty}", n
+        # No text may be clipped outside the page rect.
+        for page in doc:
+            r = page.rect
+            for b in page.get_text("blocks"):
+                if b[0] < -1 or b[1] < -1 or b[2] > r.width + 1 or b[3] > r.height + 1:
+                    doc.close()
+                    return False, "clipped_text_outside_page", n
+        doc.close()
+        return True, "", n
+    except Exception as exc:
+        return False, f"unreadable:{type(exc).__name__}", pages
 
 
 def sec_get(session, bucket: TokenBucket, url: str, timeout: int = 25):
@@ -378,157 +583,118 @@ def extract_body_inner(html_text: str) -> str:
     return body
 
 
-def build_sec_financial_pdf(
+def _sec_index_pdf_urls(session, bucket, cik_int: str, acc: str, limit: int = 5) -> list[str]:
+    """PDF files inside one SEC submission folder, largest first."""
+    acc_nd = acc.replace("-", "")
+    base_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/"
+    try:
+        r_idx = sec_get(session, bucket, base_url + "index.json", timeout=15)
+        if r_idx.status_code != 200:
+            return []
+        items = r_idx.json().get("directory", {}).get("item", [])
+        pdfs = [it for it in items if str(it.get("name", "")).lower().endswith(".pdf")]
+        pdfs.sort(key=lambda x: -int(x.get("size") or 0))
+        return [base_url + str(it["name"]) for it in pdfs[:limit]]
+    except Exception:
+        return []
+
+
+def download_official_financial_pdf(
     session,
     bucket: TokenBucket,
     ticker: str,
     cik_int: str,
-    acc: str,
     form: str,
     filing_date: str,
+    acc: str,
+    prim: str,
     fy: int,
     out_pdf: Path,
-) -> tuple[bool, int, str]:
+    ars_candidates: list | None = None,
+    ir_candidates: list | None = None,
+    web_sess=None,
+) -> tuple[bool, int, str, str]:
+    """FY financials from official PDF *bytes* only. Never prints HTML.
+
+    Priority: (1) SEC primary-document PDF, (2) official PDF inside the SEC
+    submission index whose name hints the form/annual/financial statements,
+    (3) SEC Form ARS PDF whose reportDate year == fy, (4) company IR annual
+    PDF candidates collected for this ticker whose URL/label names fy.
+    The full official filing PDF is shipped as-is: extracting statement
+    page-ranges reliably across filers is not feasible, and a partial extract
+    would look like the truncated PDFs from the earlier incident.
+    Returns (ok, pages, title, source_url). No Chromium call is ever made.
     """
-    Build a REAL official SEC Audited Financial Statements PDF for one fiscal year
-    straight from SEC EDGAR FilingSummary.xml (Audit Info + ALL Statements + Key Notes).
-    """
+    def sec_try(url: str):
+        return download_official_pdf(
+            lambda u, timeout=90: sec_get(session, bucket, u, timeout=timeout),
+            url,
+            out_pdf,
+            min_bytes=50_000,
+            min_pages=5,
+            timeout=120,
+        )
+
     acc_nd = acc.replace("-", "")
     base_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/"
-    r_sum = sec_get(session, bucket, base_url + "FilingSummary.xml", timeout=20)
-    if r_sum.status_code != 200 or not r_sum.content:
-        return False, 0, f"FilingSummary HTTP {r_sum.status_code}"
 
-    try:
-        root = ET.fromstring(r_sum.content)
-    except Exception as exc:
-        return False, 0, f"FilingSummary XML parse error: {exc}"
+    # 1) SEC primary document filed as a PDF.
+    if prim and prim.lower().endswith(".pdf"):
+        ok, pages = sec_try(base_url + prim)
+        if ok:
+            return True, pages, f"Official SEC Form {form} PDF FY{fy} (full filing, {pages}p)", base_url + prim
 
-    reports = root.findall(".//Report")
-    selected: list[tuple[str, str, str]] = []  # (category, short_name, html_file)
-    notes_added = 0
-    # Priority note keywords so we include the core audited financial notes
-    key_note_kw = (
-        "general",
-        "organization",
-        "basis of presentation",
-        "accounting polic",
-        "revenue",
-        "segment",
-        "debt",
-        "borrowing",
-        "bond",
-        "income tax",
-        "earnings per share",
-        "property",
-        "cash",
-        "shareholders",
-        "equity",
-    )
+    # 2) Official PDFs inside the submission index (e.g. a 10-K filed with a
+    #    PDF financial-statements exhibit). Name must hint the real document.
+    hints = ("10-k", "10k", "20-f", "20f", "40-f", "40f", "financial", "annual")
+    form_hint = form.lower().replace("-", "")
+    for u in _sec_index_pdf_urls(session, bucket, cik_int, acc):
+        nm = urlparse(u).path.lower()
+        if any(h in nm for h in hints) or form_hint in nm.replace("-", "").replace("_", ""):
+            ok, pages = sec_try(u)
+            if ok:
+                return True, pages, f"Official SEC Form {form} PDF FY{fy} (full filing, {pages}p)", u
 
-    for rp in reports:
-        hf = (rp.findtext("HtmlFileName") or "").strip()
-        if not hf or not hf.lower().endswith((".htm", ".html")):
+    # 3) SEC Form ARS (glossy annual report, contains audited statements)
+    #    for the same reportDate year, newest first.
+    for cand in ars_candidates or []:
+        if not isinstance(cand, dict):
             continue
-        cat = (rp.findtext("MenuCategory") or "").strip()
-        sn = (rp.findtext("ShortName") or "").strip()
-        sn_l = sn.lower()
+        rdt = str(cand.get("rdt") or "")
+        if fy and rdt[:4] != str(fy):
+            continue
+        cacc = str(cand.get("acc") or "")
+        cprim = str(cand.get("prim") or "")
+        if not cacc or not cprim.lower().endswith(".pdf"):
+            continue
+        curl = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{cacc.replace('-', '')}/{cprim}"
+        ok, pages = sec_try(curl)
+        if ok:
+            return True, pages, f"Official SEC ARS Annual Report PDF FY{fy} (audited statements, {pages}p)", curl
 
-        if cat == "Cover":
-            if "audit" in sn_l or len(selected) == 0:
-                selected.append((cat, sn, hf))
-        elif cat == "Statements":
-            selected.append((cat, sn, hf))
-        elif cat == "Notes" and notes_added < 10:
-            if notes_added < 4 or any(k in sn_l for k in key_note_kw):
-                selected.append((cat, sn, hf))
-                notes_added += 1
-
-    # Ensure we actually have real Statements (not just Cover)
-    stmt_count = sum(1 for c, _, _ in selected if c == "Statements")
-    if stmt_count == 0:
-        # Fallback: take first 8 R*.htm files if MenuCategory was omitted in older 20-F/10-K
-        for rp in reports[:10]:
-            hf = (rp.findtext("HtmlFileName") or "").strip()
-            sn = (rp.findtext("ShortName") or "").strip()
-            if hf and hf.lower().endswith((".htm", ".html")):
-                selected.append(("Statements", sn, hf))
-        if not selected:
-            return False, 0, "No statement tables in FilingSummary.xml"
-
-    # Fetch SEC's official report.css if clean CSS (ignore SGML-wrapped files)
-    sec_css = ""
-    try:
-        r_css = sec_get(session, bucket, base_url + "report.css", timeout=12)
-        if r_css.status_code == 200 and len(r_css.text) < 200_000 and "<DOCUMENT>" not in r_css.text[:120]:
-            sec_css = r_css.text
-    except Exception:
-        pass
-
-    sections_html: list[str] = []
-    for idx, (cat, sn, hf) in enumerate(selected):
-        try:
-            r_h = sec_get(session, bucket, base_url + hf, timeout=20)
-            if r_h.status_code != 200 or not r_h.text:
+    # 4) Company IR annual/10-K/20-F PDF whose URL or label names this FY.
+    if ir_candidates and web_sess is not None:
+        matched = []
+        for sc, u, lbl in ir_candidates:
+            comb = (u + " " + lbl).lower()
+            years = [int(y) for y in re.findall(r"\b(20\d\d)\b", comb)]
+            if fy in years:
+                matched.append((sc, u, lbl))
+        for sc, u, lbl in sorted(matched, key=lambda x: -x[0]):
+            if not is_official_pdf_url(u):
                 continue
-            inner = extract_body_inner(r_h.text)
-            brk = ' class="sec-section first"' if idx == 0 else ' class="sec-section"'
-            sections_html.append(
-                f'<section{brk}><div class="sec-cat">{cat} — {sn}</div>{inner}</section>'
+            ok, pages = download_official_pdf(
+                lambda uu, timeout=90: web_sess.get(uu, timeout=timeout, allow_redirects=True),
+                u, out_pdf, min_bytes=150_000, min_pages=10, timeout=120,
             )
-        except Exception:
-            continue
+            if ok:
+                fname = urlparse(u).path.rsplit("/", 1)[-1] or "IR annual report"
+                return True, pages, f"Official {fname} (Form {form} FY{fy}, {pages}p)", u
 
-    if len(sections_html) < 2:
-        return False, 0, "Too few official SEC statement tables downloaded"
-
-    print_css = """
-    @page { size: A4 landscape; margin: 10mm 10mm 11mm 10mm; }
-    body { font-family: Arial, Helvetica, sans-serif; font-size: 8.8pt; color: #111; margin: 0; background: #fff; }
-    .sec-banner {
-      border-bottom: 2px solid #111; padding: 0 0 8px 0; margin-bottom: 12px;
-      display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
-    }
-    .sec-banner h1 { font-size: 13pt; margin: 0; color: #000; }
-    .sec-banner .meta { font-size: 8.5pt; color: #444; }
-    .sec-section { page-break-before: always; }
-    .sec-section.first { page-break-before: auto; }
-    .sec-cat {
-      font-size: 7.5pt; text-transform: uppercase; letter-spacing: 0.06em;
-      color: #555; border-bottom: 1px solid #ccc; padding-bottom: 3px; margin-bottom: 8px;
-    }
-    table.report { width: 100% !important; border-collapse: collapse; font-size: 8pt; margin-bottom: 10px; }
-    table.report th { background: #eef1f5; color: #111; border: 1px solid #bfc6d0; padding: 4px 6px; font-weight: 700; text-align: left; }
-    table.report td { border-bottom: 1px solid #dfe4ea; padding: 3.5px 6px; vertical-align: top; }
-    table.report td.nump, table.report td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-    table.report tr.reu td, table.report tr.rou td { font-weight: 700; border-top: 1px solid #888; border-bottom: 2px double #111; background: #f6f8fa; }
-    table.report tr.ro td { background: #fafbfc; }
-    tr { page-break-inside: avoid; }
-    """
-
-    full_html = (
-        f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        f"<base href='{base_url}'>"
-        f"<style>{sec_css}\n{print_css}</style></head><body>"
-        f"<div class='sec-banner'>"
-        f"<h1>{ticker} — Official SEC Audited Financial Statements (Form {form}, FY{fy})</h1>"
-        f"<div class='meta'>Filed: {filing_date} &nbsp;|&nbsp; Accession: {acc} &nbsp;|&nbsp; Source: SEC EDGAR (sec.gov)</div>"
-        f"</div>"
-        + "\n".join(sections_html)
-        + "</body></html>"
-    )
-
-    ok = render_html_to_pdf(full_html, out_pdf, timeout_sec=75)
-    if not ok:
-        return False, 0, "HTML->PDF render failed"
-    valid, reason, pages = validate_pdf(out_pdf, min_bytes=12_000, min_pages=2)
-    if not valid:
-        out_pdf.unlink(missing_ok=True)
-        return False, 0, reason
-    return True, pages, f"FY{fy} Official SEC {form} Financial Statements ({pages}p)"
+    return False, 0, f"no official PDF for FY{fy} (SEC primary/index/ARS/IR); app-printed rebuild disabled", ""
 
 
-def build_sec_annual_pdf(
+def download_official_sec_primary_pdf(
     session,
     bucket: TokenBucket,
     ticker: str,
@@ -538,115 +704,101 @@ def build_sec_annual_pdf(
     primary_doc: str,
     filing_date: str,
     out_pdf: Path,
-) -> tuple[bool, int, str]:
+) -> tuple[bool, int, str, str]:
+    """Download the SEC primary document only when it is filed as a real PDF.
+
+    HTML primaries return False (never printed); callers fall through to the
+    IR annual PDF or report annual=None with a warning.
     """
-    Download the REAL complete official SEC Form 10-K / 20-F / 40-F primary document
-    and render it faithfully to PDF (verbatim company annual report filing).
-    """
+    if not primary_doc or not primary_doc.lower().endswith(".pdf"):
+        return False, 0, "SEC primary document is HTML-only; print-to-PDF disabled", ""
     acc_nd = acc.replace("-", "")
-    base_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/"
-    doc_url = base_url + primary_doc
-    r = sec_get(session, bucket, doc_url, timeout=45)
-    if r.status_code != 200 or not r.content:
-        return False, 0, f"Primary doc HTTP {r.status_code}"
-
-    # If the SEC primary document is ALREADY a real PDF, save it directly!
-    if r.content[:4] == b"%PDF":
-        out_pdf.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out_pdf.with_suffix(".part.pdf")
-        tmp.write_bytes(r.content)
-        valid, reason, pages = validate_pdf(tmp, min_bytes=50_000, min_pages=5)
-        if valid:
-            os.replace(tmp, out_pdf)
-            return True, pages, f"Official SEC {form} PDF ({filing_date}, {pages}p)"
-        tmp.unlink(missing_ok=True)
-
-    html_raw = r.text
-    # Remove hidden inline-XBRL header blocks (<ix:header>...</ix:header>) so print is clean
-    html_clean = re.sub(r"<ix:header\b[^>]*>.*?</ix:header>", "", html_raw, flags=re.I | re.S)
-    html_clean = re.sub(r"<script\b[^>]*>.*?</script>", "", html_clean, flags=re.I | re.S)
-    inject = (
-        f"<base href='{base_url}'>"
-        "<style>@page{size:A4 portrait;margin:12mm 11mm;} "
-        "body{max-width:100%!important;background:#fff!important;} "
-        "table{max-width:100%!important;} img{max-width:100%!important;height:auto!important;}</style>"
+    doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/{primary_doc}"
+    ok, pages = download_official_pdf(
+        lambda u, timeout=90: sec_get(session, bucket, u, timeout=timeout),
+        doc_url, out_pdf, min_bytes=50_000, min_pages=5, timeout=120,
     )
-    if re.search(r"<head[^>]*>", html_clean, re.I):
-        html_clean = re.sub(r"(<head[^>]*>)", r"\1" + inject, html_clean, count=1, flags=re.I)
-    else:
-        html_clean = f"<!DOCTYPE html><html><head><meta charset='utf-8'>{inject}</head><body>{html_clean}</body></html>"
-
-    ok = render_html_to_pdf(html_clean, out_pdf, timeout_sec=120)
     if not ok:
-        return False, 0, "SEC 10-K/20-F print-to-PDF failed"
-    valid, reason, pages = validate_pdf(out_pdf, min_bytes=40_000, min_pages=5)
-    if not valid:
-        out_pdf.unlink(missing_ok=True)
-        return False, 0, reason
-    return True, pages, f"Official SEC Form {form} ({filing_date}, {pages}p)"
+        return False, 0, f"SEC primary PDF download/validation failed: {primary_doc}", ""
+    return True, pages, f"Official SEC Form {form} PDF ({filing_date}, {pages}p)", doc_url
+
+
+def _ars_candidates_from(recent_or_list) -> list[dict]:
+    """Normalize a submissions `recent` dict or candidate list to ARS dicts.
+
+    Each dict: {acc, prim, fdt, rdt}. List inputs keep their order
+    (callers pass newest first); dict inputs use filing order (newest first
+    in SEC submissions payloads).
+    """
+    out: list[dict] = []
+    if isinstance(recent_or_list, dict):
+        forms = recent_or_list.get("form") or []
+        accs = recent_or_list.get("accessionNumber") or []
+        prims = recent_or_list.get("primaryDocument") or []
+        dates = recent_or_list.get("filingDate") or []
+        rdates = recent_or_list.get("reportDate") or []
+        for i, f in enumerate(forms):
+            if f != "ARS":
+                continue
+            out.append({
+                "acc": str(accs[i] if i < len(accs) else ""),
+                "prim": str(prims[i] if i < len(prims) else ""),
+                "fdt": str(dates[i] if i < len(dates) else ""),
+                "rdt": str(rdates[i] if i < len(rdates) else ""),
+            })
+    elif isinstance(recent_or_list, list):
+        for c in recent_or_list:
+            if isinstance(c, dict):
+                out.append({
+                    "acc": str(c.get("acc") or ""),
+                    "prim": str(c.get("prim") or ""),
+                    "fdt": str(c.get("fdt") or ""),
+                    "rdt": str(c.get("rdt") or ""),
+                })
+            elif isinstance(c, (tuple, list)) and len(c) >= 2:
+                out.append({
+                    "acc": str(c[0]),
+                    "prim": str(c[1]),
+                    "fdt": str(c[2]) if len(c) > 2 else "",
+                    "rdt": str(c[3]) if len(c) > 3 else "",
+                })
+    return [c for c in out if c["acc"]]
 
 
 def try_download_sec_ars_pdf(
     session,
     bucket: TokenBucket,
     cik_int: str,
-    recent: dict,
+    recent,
     out_pdf: Path,
 ) -> tuple[bool, int, str, str]:
     """
-    Check SEC EDGAR Form ARS (Annual Report to Security Holders) — many major US
-    companies (NVIDIA, Microsoft, JPM, Walmart, etc.) file their actual glossy
-    official Annual Report PDF directly on SEC.gov under Form ARS!
+    Try SEC EDGAR Form ARS PDFs (the glossy official Annual Report) newest
+    first, across every candidate filing supplied (recent window plus older
+    submission chunks). Unlike the old code this keeps going past a first
+    ARS that fails to download or validate, until one candidate passes.
+    `recent` may be a submissions `recent` dict or a list of ARS dicts.
     """
-    forms = recent.get("form") or []
-    accs = recent.get("accessionNumber") or []
-    prims = recent.get("primaryDocument") or []
-    dates = recent.get("filingDate") or []
-
-    for i, f in enumerate(forms):
-        if f != "ARS":
-            continue
-        acc = str(accs[i] if i < len(accs) else "")
-        prim = str(prims[i] if i < len(prims) else "")
-        dt = str(dates[i] if i < len(dates) else "")
-        if not acc:
-            continue
+    for cand in _ars_candidates_from(recent):
+        acc = cand["acc"]
+        prim = cand["prim"]
+        dt = cand["fdt"]
         acc_nd = acc.replace("-", "")
         base_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/"
         pdf_urls: list[str] = []
         if prim.lower().endswith(".pdf"):
             pdf_urls.append(base_url + prim)
         else:
-            # Inspect index.json for PDF files inside the ARS submission
-            try:
-                r_idx = sec_get(session, bucket, base_url + "index.json", timeout=15)
-                if r_idx.status_code == 200:
-                    items = r_idx.json().get("directory", {}).get("item", [])
-                    pdfs = [
-                        it for it in items
-                        if str(it.get("name", "")).lower().endswith(".pdf")
-                    ]
-                    pdfs.sort(key=lambda x: -int(x.get("size") or 0))
-                    for it in pdfs[:3]:
-                        pdf_urls.append(base_url + str(it["name"]))
-            except Exception:
-                pass
+            pdf_urls.extend(_sec_index_pdf_urls(session, bucket, cik_int, acc, limit=3))
 
         for u in pdf_urls:
-            try:
-                r = sec_get(session, bucket, u, timeout=90)
-                if r.status_code == 200 and r.content[:4] == b"%PDF" and len(r.content) >= 150_000:
-                    out_pdf.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = out_pdf.with_suffix(".part.pdf")
-                    tmp.write_bytes(r.content)
-                    ok, _, pages = validate_pdf(tmp, min_bytes=150_000, min_pages=10)
-                    if ok:
-                        os.replace(tmp, out_pdf)
-                        return True, pages, f"Official Annual Report PDF (SEC ARS {dt}, {pages}p)", u
-                    tmp.unlink(missing_ok=True)
-            except Exception:
-                continue
-        break  # Only inspect latest ARS
+            ok, pages = download_official_pdf(
+                lambda uu, timeout=90: sec_get(session, bucket, uu, timeout=timeout),
+                u, out_pdf, min_bytes=150_000, min_pages=10, timeout=120,
+            )
+            if ok:
+                return True, pages, f"Official Annual Report PDF (SEC ARS {dt}, {pages}p)", u
+        # No break: a failed first ARS must not stop the search.
     return False, 0, "", ""
 
 
@@ -737,18 +889,28 @@ def score_ir_annual_pdf(url: str, label: str, ticker: str) -> int:
     return score
 
 
-def crawl_corporate_pdf(
-    web_sess,
-    ticker: str,
-    domain: str | None,
-    kind: str,  # "esg" or "annual"
-    out_pdf: Path,
-    exclude_sha: str | None = None,
-) -> tuple[bool, int, str, str]:
-    """
-    Crawl official corporate ESG or IR pages for a real Sustainability Report or
-    Annual Report PDF, strictly validating magic bytes, page count, and cover text.
-    """
+def extract_html_links(html_text: str, page_url: str) -> list[tuple[str, str]]:
+    """Return (absolute_url, label) for non-PDF anchor links on a page."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for m in re.finditer(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text, re.I | re.S
+    ):
+        href = m.group(1).replace("&amp;", "&").strip()
+        if href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        if href.lower().split("?")[0].endswith(".pdf"):
+            continue
+        label = re.sub(r"<[^>]+>", " ", m.group(2))
+        label = re.sub(r"\s+", " ", label).strip()
+        abs_u = urljoin(page_url, href)
+        if abs_u.startswith(("http://", "https://")) and abs_u not in seen:
+            seen.add(abs_u)
+            out.append((abs_u, label))
+    return out
+
+
+def _seed_pages(ticker: str, domain: str | None, kind: str) -> list[str]:
     pages: list[str] = []
     if kind == "esg":
         pages.extend(CURATED_ESG_PAGES.get(ticker, []))
@@ -762,6 +924,8 @@ def crawl_corporate_pdf(
                 f"https://www.{d}/environment/",
                 f"https://www.{d}/corporate-responsibility/",
                 f"https://www.{d}/impact/",
+                f"https://www.{d}/responsibility/",
+                f"https://www.{d}/sustainability/reports/",
             ])
     else:
         pages.extend(CURATED_IR_ANNUAL_PAGES.get(ticker, []))
@@ -771,59 +935,118 @@ def crawl_corporate_pdf(
                 f"https://investor.{d}/annual-reports",
                 f"https://investors.{d}/annual-reports",
                 f"https://ir.{d}/annual-reports",
+                f"https://investor.{d}/annual-report",
+                f"https://investor.{d}/financial-information/annual-reports",
+                f"https://investor.{d}/financial-information/sec-filings",
+                f"https://www.{d}/investors/annual-reports",
+                f"https://www.{d}/annual-reports/",
             ])
-
-    # Deduplicate pages while preserving priority order
     seen_p: set[str] = set()
-    uniq_pages = []
-    for p in pages:
-        if p not in seen_p:
-            seen_p.add(p)
-            uniq_pages.append(p)
+    uniq: list[str] = []
+    for pg in pages:
+        if pg not in seen_p:
+            seen_p.add(pg)
+            uniq.append(pg)
+    return uniq
 
-    scored_pdfs: list[tuple[int, str, str]] = []
+
+def collect_corporate_candidates(
+    web_sess, ticker: str, domain: str | None, kind: str
+) -> list[tuple[int, str, str]]:
+    """Collect scored official-PDF candidates from IR/ESG pages.
+
+    Visits seed pages (curated plus domain guesses), then follows one level
+    of same-host index links whose URL/label matches the kind (annual-report
+    indexes, sustainability report indexes), extracting PDF links from those
+    too. Bounded: at most 10 seeds + 10 followed pages.
+    """
+    score_fn = score_esg_pdf if kind == "esg" else score_ir_annual_pdf
+    follow_kw = (
+        ("sustainability", "esg", "impact", "environment", "responsibility", "climate")
+        if kind == "esg"
+        else ("annual", "10-k", "20-f", "financial", "sec-filing", "filing")
+    )
+    scored: list[tuple[int, str, str]] = []
     seen_pdf_urls: set[str] = set()
-    for pg in uniq_pages[:7]:
-        try:
-            r = web_sess.get(pg, timeout=12, allow_redirects=True)
-            if r.status_code != 200 or not r.text:
-                continue
-            links = extract_pdf_links_from_html(r.text, str(r.url))
-            for u, lbl in links:
-                if u in seen_pdf_urls:
-                    continue
-                seen_pdf_urls.add(u)
-                sc = score_esg_pdf(u, lbl, ticker) if kind == "esg" else score_ir_annual_pdf(u, lbl, ticker)
-                if sc > 0:
-                    scored_pdfs.append((sc, u, lbl))
-            # Stop crawling fallback guesses once a curated page yields strong PDF hits
-            if any(x[0] >= 90 for x in scored_pdfs):
-                break
-        except Exception:
-            continue
+    visited: set[str] = set()
+    follow_queue: list[str] = []
 
-    scored_pdfs.sort(key=lambda x: -x[0])
-    for sc, u, lbl in scored_pdfs[:5]:
+    def harvest_page(url: str) -> None:
         try:
-            r = web_sess.get(u, timeout=75, allow_redirects=True)
+            r = web_sess.get(url, timeout=15, allow_redirects=True)
+        except Exception:
+            return
+        final_url = str(getattr(r, "url", url))
+        if getattr(r, "status_code", 0) != 200 or not getattr(r, "text", None):
+            return
+        # A seed URL may itself be a direct PDF link target.
+        if is_official_pdf_url(final_url):
+            return
+        for u, lbl in extract_pdf_links_from_html(r.text, final_url):
+            if u in seen_pdf_urls:
+                continue
+            seen_pdf_urls.add(u)
+            sc = score_fn(u, lbl, ticker)
+            if sc > 0:
+                scored.append((sc, u, lbl))
+        host = urlparse(final_url).netloc
+        for u, lbl in extract_html_links(r.text, final_url):
+            if urlparse(u).netloc != host or u in visited or u in follow_queue:
+                continue
+            comb = (u + " " + lbl).lower()
+            if any(k in comb for k in follow_kw):
+                follow_queue.append(u)
+
+    for pg in _seed_pages(ticker, domain, kind)[:10]:
+        visited.add(pg)
+        harvest_page(pg)
+        if any(x[0] >= 90 for x in scored) and len(follow_queue) == 0:
+            break
+    followed = 0
+    while follow_queue and followed < 10:
+        nxt = follow_queue.pop(0)
+        if nxt in visited:
+            continue
+        visited.add(nxt)
+        harvest_page(nxt)
+        followed += 1
+    scored.sort(key=lambda x: -x[0])
+    return scored
+
+
+def try_corporate_candidates(
+    web_sess,
+    ticker: str,
+    kind: str,
+    candidates: list[tuple[int, str, str]],
+    out_pdf: Path,
+    exclude_sha: str | None = None,
+    try_limit: int = 12,
+) -> tuple[bool, int, str, str]:
+    """Download/validate candidates in score order until one passes."""
+    for sc, u, lbl in candidates[:try_limit]:
+        if not is_official_pdf_url(u):
+            continue
+        try:
+            # Official glossy reports can exceed 100MB (Tesla 2025 Impact
+            # Report is ~130MB); a 90s cap made the newest candidate time
+            # out and silently fall through to an older edition.
+            r = web_sess.get(u, timeout=300, allow_redirects=True)
             if r.status_code != 200 or not r.content or r.content[:4] != b"%PDF":
                 continue
             min_sz = 120_000 if kind == "esg" else 250_000
             min_pg = 8 if kind == "esg" else 15
             if len(r.content) < min_sz:
                 continue
+            if exclude_sha and hashlib.sha256(r.content).hexdigest() == exclude_sha:
+                continue
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
             tmp = out_pdf.with_suffix(".part.pdf")
             tmp.write_bytes(r.content)
             ok, _, npages = validate_pdf(tmp, min_bytes=min_sz, min_pages=min_pg)
-            if not ok:
+            if not ok or is_app_printed_producer(pdf_producer(tmp)):
                 tmp.unlink(missing_ok=True)
                 continue
-            if exclude_sha:
-                h = hashlib.sha256(r.content).hexdigest()
-                if h == exclude_sha:
-                    tmp.unlink(missing_ok=True)
-                    continue
             front = pdf_front_text(tmp, max_pages=4)
             if kind == "esg":
                 if not any(k in front for k in ("sustainability", "environmental", "esg", "climate", "emissions", "carbon", "responsibility", "impact")):
@@ -841,6 +1064,22 @@ def crawl_corporate_pdf(
     return False, 0, "", ""
 
 
+def crawl_corporate_pdf(
+    web_sess,
+    ticker: str,
+    domain: str | None,
+    kind: str,  # "esg" or "annual"
+    out_pdf: Path,
+    exclude_sha: str | None = None,
+) -> tuple[bool, int, str, str]:
+    """
+    Crawl official corporate ESG or IR pages for a real Sustainability Report or
+    Annual Report PDF, strictly validating magic bytes, page count, and cover text.
+    """
+    candidates = collect_corporate_candidates(web_sess, ticker, domain, kind)
+    return try_corporate_candidates(web_sess, ticker, kind, candidates, out_pdf, exclude_sha=exclude_sha)
+
+
 def harvest_us_ticker(
     ticker: str,
     cik10: str,
@@ -851,8 +1090,10 @@ def harvest_us_ticker(
 ) -> dict:
     """
     Download REAL official company PDFs for a US / Global ADR stock:
-      - Financial Statements (up to 5 years, directly from SEC FilingSummary.xml)
-      - Annual Report PDF (SEC ARS glossy PDF -> IR Annual/20-F PDF -> full verbatim SEC 10-K/20-F PDF)
+      - Financial Statements (up to 5 years): official PDF bytes only (SEC
+        primary/index PDF, SEC ARS PDF for that FY, or company IR PDF).
+        HTML is never printed; a FY with no official PDF stays missing.
+      - Annual Report PDF (SEC ARS glossy PDF -> SEC primary PDF -> IR Annual/20-F PDF)
       - Sustainability / ESG Report PDF (official corporate ESG portal PDF)
     """
     from curl_cffi import requests as creq
@@ -861,6 +1102,11 @@ def harvest_us_ticker(
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     store = UsManifest(manifest_path or Path("data/cache/us_manifest.sqlite"))
+    # v3: purge rows recorded for app-printed/rebuilt PDFs or non-PDF sources.
+    try:
+        purge_stale_us_rows(store, ticker.strip().upper())
+    except Exception:
+        pass
     bucket = TokenBucket(rps=5.0)
     sec_sess = creq.Session()
     web_sess = creq.Session(impersonate="chrome")
@@ -879,6 +1125,7 @@ def harvest_us_ticker(
 
     recent: dict = {}
     annual_filings: list[tuple[int, str, str, str, str]] = []  # (fy, form, filing_date, acc, prim)
+    ars_candidates: list[dict] = []  # SEC Form ARS filings, newest first
     if cik_int != "0":
         try:
             r_sub = sec_get(
@@ -893,6 +1140,8 @@ def harvest_us_ticker(
                 recent = filings_obj.get("recent", {}) or {}
                 seen_fy: set[int] = set()
 
+                seen_ars_acc: set[str] = set()
+
                 def collect(batch: dict) -> None:
                     forms = batch.get("form") or []
                     dates = batch.get("filingDate") or []
@@ -900,14 +1149,24 @@ def harvest_us_ticker(
                     accs = batch.get("accessionNumber") or []
                     prims = batch.get("primaryDocument") or []
                     for i, f in enumerate(forms):
-                        if len(annual_filings) >= max_years:
-                            return
-                        if f not in ("10-K", "20-F", "40-F"):
-                            continue
                         fdt = str(dates[i] if i < len(dates) else "")
                         rdt = str(rdates[i] if i < len(rdates) else "")
                         acc = str(accs[i] if i < len(accs) else "")
                         prim = str(prims[i] if i < len(prims) else "")
+                        if f == "ARS":
+                            # Capture every ARS filing (recent + older chunks)
+                            # so the annual/financial tiers can retry past a
+                            # failed first ARS instead of giving up.
+                            if acc and acc not in seen_ars_acc:
+                                seen_ars_acc.add(acc)
+                                ars_candidates.append(
+                                    {"acc": acc, "prim": prim, "fdt": fdt, "rdt": rdt}
+                                )
+                            continue
+                        if len(annual_filings) >= max_years:
+                            continue
+                        if f not in ("10-K", "20-F", "40-F"):
+                            continue
                         if not acc:
                             continue
                         # Determine fiscal year from reportDate (prefer) or filingDate
@@ -927,11 +1186,12 @@ def harvest_us_ticker(
                 # the "recent" window; older filings live in the extra JSON
                 # chunks listed under filings.files. Fetch those (newest
                 # first) until max_years annual filings are collected.
-                if len(annual_filings) < max_years:
+                if len(annual_filings) < max_years or not ars_candidates:
                     chunks = filings_obj.get("files") or []
                     chunks.sort(key=lambda c: str(c.get("filingFrom") or ""), reverse=True)
+                    chunks_checked = 0
                     for entry in chunks:
-                        if len(annual_filings) >= max_years:
+                        if len(annual_filings) >= max_years and (ars_candidates or chunks_checked >= 3):
                             break
                         name = str(entry.get("name") or "")
                         if not name:
@@ -943,6 +1203,7 @@ def harvest_us_ticker(
                                 f"https://data.sec.gov/submissions/{name}",
                                 timeout=20,
                             )
+                            chunks_checked += 1
                             if r_chunk.status_code == 200:
                                 collect(r_chunk.json())
                         except Exception:
@@ -950,11 +1211,13 @@ def harvest_us_ticker(
         except Exception as exc:
             result["warnings"].append(f"SEC submissions lookup failed: {exc}")
 
-    # 1) Official SEC Audited Financial Statements PDFs (up to 5 years!)
+    # 1) Official financial PDFs per FY: official bytes only, never printed.
     fin_failures: list[tuple[int, str]] = []
-    for fy, form, fdt, acc, _prim in annual_filings:
+    ir_annual_candidates: list | None = None  # collected lazily, shared per FY
+    for fy, form, fdt, acc, prim in annual_filings:
         dest = outdir / f"{ticker_u}_financial_{fy}.pdf"
-        cache_key = f"sec_fin:{cik_clean}:{acc}"
+        # v3: official-PDF-byte downloads only. v2 rows held app-printed PDFs.
+        cache_key = f"sec_fin:v3:{cik_clean}:{acc}"
         cached = store.get(cache_key)
         if cached:
             cpath, ctitle, _cpages = cached
@@ -962,23 +1225,28 @@ def harvest_us_ticker(
                 shutil.copy2(cpath, dest)
             result["financials"].append({"year": fy, "path": str(dest), "title": ctitle})
             continue
-        ok, pages, title = build_sec_financial_pdf(
-            sec_sess, bucket, ticker_u, cik_int, acc, form, fdt, fy, dest
+        if ir_annual_candidates is None:
+            ir_annual_candidates = collect_corporate_candidates(web_sess, ticker_u, domain, "annual")
+        ok, pages, title, src_u = download_official_financial_pdf(
+            sec_sess, bucket, ticker_u, cik_int, form, fdt, acc, prim, fy, dest,
+            ars_candidates=ars_candidates,
+            ir_candidates=ir_annual_candidates,
+            web_sess=web_sess,
         )
-        if ok:
-            acc_nd = acc.replace("-", "")
-            src_u = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/FilingSummary.xml"
+        if ok and is_official_pdf_url(src_u):
             store.put(cache_key, ticker_u, "financial", fy, src_u, dest, pages, title)
             result["financials"].append({"year": fy, "path": str(dest), "title": title})
         else:
-            # build_sec_financial_pdf returns the failure reason in `title`.
+            # No official PDF for this FY: leave it missing (never ship a
+            # printed substitute) and remove any stale printed file.
+            dest.unlink(missing_ok=True)
             fin_failures.append((fy, title))
 
     if fin_failures:
         fy0, reason0 = fin_failures[0]
         result["warnings"].append(
-            f"SEC financial PDF build failed for {len(fin_failures)} year(s) "
-            f"(first: FY{fy0}: {reason0})"
+            f"No official PDF for {len(fin_failures)} FY financial year(s) "
+            f"(first: FY{fy0}: {reason0}); those PDFs are left missing, app-printed rebuild disabled"
         )
 
     if result["financials"]:
@@ -988,12 +1256,16 @@ def harvest_us_ticker(
         result["financial"] = str(canon)
         result["titles"]["financial"] = result["financials"][0]["title"]
 
-    # 2) Official Full Annual Report PDF (SEC ARS -> Corporate IR -> Complete SEC 10-K/20-F)
+    # 2) Official annual report PDF: SEC ARS -> SEC primary PDF -> IR PDF.
+    #    HTML primaries are never printed; failure leaves annual=None + warning.
     ann_dest = outdir / f"{ticker_u}_annual.pdf"
     ann_sha: str | None = None
     latest_fy = annual_filings[0][0] if annual_filings else 2025
     latest_acc = annual_filings[0][3] if annual_filings else ""
-    ann_key = f"us_ann:{ticker_u}:{latest_acc or latest_fy}"
+    latest_prim = annual_filings[0][4] if annual_filings else ""
+    latest_form = annual_filings[0][1] if annual_filings else ""
+    latest_fdt = annual_filings[0][2] if annual_filings else ""
+    ann_key = f"us_ann:v3:{ticker_u}:{latest_acc or latest_fy}"
     cached_ann = store.get(ann_key)
     if cached_ann:
         cpath, ctitle, _cpages = cached_ann
@@ -1004,41 +1276,53 @@ def harvest_us_ticker(
         ann_sha = hashlib.sha256(ann_dest.read_bytes()).hexdigest()
     else:
         got_ann = False
+
+        def _ann_ok(pages: int, title: str, src_u: str) -> None:
+            nonlocal got_ann, ann_sha
+            store.put(ann_key, ticker_u, "annual", latest_fy, src_u, ann_dest, pages, title)
+            result["annual"] = str(ann_dest)
+            result["titles"]["annual"] = title
+            ann_sha = hashlib.sha256(ann_dest.read_bytes()).hexdigest()
+            got_ann = True
+
         # Tier 1: Official SEC Form ARS glossy Annual Report PDF
-        if recent and cik_int != "0":
-            ok, pages, title, src_u = try_download_sec_ars_pdf(sec_sess, bucket, cik_int, recent, ann_dest)
-            if ok:
-                store.put(ann_key, ticker_u, "annual", latest_fy, src_u, ann_dest, pages, title)
-                result["annual"] = str(ann_dest)
-                result["titles"]["annual"] = title
-                ann_sha = hashlib.sha256(ann_dest.read_bytes()).hexdigest()
-                got_ann = True
-        # Tier 2: Official Company Investor Relations Annual Report / 20-F PDF
-        if not got_ann:
-            ok, pages, title, src_u = crawl_corporate_pdf(web_sess, ticker_u, domain, "annual", ann_dest)
-            if ok:
-                store.put(ann_key, ticker_u, "annual", latest_fy, src_u, ann_dest, pages, title)
-                result["annual"] = str(ann_dest)
-                result["titles"]["annual"] = title
-                ann_sha = hashlib.sha256(ann_dest.read_bytes()).hexdigest()
-                got_ann = True
-        # Tier 3: Complete verbatim SEC Form 10-K / 20-F / 40-F printed to PDF
-        if not got_ann and annual_filings:
-            fy0, form0, fdt0, acc0, prim0 = annual_filings[0]
-            ok, pages, title = build_sec_annual_pdf(
-                sec_sess, bucket, ticker_u, cik_int, acc0, form0, prim0, fdt0, ann_dest
+        # (recent + older chunks, newest first, retry past failures).
+        if cik_int != "0" and (ars_candidates or recent):
+            ok, pages, title, src_u = try_download_sec_ars_pdf(
+                sec_sess, bucket, cik_int, ars_candidates or recent, ann_dest
             )
-            if ok:
-                acc_nd = acc0.replace("-", "")
-                src_u = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/{prim0}"
-                store.put(ann_key, ticker_u, "annual", fy0, src_u, ann_dest, pages, title)
-                result["annual"] = str(ann_dest)
-                result["titles"]["annual"] = title
-                ann_sha = hashlib.sha256(ann_dest.read_bytes()).hexdigest()
+            if ok and is_official_pdf_url(src_u):
+                _ann_ok(pages, title, src_u)
+        # Tier 2: SEC primary document filed as a PDF (direct byte download).
+        if not got_ann and annual_filings and latest_prim.lower().endswith(".pdf"):
+            ok, pages, title, src_u = download_official_sec_primary_pdf(
+                sec_sess, bucket, ticker_u, cik_int, latest_acc, latest_form,
+                latest_prim, latest_fdt, ann_dest,
+            )
+            if ok and is_official_pdf_url(src_u):
+                _ann_ok(pages, title, src_u)
+        # Tier 3: Official Company Investor Relations Annual Report / 20-F PDF
+        # (widened crawl with 1-level index-link following).
+        if not got_ann:
+            cands = ir_annual_candidates
+            if cands is None:
+                cands = collect_corporate_candidates(web_sess, ticker_u, domain, "annual")
+            ok, pages, title, src_u = try_corporate_candidates(
+                web_sess, ticker_u, "annual", cands, ann_dest
+            )
+            if ok and is_official_pdf_url(src_u):
+                _ann_ok(pages, title, src_u)
+        if not got_ann:
+            # Remove a stale app-printed annual if one is masquerading here.
+            if ann_dest.exists() and is_app_printed_producer(pdf_producer(ann_dest)):
+                ann_dest.unlink(missing_ok=True)
+            result["warnings"].append(
+                f"No official annual-report PDF found for {ticker_u}; SEC HTML filing was not printed to PDF (annual=None)"
+            )
 
     # 3) Official Company Sustainability / ESG Report PDF
     esg_dest = outdir / f"{ticker_u}_esg.pdf"
-    esg_key = f"us_esg:{ticker_u}"
+    esg_key = f"us_esg:v3:{ticker_u}"
     cached_esg = store.get(esg_key)
     if cached_esg:
         cpath, ctitle, _cpages = cached_esg
@@ -1050,10 +1334,16 @@ def harvest_us_ticker(
         ok, pages, title, src_u = crawl_corporate_pdf(
             web_sess, ticker_u, domain, "esg", esg_dest, exclude_sha=ann_sha
         )
-        if ok:
+        if ok and is_official_pdf_url(src_u):
             store.put(esg_key, ticker_u, "esg", latest_fy, src_u, esg_dest, pages, title)
             result["esg"] = str(esg_dest)
             result["titles"]["esg"] = title
+        else:
+            if esg_dest.exists() and is_app_printed_producer(pdf_producer(esg_dest)):
+                esg_dest.unlink(missing_ok=True)
+            result["warnings"].append(
+                f"No official ESG/sustainability PDF found for {ticker_u} (esg=None)"
+            )
 
     if not (result["financial"] or result["annual"] or result["esg"]):
         result["error"] = f"No official SEC or corporate PDF filings found for {ticker_u}"
