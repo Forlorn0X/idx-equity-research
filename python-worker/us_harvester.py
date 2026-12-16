@@ -273,29 +273,30 @@ def html_to_pdf_chromium(html_str: str, out_pdf: Path, timeout_sec: int = 90) ->
             f"--print-to-pdf={part_pdf}",
             file_uri,
         ]
-        # Suppress console window flashes on Windows
+        # Suppress console window flashes on Windows. Browser output goes to
+        # DEVNULL: when launched from the Rust host, stdout/stderr are pipes
+        # reserved for the worker's own JSON protocol.
         creationflags = 0x08000000 if os.name == "nt" else 0
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
-            creationflags=creationflags,
-        )
-        if proc.returncode != 0 or not part_pdf.exists():
-            cmd[1] = "--headless"
-            proc = subprocess.run(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout_sec,
-                creationflags=creationflags,
-            )
-        if part_pdf.exists() and part_pdf.stat().st_size > 10_000:
-            ok, _, _ = validate_pdf(part_pdf, min_bytes=10_000, min_pages=1)
-            if ok:
-                shutil.copy2(part_pdf, out_abs)
-                return True
+        for headless_flag in ("--headless=new", "--headless"):
+            cmd[1] = headless_flag
+            try:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout_sec,
+                    creationflags=creationflags,
+                )
+            except Exception:
+                continue
+            if part_pdf.exists() and part_pdf.stat().st_size > 10_000:
+                ok, _, _ = validate_pdf(part_pdf, min_bytes=10_000, min_pages=1)
+                if ok:
+                    try:
+                        shutil.copy2(part_pdf, out_abs)
+                        return True
+                    except Exception:
+                        continue
         return False
     except Exception:
         return False
@@ -305,6 +306,9 @@ def html_to_pdf_chromium(html_str: str, out_pdf: Path, timeout_sec: int = 90) ->
 
 def html_to_pdf_pymupdf(html_str: str, out_pdf: Path, max_pages: int = 80) -> bool:
     """Fallback HTML -> PDF renderer via PyMuPDF Story if Chromium is unavailable."""
+    writer = None
+    story = None
+    tmp = None
     try:
         import pymupdf
 
@@ -328,6 +332,12 @@ def html_to_pdf_pymupdf(html_str: str, out_pdf: Path, max_pages: int = 80) -> bo
             writer.end_page()
             n += 1
         writer.close()
+        # Drop the writer/story references before touching the file again:
+        # DocumentWriter keeps the output file open, and on Windows the
+        # validate/os.replace below then fails with WinError 32 (sharing
+        # violation) because the handle is still alive in this frame.
+        writer = None
+        story = None
         ok, _, _ = validate_pdf(tmp, min_bytes=8_000, min_pages=1)
         if ok:
             os.replace(tmp, out_abs)
@@ -335,6 +345,13 @@ def html_to_pdf_pymupdf(html_str: str, out_pdf: Path, max_pages: int = 80) -> bo
         tmp.unlink(missing_ok=True)
         return False
     except Exception:
+        writer = None
+        story = None
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
         return False
 
 
@@ -872,39 +889,69 @@ def harvest_us_ticker(
             )
             if r_sub.status_code == 200:
                 sub = r_sub.json()
-                recent = sub.get("filings", {}).get("recent", {}) or {}
-                forms = recent.get("form") or []
-                dates = recent.get("filingDate") or []
-                rdates = recent.get("reportDate") or []
-                accs = recent.get("accessionNumber") or []
-                prims = recent.get("primaryDocument") or []
+                filings_obj = sub.get("filings", {}) or {}
+                recent = filings_obj.get("recent", {}) or {}
                 seen_fy: set[int] = set()
-                for i, f in enumerate(forms):
-                    if f not in ("10-K", "20-F", "40-F"):
-                        continue
-                    fdt = str(dates[i] if i < len(dates) else "")
-                    rdt = str(rdates[i] if i < len(rdates) else "")
-                    acc = str(accs[i] if i < len(accs) else "")
-                    prim = str(prims[i] if i < len(prims) else "")
-                    if not acc:
-                        continue
-                    # Determine fiscal year from reportDate (prefer) or filingDate
-                    fy = 0
-                    if len(rdt) >= 4 and rdt[:4].isdigit():
-                        fy = int(rdt[:4])
-                        # January fiscal year-end (like NVDA Jan 25, 2026) is FY2026
-                    elif len(fdt) >= 4 and fdt[:4].isdigit():
-                        fy = int(fdt[:4])
-                    if fy == 0 or fy in seen_fy:
-                        continue
-                    seen_fy.add(fy)
-                    annual_filings.append((fy, f, fdt, acc, prim))
-                    if len(annual_filings) >= max_years:
-                        break
+
+                def collect(batch: dict) -> None:
+                    forms = batch.get("form") or []
+                    dates = batch.get("filingDate") or []
+                    rdates = batch.get("reportDate") or []
+                    accs = batch.get("accessionNumber") or []
+                    prims = batch.get("primaryDocument") or []
+                    for i, f in enumerate(forms):
+                        if len(annual_filings) >= max_years:
+                            return
+                        if f not in ("10-K", "20-F", "40-F"):
+                            continue
+                        fdt = str(dates[i] if i < len(dates) else "")
+                        rdt = str(rdates[i] if i < len(rdates) else "")
+                        acc = str(accs[i] if i < len(accs) else "")
+                        prim = str(prims[i] if i < len(prims) else "")
+                        if not acc:
+                            continue
+                        # Determine fiscal year from reportDate (prefer) or filingDate
+                        fy = 0
+                        if len(rdt) >= 4 and rdt[:4].isdigit():
+                            fy = int(rdt[:4])
+                            # January fiscal year-end (like NVDA Jan 25, 2026) is FY2026
+                        elif len(fdt) >= 4 and fdt[:4].isdigit():
+                            fy = int(fdt[:4])
+                        if fy == 0 or fy in seen_fy:
+                            continue
+                        seen_fy.add(fy)
+                        annual_filings.append((fy, f, fdt, acc, prim))
+
+                collect(recent)
+                # Busy filers (e.g. Walmart) only expose ~3 years of 10-Ks in
+                # the "recent" window; older filings live in the extra JSON
+                # chunks listed under filings.files. Fetch those (newest
+                # first) until max_years annual filings are collected.
+                if len(annual_filings) < max_years:
+                    chunks = filings_obj.get("files") or []
+                    chunks.sort(key=lambda c: str(c.get("filingFrom") or ""), reverse=True)
+                    for entry in chunks:
+                        if len(annual_filings) >= max_years:
+                            break
+                        name = str(entry.get("name") or "")
+                        if not name:
+                            continue
+                        try:
+                            r_chunk = sec_get(
+                                sec_sess,
+                                bucket,
+                                f"https://data.sec.gov/submissions/{name}",
+                                timeout=20,
+                            )
+                            if r_chunk.status_code == 200:
+                                collect(r_chunk.json())
+                        except Exception:
+                            continue
         except Exception as exc:
             result["warnings"].append(f"SEC submissions lookup failed: {exc}")
 
     # 1) Official SEC Audited Financial Statements PDFs (up to 5 years!)
+    fin_failures: list[tuple[int, str]] = []
     for fy, form, fdt, acc, _prim in annual_filings:
         dest = outdir / f"{ticker_u}_financial_{fy}.pdf"
         cache_key = f"sec_fin:{cik_clean}:{acc}"
@@ -923,6 +970,16 @@ def harvest_us_ticker(
             src_u = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/FilingSummary.xml"
             store.put(cache_key, ticker_u, "financial", fy, src_u, dest, pages, title)
             result["financials"].append({"year": fy, "path": str(dest), "title": title})
+        else:
+            # build_sec_financial_pdf returns the failure reason in `title`.
+            fin_failures.append((fy, title))
+
+    if fin_failures:
+        fy0, reason0 = fin_failures[0]
+        result["warnings"].append(
+            f"SEC financial PDF build failed for {len(fin_failures)} year(s) "
+            f"(first: FY{fy0}: {reason0})"
+        )
 
     if result["financials"]:
         result["financials"].sort(key=lambda x: -x["year"])

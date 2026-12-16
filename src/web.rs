@@ -612,7 +612,7 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
         <div id="topbarAcMenu" class="ac-menu" role="listbox" aria-label="Search results"></div>
       </form>
       <nav class="topnav" aria-label="Primary navigation">
-        <a class="topnav-link{act_stock}" href="/stock/BBCA?market=IDX&amp;lang={lang_s}" aria-current="{aria_stock}" data-nav-active data-nav="partial">Workspace</a>
+        <a class="topnav-link{act_stock}" href="/workspace?lang={lang_s}" aria-current="{aria_stock}" data-nav-active data-nav="partial">Workspace</a>
         <a class="topnav-link{act_market}" href="/?lang={lang_s}" aria-current="{aria_market}" data-nav-active data-nav="partial">Market</a>
         <a class="topnav-link{act_comps}" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}" aria-current="{aria_comps}" data-nav-active data-nav="partial">Comps</a>
         <a class="topnav-link{act_settings}" href="/settings?lang={lang_s}" aria-current="{aria_settings}" data-nav-active data-nav="partial">Settings</a>
@@ -654,7 +654,7 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
       <div id="mobileAcMenu" class="ac-menu" role="listbox"></div>
     </form>
     <nav class="mobile-drawer-nav" aria-label="Mobile navigation">
-      <a class="btn btn-sm" href="/stock/BBCA?market=IDX&amp;lang={lang_s}" data-nav="partial">Workspace</a>
+      <a class="btn btn-sm" href="/workspace?lang={lang_s}" data-nav="partial">Workspace</a>
       <a class="btn btn-sm" href="/?lang={lang_s}" data-nav="partial">Market</a>
       <a class="btn btn-sm" href="/comps?market=IDX&amp;tickers=BBCA,BBRI,BMRI,BBNI&amp;lang={lang_s}" data-nav="partial">Comps</a>
       <a class="btn btn-sm" href="/settings?lang={lang_s}" data-nav="partial">Settings</a>
@@ -10448,7 +10448,7 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
     </div>
     <div class="panel-head-right">
       <span class="badge green" id="wtActiveCount">{active_widgets}/{total_widgets} active</span>
-      <a class="btn btn-sm" href="/stock/BBCA?market=IDX&amp;lang={lang_s}">Open Workspace →</a>
+      <a class="btn btn-sm" href="/workspace?lang={lang_s}">Open Workspace →</a>
     </div>
   </div>
   <div class="preset-bar">
@@ -12334,7 +12334,12 @@ async fn font_route(AxPath(file): AxPath<String>) -> Response {
 /// The stored value is untrusted (it round-trips through SQLite), so the
 /// ticker is sanitized and the market is mapped to a known enum before it
 /// goes anywhere near a redirect.
+#[cfg(test)]
 fn workspace_target(last: Option<&str>) -> String {
+    workspace_target_lang(last, None)
+}
+
+fn workspace_target_lang(last: Option<&str>, lang: Option<&str>) -> String {
     let parsed = last
         .and_then(|raw| raw.split_once('|'))
         .map(|(t, m)| (sanitize_ticker(t), m));
@@ -12349,12 +12354,16 @@ fn workspace_target(last: Option<&str>) -> String {
             (t, market)
         })
         .unwrap_or_else(|| ("BBCA".to_string(), Market::Idx));
-    format!("/stock/{ticker}?market={}", market.as_str())
+    let base = format!("/stock/{ticker}?market={}", market.as_str());
+    match lang {
+        Some(l) => format!("{base}&lang={}", Lang::parse(l).as_str()),
+        None => base,
+    }
 }
 
-async fn workspace_entry(State(state): State<Arc<AppState>>) -> Redirect {
+async fn workspace_entry(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Redirect {
     let last = state.db.get_pref("workspace:last");
-    Redirect::to(&workspace_target(last.as_deref()))
+    Redirect::to(&workspace_target_lang(last.as_deref(), q.lang.as_deref()))
 }
 
 pub fn app(state: Arc<AppState>) -> Router {
@@ -12622,6 +12631,20 @@ mod tests {
         );
         assert_eq!(workspace_target(Some("|US")), "/stock/BBCA?market=IDX");
         assert_eq!(workspace_target(Some("garbage")), "/stock/BBCA?market=IDX");
+        // Language is carried through only when the caller supplied one, and
+        // is normalized through Lang::parse (never reflected raw).
+        assert_eq!(
+            workspace_target_lang(Some("NVDA|US"), Some("id")),
+            "/stock/NVDA?market=US&lang=id"
+        );
+        assert_eq!(
+            workspace_target_lang(Some("NVDA|US"), Some("javascript:alert(1)")),
+            "/stock/NVDA?market=US&lang=en"
+        );
+        assert_eq!(
+            workspace_target_lang(Some("NVDA|US"), None),
+            "/stock/NVDA?market=US"
+        );
     }
 
     #[tokio::test]
