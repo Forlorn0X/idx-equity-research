@@ -971,6 +971,16 @@ def render_pdf(payload: Dict[str, Any], out_path: str) -> int:
         writer.end_page()
         page_count += 1
     writer.close()
+    if more:
+        # Content remained when the page cap hit: raise instead of serving
+        # a silently truncated dossier.
+        writer = None
+        story = None
+        try:
+            os.remove(tmp_raw)
+        except OSError:
+            pass
+        raise RuntimeError(f"pdf_render truncated at {max_pages} pages")
     # Drop the writer reference: it keeps tmp_raw open on Windows, which made
     # the cleanup os.remove below fail silently and left *.raw.pdf litter.
     writer = None
