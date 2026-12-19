@@ -1342,7 +1342,8 @@ mod tests {
         let closes = vec![Some(1.2), None, Some(3.2)];
         let vols = vec![Some(10.0), Some(20.0), Some(30.0)];
         let stamps = vec![0i64, 86_400, 172_800];
-        let (ohlc, volumes, dates) = build_daily_ohlc(&opens, &highs, &lows, &closes, &vols, &stamps);
+        let (ohlc, volumes, dates) =
+            build_daily_ohlc(&opens, &highs, &lows, &closes, &vols, &stamps);
         assert_eq!(ohlc.len(), 2);
         assert_eq!(ohlc[1], [3.0, 3.5, 2.5, 3.2]);
         assert_eq!(volumes, vec![10.0, 30.0]);
