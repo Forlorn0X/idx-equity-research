@@ -1,5 +1,7 @@
 # IDX Equity Research
 
+Free, local-first equity research for Indonesian (IDX) and US stocks: filings in, a checked financial model, a valuation and a report out.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Rust 1.82+](https://img.shields.io/badge/Rust-1.82%2B-orange.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)
@@ -46,6 +48,15 @@ Indonesian stocks listed on the IDX and US stocks, and it works with or without 
 | A one-off analysis goes stale quickly. | Produces a quarterly KPI monitoring plan with explicit invalidation thresholds, plus a Markdown report and an Excel model you can keep. |
 | A terminal subscription or a research cloud is a big ask. | Runs locally on `127.0.0.1` with your own data and keys, and works with no AI key at all. The numbers are deterministic; AI only writes narrative from those figures. |
 | Downloaded PDFs can turn out to be incomplete stand-ins. | US Auto-download saves official SEC or company PDFs byte for byte. If a fiscal year has no official PDF, the app warns you instead of printing a substitute. |
+
+## Demo
+
+![IDX Equity Research demo: launching the app, browsing a stock workspace and exporting a report](docs/demo/idxresearch-demo.gif)
+
+- [Watch the 60-second demo (MP4)](docs/demo/idxresearch-demo.mp4)
+- [Poster frame (PNG)](docs/demo/poster.png)
+
+The recording is made from a build of `main`, driving the real app with no AI key. Every frame is the running app; market data is live and will differ on your machine.
 
 ## Screenshots
 
