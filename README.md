@@ -3,7 +3,7 @@
 Free, local-first equity research for Indonesian (IDX) and US stocks: filings in, a checked financial model, a valuation and a report out.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Rust 1.82+](https://img.shields.io/badge/Rust-1.82%2B-orange.svg)
+![Rust 1.98.1+](https://img.shields.io/badge/Rust-1.98.1%2B-orange.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)
 
 **Local-first equity research for Indonesian (IDX) and US stocks: turn company filings into a
@@ -262,7 +262,8 @@ python tests/test_worker.py    # Python worker tests (needs PyMuPDF and pdfplumb
 
 **Architecture:** a Rust binary (CLI + Axum web dashboard + SEC/Yahoo/IDX clients + ratios, DCF,
 ESG and report engines + SQLite cache) spawns a stateless Python PDF-extraction sidecar over stdio
-JSON. See [docs/architecture.md](docs/architecture.md).
+JSON. See [docs/architecture.md](docs/architecture.md) and the
+[database migration and backup guide](docs/migrations.md).
 
 **Design rules:** deterministic math, AI for language only. Ratios, DCF and scenarios are pure
 Rust and unit-tested; AI narrative is generated only from precomputed figures and can be turned
@@ -323,7 +324,7 @@ report PDFs.
 Published releases provide `idxresearch-windows-x64.zip` and `idxresearch-linux-x64.zip`
 (`v0.1.1`). The release workflow also targets Intel macOS (`x86_64-apple-darwin`), but there is no
 macOS zip in the published releases yet; macOS users can build from source. Building from source
-needs Rust 1.82 or newer and Python 3.10 or newer for the PDF worker.
+needs Rust 1.98.1 or newer (the version pinned in `rust-toolchain.toml`) and Python 3.10 or newer for the PDF worker.
 
 ## Disclaimer
 

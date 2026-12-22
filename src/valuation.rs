@@ -374,4 +374,91 @@ mod tests {
         assert_eq!(v.forecast.len(), 5);
         assert_eq!(v.sensitivity.len(), 5);
     }
+
+    #[test]
+    fn hand_checked_dcf_value() {
+        // revenue 1000, margin 20%, D&A 0, capex 0, no working capital change,
+        // tax 20%, WACC 10%, growth 10%, terminal growth 3% for 2 years.
+        let st = FinancialStatement {
+            revenue: Some(1000.0),
+            ebitda: Some(200.0),
+            shares_outstanding: Some(100.0),
+            total_debt: Some(0.0),
+            cash: Some(0.0),
+            ..s()
+        };
+        let a = Assumptions {
+            revenue_growth: 0.10,
+            ebitda_margin: 0.20,
+            capex_pct_revenue: 0.0,
+            depreciation_pct_revenue: 0.0,
+            tax_rate: 0.20,
+            terminal_growth: 0.03,
+            wacc: 0.10,
+            risk_free: 0.05,
+            beta: 1.0,
+            erp: 0.06,
+            cost_of_debt: 0.06,
+            debt_weight: 0.0,
+            wc_days: 0.0,
+            years: 2,
+        };
+        // Year 1: rev 1100, ebit 220, NOPAT 176, FCFF 176, PV 160.0
+        // Year 2: rev 1210, ebit 242, NOPAT 193.6, FCFF 193.6, PV 160.0
+        // Terminal: 193.6 * 1.03 / (0.10 - 0.03) = 2848.685714..., PV / 1.21 = 2354.285714...
+        let (per_share, years, ev) = value_nonbank(&st, &a);
+        assert_eq!(years.len(), 2);
+        assert!((years[0].nopat - 176.0).abs() < 1e-9);
+        assert!((years[0].pv_fcff - 160.0).abs() < 1e-9);
+        assert!((years[1].nopat - 193.6).abs() < 1e-9);
+        let terminal = 193.6 * 1.03 / 0.07;
+        let expected_ev = 160.0 + 193.6 / 1.21 + terminal / 1.21;
+        assert!(
+            (ev - expected_ev).abs() < 1e-6,
+            "ev {ev} expected {expected_ev}"
+        );
+        // Equity = EV - net debt (0), 100 shares.
+        assert!((per_share.unwrap() - expected_ev / 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bank_valuation_uses_justified_pbv() {
+        // BVPS = 800 / 100 = 8. PBV = (ROE - g) / (CoE - g), clamped to [0.2, 6].
+        let st = FinancialStatement {
+            is_bank: true,
+            total_equity: Some(800.0),
+            shares_outstanding: Some(100.0),
+            net_income: Some(120.0),
+            ..s()
+        };
+        let a = Assumptions {
+            risk_free: 0.05,
+            beta: 1.0,
+            erp: 0.06,
+            terminal_growth: 0.03,
+            ..defaults_for(&st, None, Market::Idx, Some(1.0))
+        };
+        // ROE 15%, CoE 11% -> PBV = (0.15 - 0.03) / (0.11 - 0.03) = 1.5
+        let v = value_bank(&st, &a, Some(0.15)).unwrap();
+        assert!((v - 8.0 * 1.5).abs() < 1e-9, "value {v}");
+        // No equity or shares -> no value.
+        let mut empty = st.clone();
+        empty.shares_outstanding = None;
+        assert!(value_bank(&empty, &a, Some(0.15)).is_none());
+    }
+
+    #[test]
+    fn verdict_follows_price_against_margin_of_safety() {
+        let st = s();
+        let a = defaults_for(&st, None, Market::Us, Some(1.0));
+        let fair = evaluate(&st, a.clone(), None);
+        let intrinsic = fair.value_per_share.expect("weighted value");
+        // A low price is undervalued, a very high price is overvalued.
+        let cheap = evaluate(&st, a.clone(), Some(intrinsic * 0.5));
+        assert!(cheap.verdict_en.starts_with("Undervalued"));
+        assert!(cheap.upside_pct.unwrap() > 0.0);
+        let rich = evaluate(&st, a, Some(intrinsic * 3.0));
+        assert!(rich.verdict_en.starts_with("Overvalued"));
+        assert!(rich.upside_pct.unwrap() < 0.0);
+    }
 }

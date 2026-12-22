@@ -14,7 +14,17 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
-      - run: cargo test
+      - run: cargo test --locked
+  # Windows is the main desktop target and the release builds NSIS there,
+  # so the tests must pass on Windows too, not only on Ubuntu.
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: 1.98.1
+      - run: cargo test --locked
   cargo-deny:
     runs-on: ubuntu-latest
     steps:
@@ -27,7 +37,8 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - run: pip install PyMuPDF pdfplumber
+      # Pinned like the release (uv.lock), so CI and the release use the same parsers.
+      - run: pip install "PyMuPDF<1.28" pdfplumber
       - run: python tests/test_worker.py
   secret-scan:
     runs-on: ubuntu-latest
@@ -36,3 +47,25 @@ jobs:
         with:
           fetch-depth: 0
       - uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # A tool that reads the repo: no install, so no remote code runs here.
+      - name: Markdown links resolve
+        run: |
+          python3 - <<'PY'
+          import re, pathlib, sys
+          bad = []
+          for md in pathlib.Path('.').rglob('*.md'):
+              if '.git' in md.parts:
+                  continue
+              for m in re.finditer(r'\]\((<[^>]+>|[^)\s]+)', md.read_text(encoding='utf-8', errors='ignore')):
+                  link = m.group(1).strip('<>').split('#')[0]
+                  if not link or '://' in link or link.startswith('mailto:'):
+                      continue
+                  if not (md.parent / link).exists():
+                      bad.append(f"{md}: {link}")
+          print("\n".join(bad) or "All local Markdown links resolve.")
+          sys.exit(1 if bad else 0)
+          PY

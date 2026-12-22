@@ -1,21 +1,34 @@
 # Architecture
 
+```mermaid
+flowchart LR
+    subgraph HOST["Rust binary (idxresearch)"]
+        CLI["CLI (clap): report / serve / config / prefetch"]
+        WEB["Web dashboard (Axum, server-rendered HTML/CSS, 127.0.0.1)"]
+        PROVIDERS["Filing providers: SEC XBRL (US), IDX PDF via worker, manual upload"]
+        MARKET["Market data: Yahoo (.JK + US), IDX public endpoints, Midori idx"]
+        ENGINES["Engines: ratios, DCF/JPBV, scenarios, thesis, ESG, news"]
+        CACHE["Cache: SQLite (data/idxresearch.db) + file cache"]
+        LLM["LLM: OpenAI-compat / Anthropic / Gemini (BYOK, reqwest)"]
+    end
+    subgraph WORKER["Python worker"]
+        PDF["PyMuPDF (+ pdfplumber fallback): statement tables, sections (MD&A / risk / sustainability / governance), scale + period detection"]
+    end
+    CLI --> WEB
+    WEB --> PROVIDERS
+    WEB --> MARKET
+    WEB --> ENGINES
+    ENGINES --> CACHE
+    WEB --> LLM
+    PROVIDERS -- "stdio JSON (one job = one PDF, stdout = protocol)" --> PDF
 ```
-┌──────────────────────── Rust binary (idxresearch) ────────────────────────┐
-│ CLI (clap) ── report / serve / config / prefetch                          │
-│ Web dashboard (Axum, server-rendered HTML/CSS, 127.0.0.1)                 │
-│                                                                           │
-│  filing providers ── SEC XBRL (US) │ IDX PDF via worker │ manual upload   │
-│  market data ─────── Yahoo (.JK + US) │ IDX public endpoints │ Midori idx │
-│  engines ─────────── ratios │ DCF/JPBV │ scenarios │ thesis │ ESG │ news │
-│  cache ───────────── SQLite (data/idxresearch.db) + file cache            │
-│  llm ─────────────── OpenAI-compat / Anthropic / Gemini (BYOK, reqwest)   │
-└──────────────┬────────────────────────────────────────────────────────────┘
-               │ stdio JSON (one job = one PDF, stdout = protocol)
-┌──────────────▼──────────── Python worker ────────────────────────────────┐
-│ PyMuPDF (+ pdfplumber fallback): targeted statement tables, sections      │
-│ (MD&A / risk / sustainability / governance), scale + period detection     │
-└───────────────────────────────────────────────────────────────────────────┘
+
+```text
+Rust binary (idxresearch): CLI | Axum dashboard | SEC/Yahoo/IDX clients | engines | SQLite cache | LLM
+        |
+        | stdio JSON: one job = one PDF, stdout = protocol
+        v
+Python worker: PyMuPDF (+ pdfplumber fallback) extracts tables and sections from PDFs
 ```
 
 Design rules:

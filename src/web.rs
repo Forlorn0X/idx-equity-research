@@ -230,6 +230,73 @@ async fn partial_nav(req: Request, next: Next) -> Response {
     }
 }
 
+/// True when a `Host` value names this machine (a loopback name, with or
+/// without a port) or is a bare IP address. A public domain name is not.
+fn host_is_local(host: &str) -> bool {
+    let name = host.trim();
+    let name = match name.rsplit_once(':') {
+        Some((h, port)) if port.parse::<u16>().is_ok() => h,
+        _ => name,
+    };
+    let name = name.trim_start_matches('[').trim_end_matches(']');
+    if name.eq_ignore_ascii_case("localhost")
+        || name.ends_with(".localhost")
+        || name == "127.0.0.1"
+        || name == "::1"
+    {
+        return true;
+    }
+    // A bare IP address is a direct connection, not a name that can be
+    // re-pointed by DNS. It is accepted, and `serve` warns when it is not loopback.
+    name.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Reject cross-site requests. The dashboard has no login, so this is the
+/// gate that stops a web page open in the same browser from posting to
+/// `/settings/save` (and pointing the key at another server), `/upload` or
+/// the job routes. Browsers always send `Host`, and `Origin` on cross-site
+/// writes, so a foreign origin or a foreign host name is refused here.
+async fn same_origin_guard(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let referer = req
+        .headers()
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    // Browsers always send Host; a test client may not. An absent Host is
+    // allowed, a foreign one (DNS rebinding) is not.
+    let host_ok = host.is_empty() || host_is_local(&host);
+    let source_ok = match origin.as_deref().or(referer.as_deref()) {
+        None => true,
+        Some(url) => match url.split_once("://") {
+            Some((_, rest)) => {
+                let authority = rest.split('/').next().unwrap_or("");
+                authority.eq_ignore_ascii_case(&host)
+            }
+            None => false,
+        },
+    };
+    if host_ok && source_ok {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Forbidden: this request did not come from the local dashboard.",
+    )
+        .into_response()
+}
+
 fn lang_of(q: &Q) -> Lang {
     Lang::parse(q.lang.as_deref().unwrap_or("en"))
 }
@@ -12407,6 +12474,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(middleware::from_fn(partial_nav))
         .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(same_origin_guard))
         .with_state(state)
 }
 
@@ -12563,7 +12631,19 @@ pub async fn serve(
     }
     let url = format!("http://{}:{}/", host, actual_port);
     println!("IDX Equity Research dashboard: {}", url);
-    println!("Local only by default ({}). Press Ctrl+C to stop.", host);
+    let loopback = host == "localhost"
+        || host == "::1"
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if loopback {
+        println!("Local only ({}). Press Ctrl+C to stop.", host);
+    } else {
+        println!(
+            "WARNING: listening on {host}, not just this machine. There is no login: anyone who can reach this address can use the dashboard and change settings. Use 127.0.0.1 unless you trust the whole network. Press Ctrl+C to stop."
+        );
+    }
     if open_browser {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;

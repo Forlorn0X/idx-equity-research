@@ -319,4 +319,46 @@ mod tests {
         assert!((r.fcf.unwrap() - 140.0).abs() < 1e-9);
         assert!((r.interest_coverage.unwrap() - 10.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn growth_uses_the_previous_year() {
+        let prev = FinancialStatement {
+            revenue: Some(800.0),
+            ..sample()
+        };
+        let s = sample();
+        let r = compute(&s, Some(&prev));
+        // ROE uses the average equity of this year and the previous year.
+        assert!((r.revenue_growth.unwrap() - 0.25).abs() < 1e-9);
+        let r_alone = compute(&s, None);
+        assert!((r_alone.roe.unwrap() - 0.175).abs() < 1e-9);
+    }
+
+    #[test]
+    fn effective_tax_rate_is_clamped() {
+        let mut s = sample();
+        s.pretax_income = Some(100.0);
+        s.tax_expense = Some(22.0);
+        assert!((effective_tax_rate(&s).unwrap() - 0.22).abs() < 1e-9);
+        // A loss year gives no rate.
+        s.pretax_income = Some(-10.0);
+        assert!(effective_tax_rate(&s).is_none());
+        // A strange ratio is clamped to 0.5.
+        s.pretax_income = Some(10.0);
+        s.tax_expense = Some(9.0);
+        assert!((effective_tax_rate(&s).unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_inputs_give_none_not_nan() {
+        let s = FinancialStatement {
+            ticker: "EMPTY".into(),
+            ..Default::default()
+        };
+        let r = compute(&s, None);
+        assert!(r.net_margin.is_none());
+        assert!(r.roe.is_none());
+        assert!(r.current_ratio.is_none());
+        assert!(r.fcf.is_none());
+    }
 }
