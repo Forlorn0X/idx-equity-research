@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "idxresearch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "idxresearch-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "idxresearch",

@@ -182,9 +182,8 @@ flowchart TD
 - **Different port or no browser?** `idxresearch serve --port 8787 --no-open` starts the dashboard
   without opening a tab.
 
-> **Release note:** release zips are cut from version tags. At the time of writing, the latest
-> published release is `v0.1.1`, which predates the official-PDF-only US downloader on `main`.
-> Build from source (below) or wait for the next tagged release if you need that behaviour. See
+> **Release note:** release zips are cut from version tags. The latest release, `v0.2.0`, includes
+> the official-PDF-only US downloader and the review fixes. See
 > [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Quick start (CLI)
@@ -312,8 +311,8 @@ investment advice.
 For US stocks on `main`, yes. Auto-download saves official PDFs byte for byte from SEC EDGAR or
 the company's investor-relations site, for financial statements, annual reports and ESG reports.
 The full official filing is saved as-is. If no official PDF exists for a fiscal year, the app
-leaves that year missing and shows a warning rather than printing a substitute. The latest tagged
-release, `v0.1.1`, predates this change, so build from `main` to get it today.
+leaves that year missing and shows a warning rather than printing a substitute. This behaviour is
+in the latest release, `v0.2.0`.
 
 For IDX stocks, Auto-download loads annual statements from Yahoo Finance with IDX disclosures as
 fallback. You can also upload your own financial statement, annual report and sustainability
@@ -322,7 +321,7 @@ report PDFs.
 ### Which operating systems are supported?
 
 Published releases provide `idxresearch-windows-x64.zip` and `idxresearch-linux-x64.zip`
-(`v0.1.1`). The release workflow also targets Intel macOS (`x86_64-apple-darwin`), but there is no
+(`v0.2.0`). The release workflow also targets Intel macOS (`x86_64-apple-darwin`), but there is no
 macOS zip in the published releases yet; macOS users can build from source. Building from source
 needs Rust 1.98.1 or newer (the version pinned in `rust-toolchain.toml`) and Python 3.10 or newer for the PDF worker.
 

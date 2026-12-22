@@ -13,6 +13,11 @@ step.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+First release since `v0.1.1`. It adds the changes below and the official-PDF-only
+US downloader that was already on `main`.
+
 ### Added
 
 - A same-origin guard on the local dashboard: it accepts only local host
@@ -33,8 +38,6 @@ step.
   tests. The README badge says the same.
 - The CI worker step pins `PyMuPDF<1.28`, as the release does, and the Rust
   tests run with `--locked`.
-
-
 - Release builds ship the Python PDF worker next to the executable, and tag
   releases are gated on the test suite.
 - US Auto-download now downloads official PDFs only (SEC or company
