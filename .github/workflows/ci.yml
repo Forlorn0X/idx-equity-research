@@ -27,7 +27,16 @@ jobs:
       - run: cargo test --locked
       # The Windows desktop shell (Tauri) is only built on Windows; make sure it
       # still compiles against the library changes.
-      - run: cargo check --locked -p idxresearch-desktop
+      # The PDF sidecar is built only by the release workflow and is gitignored,
+      # so a clean checkout lacks it. Tauri's build script needs the file to
+      # exist; the empty placeholder is only there for this check and is not
+      # shipped or packaged.
+      - name: Desktop check (Windows shell)
+        shell: bash
+        run: |
+          mkdir -p desktop/binaries
+          : > desktop/binaries/idx-pdf-worker-x86_64-pc-windows-msvc.exe
+          cargo check --locked -p idxresearch-desktop
   cargo-deny:
     runs-on: ubuntu-latest
     steps:
