@@ -7,8 +7,7 @@
 //! the status code and stable markers against a fixture DB instead of a full
 //! snapshot; everything here that can be exact, is.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -16,7 +15,7 @@ use axum::http::{Request, StatusCode};
 use idxresearch::config::Settings;
 use idxresearch::db::Db;
 use idxresearch::models::{FinancialStatement, Market};
-use idxresearch::web::{app, AppState};
+use idxresearch::web::{app, state_with_token, AppState};
 use tower::ServiceExt;
 
 /// [`AppState`] on a throwaway SQLite file, seeded with statements and filing
@@ -59,12 +58,13 @@ fn fixture_state(dir: &std::path::Path) -> Arc<AppState> {
     db.upsert_section("BBCA", Market::Idx, "mda", "Seeded MD&A text.")
         .expect("seed BBCA MD&A");
 
-    Arc::new(AppState {
-        db,
-        settings: RwLock::new(Settings::default()),
-        jobs: Mutex::new(HashMap::new()),
-    })
+    state_with_token(db, Settings::default(), TEST_TOKEN.to_string())
 }
+
+/// Fixed per-run token for the golden fixtures (a real server generates a
+/// fresh random one at startup).
+const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TEST_ORIGIN: &str = "http://127.0.0.1:8787";
 
 async fn send(state: &Arc<AppState>, request: Request<Body>) -> (StatusCode, String) {
     let response = app(state.clone())
@@ -82,6 +82,7 @@ async fn send(state: &Arc<AppState>, request: Request<Body>) -> (StatusCode, Str
 async fn get(state: &Arc<AppState>, uri: &str) -> (StatusCode, String) {
     let request = Request::builder()
         .uri(uri)
+        .header("host", "127.0.0.1:8787")
         .body(Body::empty())
         .expect("build GET request");
     send(state, request).await
@@ -97,6 +98,9 @@ async fn post_json(state: &Arc<AppState>, uri: &str, body: &str) -> (StatusCode,
     let request = Request::builder()
         .method("POST")
         .uri(uri)
+        .header("host", "127.0.0.1:8787")
+        .header("origin", TEST_ORIGIN)
+        .header("x-idx-token", TEST_TOKEN)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .expect("build POST request");

@@ -68,6 +68,10 @@ enum Cmd {
         port: u16,
         #[arg(long)]
         no_open: bool,
+        /// Allow listening on a non-loopback address. Every request then
+        /// requires the per-run token printed at startup; there is no TLS.
+        #[arg(long)]
+        allow_network: bool,
     },
     /// Manage LLM API keys (BYOK). Stored in .env (gitignored) or env vars.
     Config {
@@ -126,13 +130,14 @@ async fn main() -> Result<()> {
     match cli.cmd {
         None => {
             // Default: launch dashboard
-            web::serve(database, settings, "127.0.0.1".into(), 8787, true).await
+            web::serve(database, settings, "127.0.0.1".into(), 8787, true, false).await
         }
         Some(Cmd::Serve {
             host,
             port,
             no_open,
-        }) => web::serve(database, settings, host, port, !no_open).await,
+            allow_network,
+        }) => web::serve(database, settings, host, port, !no_open, allow_network).await,
         Some(Cmd::Report {
             ticker,
             market,

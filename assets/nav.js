@@ -29,6 +29,14 @@
     if (url.origin !== location.origin) return false;
     if (url.pathname.indexOf('/api/') === 0) return false;
     if (/\.(pdf|xlsx?|csv|json|txt|woff2?|svg|png|jpe?g)$/i.test(url.pathname)) return false;
+    // Token-bearing downloads and exports: these are navigated by the browser
+    // directly (they set headers / trigger a file save), never swapped in as a
+    // partial fragment.
+    var p = url.pathname;
+    if (p === '/report' || p.indexOf('/report/') === 0) return false;
+    if (p === '/report-pdf' || p.indexOf('/report-pdf/') === 0) return false;
+    if (p === '/model' || p.indexOf('/model/') === 0) return false;
+    if (p.indexOf('/pdf/') === 0 || p.indexOf('/filing-pdf/') === 0) return false;
     if (url.hash && url.pathname === location.pathname && url.search === location.search) return false;
     return true;
   }

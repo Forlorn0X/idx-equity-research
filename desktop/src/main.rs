@@ -38,7 +38,14 @@ fn main() {
             let port = listener.local_addr().map_err(|e| e.to_string())?.port();
             let db = idxresearch::db::Db::open().map_err(|e| e.to_string())?;
             let settings = idxresearch::config::Settings::load();
-            let state = idxresearch::web::state(db, settings);
+            // One random token per launch. The webview loads the startup URL
+            // with ?token=..., which the server trades for an HttpOnly,
+            // SameSite=Strict cookie and redirects to the clean URL, so the
+            // token does not stay in the address bar or history. Other
+            // processes or browser tabs on this machine cannot call the API
+            // without it.
+            let token = idxresearch::web::new_token();
+            let state = idxresearch::web::state_with_token(db, settings, token.clone());
             runtime.spawn(async move {
                 let _ = idxresearch::web::serve_on(listener, state).await;
             });
@@ -46,7 +53,7 @@ fn main() {
             // Land on the Workspace tab, not the Market overview: the workspace
             // is where the actual research happens. /workspace resumes the last
             // opened ticker (stored in SQLite), falling back to BBCA/IDX.
-            let url = format!("http://127.0.0.1:{port}/workspace");
+            let url = format!("http://127.0.0.1:{port}/workspace?token={token}");
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 .title("IDX Equity Research")
                 .inner_size(1440.0, 900.0)

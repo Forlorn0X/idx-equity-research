@@ -91,12 +91,34 @@ pub fn import_legacy_data_from(legacy: &Path, root: &Path) -> std::io::Result<bo
     std::fs::create_dir_all(root)?;
     for name in ["idxresearch.db", "idxresearch.db-wal", "idxresearch.db-shm"] {
         let src = legacy.join(name);
-        if src.is_file() {
-            std::fs::copy(&src, root.join(name))?;
+        // Never follow a link planted at the legacy path: the import would
+        // copy whatever it points at into the app's data folder.
+        if let Ok(meta) = std::fs::symlink_metadata(&src) {
+            if meta.is_file() && !is_link(&meta) {
+                std::fs::copy(&src, root.join(name))?;
+            }
         }
     }
-    copy_dir(&legacy.join("uploads"), &root.join("uploads"))?;
+    let mut seen = std::collections::HashSet::new();
+    copy_dir(&legacy.join("uploads"), &root.join("uploads"), &mut seen, 0)?;
     Ok(true)
+}
+
+/// True for symlinks and (on Windows) junctions / other reparse points, which
+/// are directory links that `FileType::is_symlink` does not report.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Import old data from the working directory when the data root moved away from it.
@@ -104,17 +126,40 @@ pub fn import_legacy_data(root: &Path) -> std::io::Result<bool> {
     import_legacy_data_from(Path::new("data"), root)
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    if !from.is_dir() {
+fn copy_dir(
+    from: &Path,
+    to: &Path,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > 32 {
         return Ok(());
+    }
+    let Ok(meta) = std::fs::symlink_metadata(from) else {
+        return Ok(());
+    };
+    if !meta.is_dir() || is_link(&meta) {
+        return Ok(());
+    }
+    // Guard against cycles (hard links on some filesystems, bind mounts).
+    if let Ok(canon) = std::fs::canonicalize(from) {
+        if !seen.insert(canon) {
+            return Ok(());
+        }
     }
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        // Skip symlinks, junctions and anything else that is not a plain
+        // file or directory: the import only reproduces regular files.
+        if ft.is_symlink() || is_link(&entry.metadata()?) {
+            continue;
+        }
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
+        if ft.is_dir() {
+            copy_dir(&entry.path(), &target, seen, depth + 1)?;
+        } else if ft.is_file() {
             std::fs::copy(entry.path(), &target)?;
         }
     }

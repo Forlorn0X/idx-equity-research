@@ -171,16 +171,23 @@ flowchart TD
 # 1) Download the release zip for your OS from GitHub Releases and unzip it.
 # 2) Run the app:
 ./idxresearch            # Windows: idxresearch.exe
-#    -> your browser opens http://127.0.0.1:8787
+#    -> your browser opens http://127.0.0.1:8787/?token=... (the per-run token is traded for a cookie)
 # 3) Optional: open Settings, paste your AI key, pick a model and Test connection.
 ```
 
 - **No AI key is required.** Without one the app runs in deterministic mode; the AI only writes
   narrative from precomputed figures.
-- **Keys stay local.** Settings keeps a key for the session, or saves it to your local `.env`
-  (gitignored) when you ask it to remember.
+- **Keys stay local.** Settings keeps a key for the session, or saves it to `.env` in your data
+  folder when you ask it to remember. Known providers are pinned to their own host; a custom
+  endpoint must be approved once before it ever sees your key (see [SECURITY.md](SECURITY.md)).
 - **Different port or no browser?** `idxresearch serve --port 8787 --no-open` starts the dashboard
-  without opening a tab.
+  without opening a tab and prints the tokenised URL to open.
+- **Token required for writes and exports.** The dashboard has no login; every run makes a random
+  token. The startup URL hands it to your browser once (cookie + clean redirect), and pages fetch it
+  from a `meta` tag for uploads, saves and downloads. A plain `http://127.0.0.1:8787/` bookmark can
+  read pages, but writes and exports need the URL printed at startup.
+- **Network access is opt-in.** Binding anything other than loopback is refused unless you pass
+  `--allow-network`; in that mode every request needs the token, and TLS is not provided.
 
 > **Release note:** release zips are cut from version tags. The latest release, `v0.2.0`, includes
 > the official-PDF-only US downloader and the review fixes. See
@@ -222,11 +229,14 @@ PyMuPDF and pdfplumber). US statements come from structured XBRL.
 ## Privacy and local-first
 
 - **Your machine is the server.** The dashboard binds to `127.0.0.1` by default and opens
-  `http://127.0.0.1:8787`. There is no account and no hosted IDX Equity Research service.
+  `http://127.0.0.1:8787/?token=...`. There is no account, no login and no hosted IDX Equity
+  Research service; a per-run token plus strict Host/Origin checks keep other web pages from using
+  the local server.
 - **Your data stays on disk.** The SQLite database, uploads, caches, downloaded PDFs and generated
   outputs live in your app data folder. The FAQ lists the exact locations.
 - **Your keys stay yours.** BYOK keys live in the current Settings session, an environment
-  variable, or a local `.env` file. `.env`, `data/`, `outputs/` and downloaded PDFs are gitignored.
+  variable, or `.env` in your data folder. `.env`, `data/`, `outputs/` and downloaded PDFs are
+  gitignored.
 - **What leaves your machine:** requests to the public data sources in the table above (Yahoo
   Finance, SEC EDGAR, IDX, and any cross-check links you click), plus optional calls to the AI or
   search provider whose key you configured. With no key, there are no AI or search calls.
@@ -234,7 +244,8 @@ PyMuPDF and pdfplumber). US statements come from structured XBRL.
 ## Configuration
 
 Keys resolve in this order: **Settings UI (current session) -> environment variable -> `.env`
-file**. Supported LLM providers: Gemini, OpenAI, Anthropic (Claude), OpenRouter, Ollama/local, and
+file** (in the data folder; `IDXRESEARCH_ENV` overrides the path, and a `.env` in the working
+folder is still read as a one-time fallback). Supported LLM providers: Gemini, OpenAI, Anthropic (Claude), OpenRouter, Ollama/local, and
 any OpenAI-compatible custom endpoint. Optional live-search keys: Tavily or Brave (on the Settings
 page).
 
@@ -295,8 +306,8 @@ Your data stays on your machine. The app chooses its data folder in this order:
 3. `data/` in the working directory, as a fallback for plain development runs.
 
 Inside that folder you will find `idxresearch.db` (the SQLite database), plus `uploads/`, `cache/`,
-`raw/` for downloaded filings, and `outputs/`. API keys live in your local `.env` (gitignored) or
-only for the current session. Nothing is sent to an IDX Equity Research server: the app talks
+`raw/` for downloaded filings, `outputs/`, and `.env` when you choose Remember. API keys live in
+that `.env` or only for the current session. Nothing is sent to an IDX Equity Research server: the app talks
 directly to the public data sources listed above and, only if you configure a key, to the AI or
 search provider you chose.
 

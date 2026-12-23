@@ -25,6 +25,9 @@ jobs:
         with:
           toolchain: 1.98.1
       - run: cargo test --locked
+      # The Windows desktop shell (Tauri) is only built on Windows; make sure it
+      # still compiles against the library changes.
+      - run: cargo check --locked -p idxresearch-desktop
   cargo-deny:
     runs-on: ubuntu-latest
     steps:

@@ -4,8 +4,9 @@ use crate::models::*;
 use crate::tickers::{liquid_idx, lookup, TickerInfo};
 use anyhow::Result;
 use axum::{
+    body::Body,
     extract::{DefaultBodyLimit, Multipart, Path as AxPath, Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -23,6 +24,11 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const CSS: &str = include_str!("../assets/style.css");
 const NAV_JS: &str = include_str!("../assets/nav.js");
 const HALFTONE_JS: &str = include_str!("../assets/halftone.js");
+const APP_HEAD_JS: &str = include_str!("../assets/app-head.js");
+const APP_JS: &str = include_str!("../assets/app.js");
+const PAGE_CSS: &str = include_str!("../assets/page.css");
+const APP_COMPS_JS: &str = include_str!("../assets/app-comps.js");
+const APP_SETTINGS_JS: &str = include_str!("../assets/app-settings.js");
 const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/plex-sans-var.woff2");
 const FONT_MONO_400: &[u8] = include_bytes!("../assets/fonts/plex-mono-400.woff2");
 const FONT_MONO_500: &[u8] = include_bytes!("../assets/fonts/plex-mono-500.woff2");
@@ -32,6 +38,62 @@ pub struct AppState {
     pub db: Db,
     pub settings: std::sync::RwLock<Settings>,
     pub jobs: std::sync::Mutex<std::collections::HashMap<String, Job>>,
+    /// Random per-run token. Required on writes, on state-changing downloads
+    /// and on every request when the server is bound to a network address.
+    pub token: String,
+    /// Interface:port the server is bound to, set by `serve`/`serve_on`. Only
+    /// consulted for non-loopback binds, so loopback names are always strict.
+    pub bound: std::sync::Mutex<Option<BoundAddr>>,
+    /// Concurrency and per-minute caps for the expensive AI/report endpoints.
+    pub qa_sem: Arc<tokio::sync::Semaphore>,
+    pub qa_window: std::sync::Mutex<RateWindow>,
+    pub report_sem: Arc<tokio::sync::Semaphore>,
+    pub report_window: std::sync::Mutex<RateWindow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoundAddr {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Default)]
+pub struct RateWindow {
+    pub start: Option<std::time::Instant>,
+    pub count: u32,
+}
+
+/// Marker inserted by `token_gate` when a request carried a valid token.
+#[derive(Clone)]
+struct TokenOk;
+
+const LOGO_CACHE_MAX: usize = 512;
+const WIDGETS_MAX_BYTES: usize = 4096;
+const WIDGETS_MAX_DEPTH: usize = 4;
+const HIDDEN_MAX_ENTRIES: usize = 128;
+const HIDDEN_MAX_LEN: usize = 32;
+pub const QA_PER_MINUTE: u32 = 20;
+pub const REPORT_PER_MINUTE: u32 = 10;
+pub const QA_CONCURRENCY: usize = 2;
+pub const REPORT_CONCURRENCY: usize = 2;
+
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_err() {
+        // Practically unreachable; still avoid a predictable constant.
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        h.update(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes(),
+        );
+        bytes.copy_from_slice(&h.finalize());
+    }
+    hex::encode(bytes)
 }
 
 #[derive(Clone)]
@@ -177,10 +239,13 @@ async fn security_headers(req: Request, next: Next) -> Response {
         header::HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
+    // No 'unsafe-inline' for scripts: every script is an external file under
+    // /app*.js or /nav.js / /halftone.js. Inline styles stay allowed because
+    // the server-rendered markup uses style="" attributes for layout.
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-src 'self' blob:; object-src 'self' blob:; connect-src 'self'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' blob:; object-src 'self' blob:; connect-src 'self'; base-uri 'self'; form-action 'self'",
         ),
     );
     resp
@@ -230,39 +295,175 @@ async fn partial_nav(req: Request, next: Next) -> Response {
     }
 }
 
-/// True when a `Host` value names this machine (a loopback name, with or
-/// without a port) or is a bare IP address. A public domain name is not.
-fn host_is_local(host: &str) -> bool {
-    let name = host.trim();
-    let name = match name.rsplit_once(':') {
-        Some((h, port)) if port.parse::<u16>().is_ok() => h,
-        _ => name,
-    };
-    let name = name.trim_start_matches('[').trim_end_matches(']');
-    if name.eq_ignore_ascii_case("localhost")
-        || name.ends_with(".localhost")
-        || name == "127.0.0.1"
-        || name == "::1"
-    {
-        return true;
-    }
-    // A bare IP address is a direct connection, not a name that can be
-    // re-pointed by DNS. It is accepted, and `serve` warns when it is not loopback.
-    name.parse::<std::net::IpAddr>().is_ok()
+pub const COOKIE_NAME: &str = "idx_token";
+pub const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+const MAX_UPLOAD_PER_FILE: usize = 50 * 1024 * 1024;
+const FORM_BODY_SCAN_LIMIT: usize = 1024 * 1024;
+
+/// True when the host string names a loopback interface (no DNS involved).
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
-/// Reject cross-site requests. The dashboard has no login, so this is the
-/// gate that stops a web page open in the same browser from posting to
-/// `/settings/save` (and pointing the key at another server), `/upload` or
-/// the job routes. Browsers always send `Host`, and `Origin` on cross-site
-/// writes, so a foreign origin or a foreign host name is refused here.
-async fn same_origin_guard(req: Request, next: Next) -> Response {
+/// Refuse to bind a non-loopback address unless the operator opted in with
+/// `--allow-network`. The default stays 127.0.0.1.
+pub fn check_bind_host(host: &str, allow_network: bool) -> Result<()> {
+    if is_loopback_host(host) || allow_network {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Refusing to listen on {host}: that is not a loopback address. \
+         Keep the default 127.0.0.1, or pass --allow-network to expose the \
+         dashboard on the network. In network mode every request must carry \
+         the per-run token printed at startup, and TLS is not provided."
+    );
+}
+
+/// Split an HTTP `Host` value into (lowercased host name, optional port).
+/// Returns None for anything that is not a plain host[:port] authority.
+fn split_host_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let h = raw.trim();
+    if h.is_empty() || h.len() > 255 {
+        return None;
+    }
+    if h.contains('/')
+        || h.contains('@')
+        || h.contains('\\')
+        || h.contains('?')
+        || h.contains('#')
+        || h.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+    {
+        return None;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let (name, tail) = rest.split_once(']')?;
+        if name.is_empty() || name.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p = tail.strip_prefix(':')?;
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        };
+        return Some((name.to_ascii_lowercase(), port));
+    }
+    match h.matches(':').count() {
+        0 => Some((h.to_ascii_lowercase(), None)),
+        1 => {
+            let (name, port) = h.split_once(':')?;
+            if name.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((name.to_ascii_lowercase(), Some(port.parse::<u16>().ok()?)))
+        }
+        _ => {
+            // A bare IPv6 literal without brackets or port.
+            h.parse::<std::net::Ipv6Addr>().ok()?;
+            Some((h.to_ascii_lowercase(), None))
+        }
+    }
+}
+
+/// Strict Host allow-list. On loopback binds only localhost, *.localhost,
+/// 127.0.0.1 and ::1 are accepted; a bare LAN IP is NOT a local name. When the
+/// server was deliberately started in network mode, the bound interface is
+/// accepted as well (any IP literal if bound to 0.0.0.0 / ::, never a name).
+fn host_is_allowed(host: &str, bound: Option<&BoundAddr>) -> bool {
+    let Some((name, port)) = split_host_port(host) else {
+        return false;
+    };
+    if name == "localhost" || name.ends_with(".localhost") || name == "127.0.0.1" || name == "::1" {
+        return true;
+    }
+    let Some(b) = bound else {
+        return false;
+    };
+    let bhost = b
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let port_ok = match port {
+        Some(p) => p == b.port,
+        None => b.port == 80,
+    };
+    if !port_ok {
+        return false;
+    }
+    if bhost == "0.0.0.0" || bhost == "::" {
+        return name.parse::<std::net::IpAddr>().is_ok();
+    }
+    if name == bhost {
+        return true;
+    }
+    matches!(
+        (name.parse::<std::net::IpAddr>(), bhost.parse::<std::net::IpAddr>()),
+        (Ok(a), Ok(c)) if a == c
+    )
+}
+
+/// True when a browser-supplied `Origin` / `Referer` URL names exactly the
+/// authority in the request's `Host` header (scheme http/https only).
+fn authority_matches(source: &str, host_hdr: &str) -> bool {
+    let Ok(u) = url::Url::parse(source) else {
+        return false;
+    };
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return false;
+    }
+    let Some((sname, sport)) = split_host_port(host_hdr) else {
+        return false;
+    };
+    let Some(ohost) = u.host_str() else {
+        return false;
+    };
+    if ohost.to_ascii_lowercase() != sname {
+        return false;
+    }
+    let oport = u.port_or_known_default().unwrap_or(80);
+    let default_port = if u.scheme() == "https" { 443 } else { 80 };
+    let hport = sport.unwrap_or(default_port);
+    oport == hport
+}
+
+/// Reject cross-site requests. The dashboard has no login (only a per-run
+/// token), so this is the gate that stops a web page open in the same browser
+/// from posting to `/settings/save` (and pointing the key at another server),
+/// `/upload` or the job routes. The Host check applies to every request,
+/// loopback included (DNS rebinding). Writes must carry an Origin or Referer
+/// that matches Host; `Origin: null` and missing sources are refused.
+async fn same_origin_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let bound = state
+        .bound
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    // Real browsers always send Host (HTTP/1.1 requires it), so a missing or
+    // unrecognised Host is refused on loopback too. Only in network mode is
+    // the bound address accepted as well.
+    let host_ok = !host.is_empty() && host_is_allowed(&host, bound.as_ref());
+    let method = req.method().clone();
+    let safe_method = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -273,18 +474,17 @@ async fn same_origin_guard(req: Request, next: Next) -> Response {
         .get(header::REFERER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    // Browsers always send Host; a test client may not. An absent Host is
-    // allowed, a foreign one (DNS rebinding) is not.
-    let host_ok = host.is_empty() || host_is_local(&host);
-    let source_ok = match origin.as_deref().or(referer.as_deref()) {
-        None => true,
-        Some(url) => match url.split_once("://") {
-            Some((_, rest)) => {
-                let authority = rest.split('/').next().unwrap_or("");
-                authority.eq_ignore_ascii_case(&host)
-            }
+    let source = origin.as_deref().or(referer.as_deref());
+    let source_ok = if safe_method {
+        match source {
+            None => true,
+            Some(s) => authority_matches(s, &host),
+        }
+    } else {
+        match source {
             None => false,
-        },
+            Some(s) => !host.is_empty() && authority_matches(s, &host),
+        }
     };
     if host_ok && source_ok {
         return next.run(req).await;
@@ -293,6 +493,218 @@ async fn same_origin_guard(req: Request, next: Next) -> Response {
         StatusCode::FORBIDDEN,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         "Forbidden: this request did not come from the local dashboard.",
+    )
+        .into_response()
+}
+
+fn forbidden_token() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Forbidden: missing or invalid token. Open the dashboard from the URL printed at startup.",
+    )
+        .into_response()
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for v in headers.get_all(header::COOKIE).iter() {
+        if let Ok(s) = v.to_str() {
+            for part in s.split(';') {
+                if let Some((k, val)) = part.trim().split_once('=') {
+                    if k.trim() == name {
+                        return Some(val.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_component(v: &str) -> String {
+    percent_encoding::percent_decode_str(&v.replace('+', " "))
+        .decode_utf8_lossy()
+        .to_string()
+}
+
+fn query_param(uri: &axum::http::Uri, key: &str) -> Option<String> {
+    let q = uri.query()?;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(decode_component(v));
+        }
+    }
+    None
+}
+
+fn form_field_token(body: &[u8], key: &str) -> Option<String> {
+    let s = std::str::from_utf8(body).ok()?;
+    for pair in s.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(decode_component(v));
+            }
+        }
+    }
+    None
+}
+
+/// Same path and query as `uri`, with the `token` query parameter removed.
+fn location_without_token(uri: &axum::http::Uri) -> String {
+    let path = uri.path();
+    let path = if path.starts_with('/') { path } else { "/" };
+    let kept: Vec<&str> = uri
+        .query()
+        .map(|q| {
+            q.split('&')
+                .filter(|p| !p.is_empty() && !p.starts_with("token=") && *p != "token")
+                .collect()
+        })
+        .unwrap_or_default();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
+/// Per-run token gate. The token is random per process and reaches the page in
+/// one of three ways, so normal browser use needs no manual step:
+///   1. `?token=...` on the startup URL: traded once for an HttpOnly,
+///      SameSite=Strict cookie and redirected to the same path without it.
+///   2. `X-Idx-Token` header on fetch/XHR calls.
+///   3. hidden `idx_token` form field (urlencoded forms are read here; the
+///      multipart upload checks it in its handler).
+///
+/// In loopback mode writes (anything but GET/HEAD/OPTIONS) and the
+/// state-changing exports `/report*` and `/model*` require the token. In
+/// network mode (`--allow-network`) every request requires it.
+async fn token_gate(State(state): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    // Trade a valid ?token= on a GET/HEAD for the cookie, then redirect to a
+    // clean URL so the token does not linger in history or Referer.
+    if matches!(method, Method::GET | Method::HEAD) {
+        if let Some(t) = query_param(req.uri(), "token") {
+            if token_eq(&t, &state.token) {
+                let location = location_without_token(req.uri());
+                let mut resp = Redirect::to(&location).into_response();
+                let cookie = format!(
+                    "{COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+                    state.token
+                );
+                if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().insert(header::SET_COOKIE, hv);
+                }
+                return resp;
+            }
+        }
+    }
+
+    let mut valid = req
+        .headers()
+        .get("x-idx-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| token_eq(t.trim(), &state.token));
+    if !valid {
+        valid =
+            cookie_value(req.headers(), COOKIE_NAME).is_some_and(|t| token_eq(&t, &state.token));
+    }
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_form_post = !matches!(method, Method::GET | Method::HEAD)
+        && content_type.starts_with("application/x-www-form-urlencoded");
+    if is_form_post {
+        // Buffer the small form body so we can also accept the hidden field.
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, FORM_BODY_SCAN_LIMIT).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    "Request body is too large.",
+                )
+                    .into_response();
+            }
+        };
+        if !valid {
+            valid =
+                form_field_token(&bytes, "idx_token").is_some_and(|t| token_eq(&t, &state.token));
+        }
+        req = Request::from_parts(parts, Body::from(bytes));
+    }
+
+    let network = state
+        .bound
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    let path = req.uri().path().to_string();
+    let token_required = network
+        || !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || path.starts_with("/report/")
+        || path.starts_with("/report-pdf/")
+        || path.starts_with("/model/");
+    if token_required && !valid {
+        return forbidden_token();
+    }
+    if valid {
+        req.extensions_mut().insert(TokenOk);
+    }
+    next.run(req).await
+}
+
+fn token_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Sliding one-minute request budget for the expensive endpoints.
+pub fn rate_allow(window: &std::sync::Mutex<RateWindow>, cap: u32) -> bool {
+    let now = std::time::Instant::now();
+    let mut w = window.lock().unwrap_or_else(PoisonError::into_inner);
+    match w.start {
+        Some(t) if now.duration_since(t) < std::time::Duration::from_secs(60) => {
+            if w.count >= cap {
+                false
+            } else {
+                w.count += 1;
+                true
+            }
+        }
+        _ => {
+            w.start = Some(now);
+            w.count = 1;
+            true
+        }
+    }
+}
+
+fn too_many_json(msg: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        axum::Json(serde_json::json!({"ok": false, "error": msg})),
+    )
+        .into_response()
+}
+
+fn too_many_text(msg: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        msg.to_string(),
     )
         .into_response()
 }
@@ -560,11 +972,17 @@ fn render_chat_md(input: &str) -> String {
 #[allow(clippy::redundant_locals)]
 #[allow(dead_code)]
 fn page(title: &str, lang: Lang, body: &str) -> String {
-    page_with_settings(title, lang, None, body)
+    page_with_settings(title, lang, None, "", body)
 }
 
 #[allow(clippy::redundant_locals)]
-fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body: &str) -> String {
+fn page_with_settings(
+    title: &str,
+    lang: Lang,
+    settings: Option<&Settings>,
+    token: &str,
+    body: &str,
+) -> String {
     let lang_attr = match lang {
         Lang::Id => "id",
         _ => "en",
@@ -621,26 +1039,13 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
     }
     format!(
         r##"<!DOCTYPE html>
-<html lang="{lang_attr}">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0">
+<html lang="{lang_attr}" data-lang="{lang_s}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="idx-token" content="{token}"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0">
 <title>IDX Research | {h1text}</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>{CSS}</style>
-<style>
-.job-indicator{{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 10px;border:1px solid var(--border);border-radius:var(--radius-ctrl);background:var(--surface);color:var(--ink);font:500 11px/1 var(--font-mono,monospace);cursor:default;max-width:260px;overflow:hidden;white-space:nowrap}}
-.job-indicator[hidden]{{display:none}}
-.job-indicator[data-href]{{cursor:pointer}}
-.job-indicator[data-href]:hover{{border-color:var(--border-strong);background:var(--surface-elevated)}}
-.job-indicator-dot{{width:7px;height:7px;border-radius:50%;background:var(--ice);flex:none}}
-.job-indicator[data-state="running"] .job-indicator-dot{{animation:job-pulse 1.1s ease-in-out infinite}}
-.job-indicator[data-state="done"] .job-indicator-dot{{background:var(--up)}}
-.job-indicator[data-state="error"] .job-indicator-dot{{background:var(--down)}}
-.job-indicator-label{{overflow:hidden;text-overflow:ellipsis;color:var(--ink-muted)}}
-.job-indicator-pct{{color:var(--ink);font-variant-numeric:tabular-nums;flex:none}}
-@keyframes job-pulse{{0%,100%{{opacity:1;transform:scale(1)}}50%{{opacity:.35;transform:scale(.75)}}}}
-@media (max-width:720px){{.job-indicator{{max-width:120px}}}}
-</style>
-<script>(function(){{var d=document.documentElement;d.dataset.theme=(localStorage.getItem('idx-theme')==='light')?'light':'dark';d.dataset.fx=(localStorage.getItem('idx-fx')==='off')?'off':'on';var f=localStorage.getItem('idx-font');if(f==='lg'||f==='xl')d.dataset.font=f;var force=location.search.indexOf('intro=1')!==-1;var nav=performance.getEntriesByType&&performance.getEntriesByType('navigation')[0];var isReload=nav&&nav.type==='reload';var seen=false;try{{seen=sessionStorage.getItem('idx-intro-seen')==='1';}}catch(e){{}}if(force||isReload||!seen){{d.classList.add('intro-active');}}}})();</script></head>
+<link rel="stylesheet" href="/page.css">
+<script src="/app-head.js"></script></head>
 <body>
 <div id="idxIntroOverlay" class="intro-overlay" role="presentation" aria-hidden="true">
   <canvas id="idxIntroCanvas" class="intro-canvas"></canvas>
@@ -672,7 +1077,7 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
         </svg>
         <span>IDX Research</span>
       </a>
-      <form id="topbarSearchForm" class="search-box ac-wrap topbar-search-desktop" onsubmit="event.preventDefault();var inp=document.getElementById('sq');var v=inp.value.trim();if(v)location.href='/stock/'+encodeURIComponent(v.toUpperCase())+'?lang={lang_s}'">
+      <form id="topbarSearchForm" class="search-box ac-wrap topbar-search-desktop" data-search-form="sq">
         <svg class="search-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
         <input id="sq" type="search" placeholder="Search company or ticker..." autocomplete="off" aria-label="Search company or ticker" aria-autocomplete="list" aria-controls="topbarAcMenu">
         <span class="kbd-hint">/</span>
@@ -715,7 +1120,7 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
     </div>
   </div>
   <div id="mobileDrawer" class="mobile-drawer">
-    <form class="search-box ac-wrap" style="width:100%" onsubmit="event.preventDefault();var v=document.getElementById('sqm').value.trim();if(v)location.href='/stock/'+encodeURIComponent(v.toUpperCase())+'?lang={lang_s}'">
+    <form class="search-box ac-wrap" style="width:100%" data-search-form="sqm">
       <svg class="search-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
       <input id="sqm" type="search" placeholder="Search company or ticker..." autocomplete="off" aria-label="Search company or ticker">
       <div id="mobileAcMenu" class="ac-menu" role="listbox"></div>
@@ -729,6 +1134,7 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
   </div>
 </header>
 <main id="main-content" class="content">{body}</main>
+<script src="/app.js" defer></script>
 <script src="/nav.js" defer></script>
 <script src="/halftone.js" defer></script>
 <footer class="footer">
@@ -755,2091 +1161,11 @@ fn page_with_settings(title: &str, lang: Lang, settings: Option<&Settings>, body
   </div>
 </div>
 <div id="undoToast" class="undo-toast" role="status" aria-live="polite"></div>
-<script>
-(function(){{
-  var t=localStorage.getItem('idx-theme');
-  document.documentElement.dataset.theme=(t==='light')?'light':'dark';
-  var tb=document.getElementById('themeBtn');
-  if(tb)tb.addEventListener('click',function(){{
-    var n=document.documentElement.dataset.theme==='dark'?'light':'dark';
-    document.documentElement.dataset.theme=n; localStorage.setItem('idx-theme',n);
-  }});
-  document.querySelectorAll('.lang-btn').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      var p=new URLSearchParams(location.search); p.set('lang',b.dataset.lang);
-      location.search=p.toString();
-    }});
-  }});
-  var mb=document.getElementById('mobileMenuBtn'), md=document.getElementById('mobileDrawer');
-  if(mb&&md)mb.addEventListener('click',function(){{
-    var open=md.classList.toggle('is-open');
-    mb.setAttribute('aria-expanded',open?'true':'false');
-  }});
-  document.addEventListener('keydown',function(e){{
-    var tag=(document.activeElement&&document.activeElement.tagName)||'';
-    var typing=(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT');
-    if(e.key==='Escape'&&md){{ md.classList.remove('is-open'); }}
-    if(((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k')||(!typing&&e.key==='/')){{
-      e.preventDefault();
-      var s=document.getElementById('sq')||document.getElementById('sqm');
-      if(s){{ s.focus(); s.select(); }}
-    }}
-  }});
-
-  // ---------- Reusable Live Search Autocomplete Widget ----------
-  window.bindStockAutocomplete=function(input,menu,opts){{
-    if(!input||!menu)return;
-    opts=opts||{{}};
-    var timer=null, items=[], active=-1, lastQ='';
-    function escH(s){{ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }}
-    function currentToken(){{
-      var v=input.value||'';
-      if(opts.multi){{ var parts=v.split(','); return parts[parts.length-1].trim(); }}
-      return v.trim();
-    }}
-    function close(){{ menu.classList.remove('is-open'); active=-1; }}
-    function setActive(idx){{
-      var els=menu.querySelectorAll('.ac-item');
-      els.forEach(function(el,i){{ el.classList.toggle('is-active',i===idx); }});
-      active=idx;
-    }}
-    function pick(it){{
-      close();
-      if(opts.onSelect){{ opts.onSelect(it); return; }}
-      var mkt=it.market||'US';
-      location.href='/stock/'+encodeURIComponent(it.ticker)+'?market='+encodeURIComponent(mkt)+'&lang={lang_s}';
-    }}
-    function render(list){{
-      items=list||[];
-      active=-1;
-      if(!items.length){{
-        menu.innerHTML='<div class="ac-empty">No matching stocks found. Try ticker or company name.</div>';
-        menu.classList.add('is-open');
-        return;
-      }}
-      menu.innerHTML=items.map(function(it,idx){{
-        var tagCls=it.is_private?'ac-tag ac-tag-priv':'ac-tag';
-        var exch=it.is_private?'PRIVATE':(it.exchange||it.market||'');
-        return '<button type="button" class="ac-item" data-idx="'+idx+'" role="option">'
-          +'<img class="co-logo co-logo-sm" src="'+escH(it.logo)+'" alt="'+escH(it.ticker)+'">'
-          +'<span class="ac-main">'
-            +'<span class="ac-row1"><span class="ac-ticker">'+escH(it.ticker)+'</span></span>'
-            +'<span class="ac-name">'+escH(it.name)+'</span>'
-          +'</span>'
-          +'<span class="ac-tags"><span class="'+tagCls+'">'+escH(exch)+'</span></span>'
-        +'</button>';
-      }}).join('');
-      menu.querySelectorAll('.ac-item').forEach(function(btn){{
-        btn.addEventListener('mousedown',function(e){{ e.preventDefault(); pick(items[+btn.dataset.idx]); }});
-      }});
-      menu.classList.add('is-open');
-    }}
-    function query(){{
-      var q=currentToken();
-      if(!q){{ close(); return; }}
-      lastQ=q;
-      var url='/api/search?q='+encodeURIComponent(q);
-      if(opts.marketFilter&&opts.marketFilter()){{ url+='&market='+encodeURIComponent(opts.marketFilter()); }}
-      fetch(url).then(function(r){{ return r.json(); }}).then(function(d){{
-        if(currentToken()===lastQ) render(d);
-      }}).catch(function(){{}});
-    }}
-    input.addEventListener('input',function(){{ clearTimeout(timer); timer=setTimeout(query,110); }});
-    input.addEventListener('focus',function(){{ if(currentToken()) query(); }});
-    input.addEventListener('blur',function(){{ setTimeout(close,160); }});
-    input.addEventListener('keydown',function(e){{
-      if(!menu.classList.contains('is-open'))return;
-      if(e.key==='ArrowDown'){{ e.preventDefault(); setActive((active+1)%Math.max(items.length,1)); }}
-      else if(e.key==='ArrowUp'){{ e.preventDefault(); setActive((active-1+items.length)%Math.max(items.length,1)); }}
-      else if(e.key==='Escape'){{ close(); }}
-      else if(e.key==='Enter'&&items.length){{
-        var idx=active>=0?active:0;
-        if(opts.multi||active>=0||items.length>0){{ e.preventDefault(); pick(items[idx]); }}
-      }}
-    }});
-  }};
-  bindStockAutocomplete(document.getElementById('sq'),document.getElementById('topbarAcMenu'));
-  bindStockAutocomplete(document.getElementById('sqm'),document.getElementById('mobileAcMenu'));
-
-  // ---------- Persistent Global Job Indicator (polls /jobs/active) ----------
-  (function(){{
-    var box=document.getElementById('jobIndicator');
-    if(!box)return;
-    var label=document.getElementById('jobIndicatorLabel');
-    var pctEl=document.getElementById('jobIndicatorPct');
-    var timer=null, lastCount=0, flashUntil=0;
-    function render(jobs){{
-      var running=jobs.filter(function(j){{ return j.status==='running'; }});
-      var list=running.length?running:jobs;
-      if(!list.length){{ box.hidden=true; box.dataset.state='idle'; lastCount=0; return; }}
-      var j=list[0];
-      box.hidden=false;
-      box.dataset.state=j.status==='running'?'running':(j.status==='failed'||j.status==='interrupted'?'error':'done');
-      box.title=(j.kind||'Job')+(j.ticker?' · '+j.ticker:'')+'\n'+(j.stage||'')+(j.error?'\n'+j.error:'');
-      if(label)label.textContent=(list.length>1?(list.length+' jobs · '):'')+(j.ticker?j.ticker+' · ':'')+(j.stage||j.status);
-      if(pctEl)pctEl.textContent=j.status==='running'?(j.pct+'%'):(j.status==='done'?'✓':'!');
-      if(j.href)box.dataset.href=j.href; else delete box.dataset.href;
-      lastCount=list.length;
-    }}
-    function poll(){{
-      fetch('/jobs/active',{{headers:{{'Accept':'application/json'}}}}).then(function(r){{ return r.ok?r.json():null; }}).then(function(d){{
-        if(d&&Array.isArray(d.jobs))render(d.jobs);
-        var any=(d&&Array.isArray(d.jobs))?d.jobs.some(function(j){{ return j.status==='running'; }}):false;
-        clearTimeout(timer);
-        timer=setTimeout(poll, any?1200:4000);
-      }}).catch(function(){{ clearTimeout(timer); timer=setTimeout(poll,6000); }});
-    }}
-    box.addEventListener('click',function(){{
-      if(box.dataset.href) location.href=box.dataset.href;
-    }});
-    document.addEventListener('visibilitychange',function(){{
-      if(!document.hidden){{ clearTimeout(timer); poll(); }}
-    }});
-    poll();
-  }})();
-
-  // ---------- Interactive Chart Hover Crosshair (Date + Price HUD) ----------
-  function bindChartHover(){{
-  document.querySelectorAll('.chart-stage[data-chart]').forEach(function(stage){{
-    var data;
-    try{{ data=JSON.parse(stage.dataset.chart); }}catch(e){{ return; }}
-    if(!data||!data.pts||!data.pts.length)return;
-    stage.classList.add('has-xhair');
-    var ov=stage.querySelector('.xhair-overlay');
-    if(!ov)return;
-    var xv=ov.querySelector('.xhair-v'), xh=ov.querySelector('.xhair-h'),
-        dot=ov.querySelector('.xhair-dot'), tip=ov.querySelector('.xhair-tip'),
-        ypill=ov.querySelector('.xhair-ypill'), xpill=ov.querySelector('.xhair-xpill');
-    var ohlcEl=stage.closest('.panel')&&stage.closest('.panel').querySelector('.ohlc-strip');
-    var origOhlc=ohlcEl?ohlcEl.innerHTML:'';
-    function fmtP(v){{
-      if(!isFinite(v))return 'n/a';
-      if(Math.abs(v)>=1000)return v.toLocaleString('en-US',{{maximumFractionDigits:0}});
-      return v.toLocaleString('en-US',{{minimumFractionDigits:2,maximumFractionDigits:2}});
-    }}
-    function fmtV(v){{
-      if(!v||!isFinite(v))return '0';
-      if(v>=1e9)return (v/1e9).toFixed(2)+'B';
-      if(v>=1e6)return (v/1e6).toFixed(2)+'M';
-      if(v>=1e3)return (v/1e3).toFixed(1)+'K';
-      return v.toFixed(0);
-    }}
-    function updateAt(clientX){{
-      var rect=ov.getBoundingClientRect();
-      if(rect.width<=10)return;
-      var rx=clientX-rect.left;
-      var sx=rx/rect.width*data.w;
-      var best=data.pts[0], bestD=1e9;
-      for(var i=0;i<data.pts.length;i++){{
-        var d=Math.abs(data.pts[i].x-sx);
-        if(d<bestD){{ bestD=d; best=data.pts[i]; }}
-      }}
-      var px=(best.x/data.w)*100;
-      var py=(best.y/data.h)*100;
-      xv.style.left=px+'%';
-      xh.style.top=py+'%';
-      dot.style.left=px+'%';
-      dot.style.top=py+'%';
-      ypill.style.top=py+'%';
-      xpill.style.left=Math.max(8,Math.min(86,px))+'%';
-      xpill.textContent=best.ds||best.d;
-      if(data.cmp){{
-        var sv=Number(best.c||0), bv=Number(best.b||0), alpha=sv-bv;
-        var sSign=sv>0?'+':'', bSign=bv>0?'+':'', aSign=alpha>0?'+':'';
-        var sCls=sv>0.01?'up':(sv<-0.01?'down':'flat');
-        var aCls=alpha>0.01?'up':(alpha<-0.01?'down':'flat');
-        ypill.textContent=sSign+sv.toFixed(1)+'%';
-        tip.innerHTML='<div class="xhair-tip-date">'+best.d+'</div>'
-          +'<div class="xhair-tip-price">'+(data.sym||'Stock')+' <span class="'+sCls+'">'+sSign+sv.toFixed(2)+'%</span></div>'
-          +'<div class="xhair-tip-sub">'+(data.bench||'Bench')+' '+bSign+bv.toFixed(2)+'% · Alpha <strong class="'+aCls+'">'+aSign+alpha.toFixed(2)+'%</strong></div>';
-      }} else {{
-        ypill.textContent=fmtP(best.c);
-        var chg=best.o?(best.c-best.o)/best.o*100:0;
-        var chgCls=chg>0.01?'up':(chg<-0.01?'down':'flat');
-        var chgSign=chg>0?'+':'';
-        tip.innerHTML='<div class="xhair-tip-date">'+best.d+'</div>'
-          +'<div class="xhair-tip-price">'+fmtP(best.c)+' <span class="'+chgCls+'" style="font-size:11px">'+chgSign+chg.toFixed(2)+'%</span></div>'
-          +(best.o?'<div class="xhair-tip-sub">O '+fmtP(best.o)+' · H '+fmtP(best.h)+' · L '+fmtP(best.l)+' · Vol '+fmtV(best.v)+'</div>':'');
-      }}
-      if(px>55){{ tip.style.left='12px'; tip.style.right='auto'; }}
-      else{{ tip.style.left='auto'; tip.style.right='78px'; }}
-      ov.classList.add('is-visible');
-      if(ohlcEl&&!data.cmp&&best.o){{
-        ohlcEl.innerHTML='<span>'+best.d+'</span><span>O <strong>'+fmtP(best.o)+'</strong></span><span>H <strong>'+fmtP(best.h)+'</strong></span><span>L <strong>'+fmtP(best.l)+'</strong></span><span>C <strong>'+fmtP(best.c)+'</strong></span><span>Vol <strong>'+fmtV(best.v)+'</strong></span>';
-      }}
-    }}
-    stage.addEventListener('mousemove',function(e){{ updateAt(e.clientX); }});
-    stage.addEventListener('touchmove',function(e){{ if(e.touches[0])updateAt(e.touches[0].clientX); }},{{passive:true}});
-    stage.addEventListener('mouseleave',function(){{
-      ov.classList.remove('is-visible');
-      if(ohlcEl&&origOhlc)ohlcEl.innerHTML=origOhlc;
-    }});
-  }});
-  }}
-
-  // ---------- Custom Filing Upload Slots Status + Instant Local Preview ----------
-  function bindFileSlots(){{
-  var eyeSvg='<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>';
-  document.querySelectorAll('.file-slot-native').forEach(function(inp){{
-    inp.addEventListener('change',function(){{
-      var slot=inp.closest('.file-slot');
-      if(!slot)return;
-      var nameEl=slot.querySelector('.file-slot-name');
-      var badgeEl=slot.querySelector('.file-slot-badge');
-      var box=slot.querySelector('.file-slot-box');
-      if(inp.files&&inp.files.length){{
-        var f=inp.files[0];
-        var kb=Math.max(1,Math.round(f.size/1024));
-        var sz=kb>=1024?(kb/1024).toFixed(1)+' MB':kb+' KB';
-        if(nameEl)nameEl.textContent=f.name+' · '+sz;
-        if(badgeEl){{ badgeEl.textContent='Selected'; badgeEl.className='badge green file-slot-badge'; }}
-        slot.classList.add('is-loaded');
-        if(box&&window.URL&&URL.createObjectURL){{
-          var blobUrl=URL.createObjectURL(f);
-          var btn=box.querySelector('.pdf-view-btn-slot');
-          if(!btn){{
-            btn=document.createElement('a');
-            btn.className='pdf-view-btn pdf-view-btn-slot';
-            btn.target='_blank';
-            btn.rel='noopener';
-            btn.innerHTML=eyeSvg+'<span>View</span>';
-            box.appendChild(btn);
-          }}
-          btn.href=blobUrl;
-          btn.dataset.pdfUrl=blobUrl;
-          btn.dataset.pdfTitle=f.name;
-          btn.title='View '+f.name;
-        }}
-      }}
-    }});
-  }});
-  }}
-
-  // ---------- In-App Monochrome PDF Viewer Modal ----------
-  var pdfModal=document.getElementById('pdfModal');
-  var pdfFrame=document.getElementById('pdfModalFrame');
-  var pdfTitle=document.getElementById('pdfModalTitle');
-  var pdfOpen=document.getElementById('pdfModalOpen');
-  var pdfDl=document.getElementById('pdfModalDl');
-  var pdfClose=document.getElementById('pdfModalClose');
-  function openPdfModal(url,title){{
-    if(!pdfModal||!pdfFrame)return false;
-    if(pdfTitle)pdfTitle.textContent=title||'Document Preview';
-    if(pdfOpen)pdfOpen.href=url;
-    if(pdfDl){{ pdfDl.href=url; pdfDl.setAttribute('download',title||'filing.pdf'); }}
-    pdfFrame.src=url;
-    pdfModal.classList.add('is-open');
-    document.body.style.overflow='hidden';
-    return true;
-  }}
-  function closePdfModal(){{
-    if(!pdfModal)return;
-    pdfModal.classList.remove('is-open');
-    document.body.style.overflow='';
-    if(pdfFrame)pdfFrame.src='about:blank';
-  }}
-  document.addEventListener('click',function(e){{
-    var a=e.target&&e.target.closest?e.target.closest('a[data-pdf-url]'):null;
-    if(!a)return;
-    if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;
-    e.preventDefault();
-    openPdfModal(a.dataset.pdfUrl||a.href,a.dataset.pdfTitle||a.textContent);
-  }});
-  if(pdfClose)pdfClose.addEventListener('click',closePdfModal);
-  if(pdfModal)pdfModal.addEventListener('click',function(e){{ if(e.target===pdfModal)closePdfModal(); }});
-  document.addEventListener('keydown',function(e){{
-    if(e.key==='Escape'&&pdfModal&&pdfModal.classList.contains('is-open'))closePdfModal();
-  }});
-
-  // ---------- Cinema-Grade Glowing-Dots Intro (Converge -> Logo #05 -> 360° Scatter Through App + Web Audio) ----------
-  (function(){{
-    var overlay=document.getElementById('idxIntroOverlay');
-    var canvas=document.getElementById('idxIntroCanvas');
-    var wordmark=document.getElementById('idxIntroWordmark');
-    var soundBtn=document.getElementById('introSoundBtn');
-    var soundLbl=document.getElementById('introSoundLabel');
-    if(!overlay||!canvas||!canvas.getContext)return;
-    var ctx=canvas.getContext('2d',{{alpha:true}});
-    if(!ctx)return;
-
-    // Exact 4x4 Archipelago Matrix (Logo #05) — [col, row, relativeRadius]
-    var LOGO_DOTS=[
-      [0,0,0.32],[1,0,0.32],[2,0,0.51],[3,0,1.00],
-      [0,1,0.32],[1,1,0.42],[2,1,0.75],[3,1,0.92],
-      [0,2,0.60],[1,2,0.75],[2,2,0.91],[3,2,0.45],
-      [0,3,0.94],[1,3,0.94],[2,3,0.40],[3,3,0.40]
-    ];
-
-    // ---- Tasteful Minimalist Web Audio Soundscape (Zero external assets, studio reverb, never overkill) ----
-    var ACtx=window.AudioContext||window.webkitAudioContext;
-    var audioCtx=null, masterGain=null, dryBus=null, wetBus=null, audioScheduled=false, scatterSoundPlayed=false;
-    var soundPrefOn=localStorage.getItem('idx-sound')!=='off';
-
-    function updateSoundUi(stateHint){{
-      if(!soundBtn||!soundLbl)return;
-      if(!soundPrefOn){{
-        soundBtn.classList.add('is-muted');
-        soundLbl.textContent='Muted';
-      }} else if(stateHint==='suspended'){{
-        soundBtn.classList.remove('is-muted');
-        soundLbl.textContent='Tap for sound';
-      }} else {{
-        soundBtn.classList.remove('is-muted');
-        soundLbl.textContent='Sound On';
-      }}
-    }}
-
-    function makeReverbIR(ac,dur,decay){{
-      var sr=ac.sampleRate;
-      var len=Math.floor(sr*dur);
-      var buf=ac.createBuffer(2,len,sr);
-      for(var ch=0;ch<2;ch++){{
-        var data=buf.getChannelData(ch);
-        var prev=0;
-        for(var i=0;i<len;i++){{
-          var env=Math.pow(1-i/len,decay);
-          // Warm low-passed silky stereo room tail
-          var n=(Math.random()*2-1)*env;
-          prev=prev*0.72+n*0.28;
-          data[i]=prev;
-        }}
-      }}
-      return buf;
-    }}
-
-    function makeAirBuffer(ac,dur){{
-      var sr=ac.sampleRate;
-      var len=Math.floor(sr*dur);
-      var buf=ac.createBuffer(1,len,sr);
-      var data=buf.getChannelData(0);
-      var b0=0,b1=0,b2=0;
-      for(var i=0;i<len;i++){{
-        var w=Math.random()*2-1;
-        b0=0.997*b0+w*0.029;
-        b1=0.985*b1+w*0.032;
-        b2=0.950*b2+w*0.048;
-        data[i]=(b0+b1+b2+w*0.015)*0.6;
-      }}
-      return buf;
-    }}
-
-    function teardownAudio(){{
-      if(!audioCtx)return;
-      try{{
-        var ac=audioCtx;
-        var mg=masterGain;
-        audioCtx=null; masterGain=null; dryBus=null; wetBus=null; audioScheduled=false;
-        if(mg&&ac.state==='running'){{
-          var now=ac.currentTime;
-          mg.gain.cancelScheduledValues(now);
-          mg.gain.setValueAtTime(Math.max(0.0001,mg.gain.value),now);
-          mg.gain.exponentialRampToValueAtTime(0.0001,now+0.18);
-          setTimeout(function(){{ try{{ ac.close(); }}catch(e){{}} }},240);
-        }} else {{
-          try{{ ac.close(); }}catch(e){{}}
-        }}
-      }}catch(e){{}}
-    }}
-
-    function scheduleTone(ac,freq,tOff,dur,peakGain,type){{
-      if(!dryBus||!wetBus)return;
-      var t0=ac.currentTime+Math.max(0,tOff);
-      var osc=ac.createOscillator();
-      var g=ac.createGain();
-      osc.type=type||'sine';
-      osc.frequency.setValueAtTime(freq,t0);
-      g.gain.setValueAtTime(0.0001,t0);
-      g.gain.linearRampToValueAtTime(peakGain,t0+0.024);
-      g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
-      osc.connect(g);
-      g.connect(dryBus);
-      g.connect(wetBus);
-      osc.start(t0);
-      osc.stop(t0+dur+0.05);
-    }}
-
-    function scheduleAirSweep(ac,tOff,dur,fStart,fMid,fEnd,peakGain){{
-      if(!dryBus||!wetBus)return;
-      var t0=ac.currentTime+Math.max(0,tOff);
-      var src=ac.createBufferSource();
-      src.buffer=makeAirBuffer(ac,dur+0.1);
-      var flt=ac.createBiquadFilter();
-      flt.type='bandpass';
-      flt.Q.setValueAtTime(1.35,t0);
-      flt.frequency.setValueAtTime(fStart,t0);
-      flt.frequency.exponentialRampToValueAtTime(fMid,t0+dur*0.58);
-      flt.frequency.exponentialRampToValueAtTime(fEnd,t0+dur);
-      var g=ac.createGain();
-      g.gain.setValueAtTime(0.0001,t0);
-      g.gain.linearRampToValueAtTime(peakGain,t0+dur*0.48);
-      g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
-      src.connect(flt);
-      flt.connect(g);
-      g.connect(dryBus);
-      g.connect(wetBus);
-      src.start(t0);
-      src.stop(t0+dur+0.06);
-    }}
-
-    function scheduleMainCue(elapsedSec){{
-      if(!audioCtx||audioScheduled||audioCtx.state!=='running')return;
-      audioScheduled=true;
-      var ac=audioCtx;
-      var e=Math.max(0,elapsedSec||0);
-      try{{
-        // 1) Gentle gathering breath & warm sub-pad (0.0s -> 1.38s)
-        if(e<1.1){{
-          var rem=Math.max(0.3,1.36-e);
-          scheduleAirSweep(ac,0,rem,150,580,240,0.046);
-          var t0=ac.currentTime;
-          var sub=ac.createOscillator();
-          var subG=ac.createGain();
-          sub.type='sine';
-          sub.frequency.setValueAtTime(73.42,t0); // Warm D2 foundation
-          subG.gain.setValueAtTime(0.0001,t0);
-          subG.gain.linearRampToValueAtTime(0.055,t0+rem*0.85);
-          subG.gain.exponentialRampToValueAtTime(0.0001,t0+rem+0.45);
-          sub.connect(subG);
-          subG.connect(dryBus);
-          sub.start(t0);
-          sub.stop(t0+rem+0.5);
-        }}
-
-        // 2) Delicate crystalline droplets along ascending diagonal curve (Dmaj9 harmonic voicing)
-        var chimes=[
-          [0.52, 293.66, 0.015], // D4
-          [0.68, 440.00, 0.017], // A4
-          [0.84, 587.33, 0.019], // D5
-          [0.98, 659.25, 0.020], // E5
-          [1.12, 739.99, 0.021], // F#5
-          [1.26, 880.00, 0.022]  // A5
-        ];
-        for(var ci=0;ci<chimes.length;ci++){{
-          var off=chimes[ci][0]-e;
-          if(off>=-0.04){{
-            scheduleTone(ac,chimes[ci][1],Math.max(0,off),0.68,chimes[ci][2],'sine');
-          }}
-        }}
-
-        // 3) Understated warm Logo #05 lock-in resonance chord & sheen (1.36s)
-        var lockOff=1.36-e;
-        if(lockOff>=-0.12){{
-          var lo=Math.max(0,lockOff);
-          scheduleTone(ac,73.42,lo,1.25,0.060,'sine');      // D2 warm bass
-          scheduleTone(ac,146.83,lo,1.15,0.036,'triangle'); // D3 warm body
-          scheduleTone(ac,220.00,lo+0.02,1.05,0.026,'sine');// A3 fifth
-          scheduleTone(ac,369.99,lo+0.04,0.95,0.018,'sine');// F#4 sheen
-          scheduleTone(ac,1174.66,lo+0.06,0.75,0.011,'sine');// D6 crystalline top glint
-        }}
-      }}catch(err){{}}
-    }}
-
-    function playScatterCue(){{
-      if(!soundPrefOn||scatterSoundPlayed||!audioCtx||audioCtx.state!=='running')return;
-      scatterSoundPlayed=true;
-      var ac=audioCtx;
-      try{{
-        // Airy outward dispersion breath + 3 feather-light descending shimmer droplets
-        scheduleAirSweep(ac,0,0.62,680,320,120,0.044);
-        scheduleTone(ac,880.00,0.02,0.52,0.014,'sine'); // A5
-        scheduleTone(ac,659.25,0.09,0.50,0.013,'sine'); // E5
-        scheduleTone(ac,587.33,0.16,0.55,0.012,'sine'); // D5
-      }}catch(err){{}}
-    }}
-
-    function initIntroAudio(elapsedSec){{
-      teardownAudio();
-      scatterSoundPlayed=false;
-      if(!soundPrefOn||!ACtx){{ updateSoundUi(); return; }}
-      try{{
-        var ac=new ACtx();
-        audioCtx=ac;
-        var comp=ac.createDynamicsCompressor();
-        comp.threshold.value=-18;
-        comp.ratio.value=4;
-        var lp=ac.createBiquadFilter();
-        lp.type='lowpass';
-        lp.frequency.value=2600; // Silky warm institutional top-end roll-off
-        masterGain=ac.createGain();
-        masterGain.gain.setValueAtTime(0.92,ac.currentTime);
-        dryBus=ac.createGain();
-        dryBus.gain.setValueAtTime(0.72,ac.currentTime);
-        wetBus=ac.createGain();
-        wetBus.gain.setValueAtTime(0.36,ac.currentTime);
-        var conv=ac.createConvolver();
-        conv.buffer=makeReverbIR(ac,1.45,2.7);
-        dryBus.connect(lp);
-        wetBus.connect(conv);
-        conv.connect(lp);
-        lp.connect(comp);
-        comp.connect(masterGain);
-        masterGain.connect(ac.destination);
-
-        if(ac.state==='running'){{
-          updateSoundUi('running');
-          scheduleMainCue(elapsedSec);
-        }} else {{
-          updateSoundUi('suspended');
-          ac.resume().then(function(){{
-            if(audioCtx===ac&&ac.state==='running'&&running){{
-              updateSoundUi('running');
-              var curT=startMs?((performance.now()-startMs)/1000):0;
-              scheduleMainCue(curT);
-            }}
-          }}).catch(function(){{ updateSoundUi('suspended'); }});
-        }}
-      }}catch(e){{ updateSoundUi(); }}
-    }}
-
-    if(soundBtn){{
-      soundBtn.addEventListener('click',function(e){{
-        e.preventDefault();
-        e.stopPropagation();
-        if(soundPrefOn&&audioCtx&&audioCtx.state==='suspended'){{
-          audioCtx.resume().then(function(){{
-            updateSoundUi('running');
-            var curT=startMs?((performance.now()-startMs)/1000):0;
-            scheduleMainCue(curT);
-          }}).catch(function(){{}});
-          return;
-        }}
-        soundPrefOn=!soundPrefOn;
-        try{{ localStorage.setItem('idx-sound',soundPrefOn?'on':'off'); }}catch(err){{}}
-        if(soundPrefOn){{
-          var curT2=startMs?((performance.now()-startMs)/1000):0;
-          initIntroAudio(curT2);
-        }} else {{
-          teardownAudio();
-          updateSoundUi();
-        }}
-        window.dispatchEvent(new CustomEvent('idx-sound-changed',{{detail:soundPrefOn?'on':'off'}}));
-      }});
-    }}
-
-    // ---- Particle & Scatter Engine ----
-    var rafId=0, running=false, scattering=false, startMs=0, scatterStartMs=0, scatterDur=0.98;
-    var W=0, H=0, DPR=1, CX=0, CY=0, LOGO_SIZE=120, MAX_R=15;
-    var heroPts=[], sparks=[], ambient=[], pulses=[], scatterShards=[];
-    var sprCore=null, sprHalo=null, sprTheme='';
-
-    function makeDiscSprite(size,rgb,kind){{
-      var c=document.createElement('canvas');
-      c.width=size; c.height=size;
-      var g=c.getContext('2d');
-      var h=size*0.5;
-      var gr=g.createRadialGradient(h,h,0,h,h,h);
-      if(kind==='halo'){{
-        gr.addColorStop(0,'rgba('+rgb+',0.78)');
-        gr.addColorStop(0.28,'rgba('+rgb+',0.32)');
-        gr.addColorStop(0.62,'rgba('+rgb+',0.09)');
-        gr.addColorStop(1,'rgba('+rgb+',0)');
-      }} else {{
-        gr.addColorStop(0,'rgba('+rgb+',1)');
-        gr.addColorStop(0.78,'rgba('+rgb+',0.98)');
-        gr.addColorStop(0.92,'rgba('+rgb+',0.65)');
-        gr.addColorStop(1,'rgba('+rgb+',0)');
-      }}
-      g.fillStyle=gr;
-      g.fillRect(0,0,size,size);
-      return c;
-    }}
-
-    function ensureSprites(isLight){{
-      var key=isLight?'L':'D';
-      if(sprTheme===key&&sprCore&&sprHalo)return;
-      sprTheme=key;
-      var rgb=isLight?'18,20,24':'244,247,250';
-      var haloRgb=isLight?'36,42,52':'255,255,255';
-      sprCore=makeDiscSprite(64,rgb,'core');
-      sprHalo=makeDiscSprite(96,haloRgb,'halo');
-    }}
-
-    function easeOutQuint(t){{ return 1-Math.pow(1-t,5); }}
-    function easeOutCubic(t){{ return 1-Math.pow(1-t,3); }}
-    function easeInOutCubic(t){{ return t<0.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2; }}
-
-    function randSeed(i){{
-      var x=Math.sin(i*12.9898+78.233)*43758.5453;
-      return x-Math.floor(x);
-    }}
-
-    function layoutIntro(){{
-      DPR=Math.min(window.devicePixelRatio||1,2);
-      W=window.innerWidth;
-      H=window.innerHeight;
-      canvas.width=Math.max(1,Math.floor(W*DPR));
-      canvas.height=Math.max(1,Math.floor(H*DPR));
-      ctx.setTransform(DPR,0,0,DPR,0,0);
-      CX=W*0.5;
-      CY=H*0.43;
-      LOGO_SIZE=Math.min(136,Math.max(92,Math.min(W,H)*0.165));
-      var step=LOGO_SIZE/3;
-      MAX_R=step*0.415;
-      if(wordmark){{
-        wordmark.style.top=Math.round(CY+LOGO_SIZE*0.5+30)+'px';
-      }}
-    }}
-
-    function buildParticles(){{
-      layoutIntro();
-      var step=LOGO_SIZE/3;
-      var diag=Math.hypot(W,H);
-      heroPts=[];
-      sparks=[];
-      ambient=[];
-      pulses=[];
-      scatterShards=[];
-
-      for(var i=0;i<LOGO_DOTS.length;i++){{
-        var d=LOGO_DOTS[i];
-        var col=d[0], row=d[1], wgt=d[2];
-        var tx=CX+(col-1.5)*step;
-        var ty=CY+(row-1.5)*step;
-        var tr=Math.max(2.2,wgt*MAX_R);
-        var diagNorm=(col+(3-row))/6;
-        var baseAng=(i/LOGO_DOTS.length)*Math.PI*2+0.38+randSeed(i*7+1)*0.34;
-        var dist=diag*(0.40+randSeed(i*13+3)*0.26);
-        var sx=CX+Math.cos(baseAng)*dist;
-        var sy=CY+Math.sin(baseAng)*dist;
-        var swirl=(i%2===0?1:-1)*(0.18+randSeed(i*19+5)*0.16);
-        var mx=(sx+tx)*0.5-(ty-sy)*swirl;
-        var my=(sy+ty)*0.5+(tx-sx)*swirl;
-        heroPts.push({{
-          col:col, row:row, wgt:wgt, diag:diagNorm,
-          sx:sx, sy:sy, mx:mx, my:my, tx:tx, ty:ty, tr:tr,
-          curX:sx, curY:sy, curR:1.6,
-          tStart:0.04+diagNorm*0.16,
-          tEnd:1.06+diagNorm*0.30,
-          locked:false, flash:0, trail:[],
-          // Outward scatter trajectory fields populated at scatter onset
-          scStartX:tx, scStartY:ty, scEndX:tx, scEndY:ty, scCtrlX:tx, scCtrlY:ty, scDelay:0
-        }});
-
-        // 7 glowing satellite fusion dots per target dot coming from everywhere
-        for(var k=0;k<7;k++){{
-          var sid=i*17+k*31+9;
-          var ang=randSeed(sid)*Math.PI*2;
-          var sdist=diag*(0.34+randSeed(sid+2)*0.42);
-          var ssx=CX+Math.cos(ang)*sdist;
-          var ssy=CY+Math.sin(ang)*sdist;
-          var sw2=(k%2===0?1:-1)*(0.14+randSeed(sid+4)*0.24);
-          var smx=(ssx+tx)*0.5-(ty-ssy)*sw2;
-          var smy=(ssy+ty)*0.5+(tx-ssx)*sw2;
-          sparks.push({{
-            targetIdx:i,
-            sx:ssx, sy:ssy, mx:smx, my:smy, tx:tx, ty:ty,
-            r:1.05+randSeed(sid+6)*1.85,
-            tStart:randSeed(sid+8)*0.28,
-            tEnd:0.86+diagNorm*0.28+randSeed(sid+10)*0.24,
-            fused:false, trail:[]
-          }});
-        }}
-      }}
-
-      // 220 glowing ambient field dots scattered across the entire screen
-      for(var a=0;a<220;a++){{
-        var aid=a*23+101;
-        var ax=randSeed(aid)*W;
-        var ay=randSeed(aid+1)*H;
-        var angA=Math.atan2(CY-ay,CX-ax);
-        var spd=16+randSeed(aid+2)*48;
-        ambient.push({{
-          x0:ax, y0:ay,
-          vx:Math.cos(angA)*spd,
-          vy:Math.sin(angA)*spd,
-          outAng:Math.atan2(ay-CY,ax-CX)+(randSeed(aid+7)-0.5)*0.45,
-          outDist:85+randSeed(aid+8)*260,
-          r:0.75+randSeed(aid+3)*1.65,
-          phase:randSeed(aid+4)*Math.PI*2,
-          freq:2.0+randSeed(aid+5)*3.4,
-          glow:randSeed(aid+6)>0.72?1:0.35
-        }});
-      }}
-    }}
-
-    function qBez(t,p0,p1,p2){{
-      var u=1-t;
-      return u*u*p0+2*u*t*p1+t*t*p2;
-    }}
-
-    function cleanupIntro(){{
-      running=false;
-      scattering=false;
-      if(rafId){{ cancelAnimationFrame(rafId); rafId=0; }}
-      ctx.clearRect(0,0,W,H);
-      document.documentElement.classList.remove('intro-active');
-      overlay.classList.remove('is-canvas-ready','is-wordmark-on','is-scattering','is-passthrough');
-      teardownAudio();
-    }}
-
-    function enterScatter(fast){{
-      if(!running||scattering)return;
-      scattering=true;
-      scatterStartMs=performance.now();
-      scatterDur=fast?0.52:1.02;
-      try{{ sessionStorage.setItem('idx-intro-seen','1'); }}catch(e){{}}
-      overlay.classList.add('is-scattering');
-      playScatterCue();
-
-      // Build graceful 360-degree outward scatter trajectories from EVERY dot's current live position
-      var diag=Math.hypot(W,H);
-      scatterShards=[];
-      for(var i=0;i<heroPts.length;i++){{
-        var hp=heroPts[i];
-        hp.scStartX=hp.curX||hp.tx;
-        hp.scStartY=hp.curY||hp.ty;
-        hp.trail=[];
-        var radAng=Math.atan2(hp.scStartY-CY,hp.scStartX-CX);
-        if(!isFinite(radAng))radAng=i*0.39;
-        var outAng=radAng+(randSeed(i*41+7)-0.5)*0.48;
-        var outDist=diag*(0.30+randSeed(i*53+11)*0.34);
-        hp.scEndX=hp.scStartX+Math.cos(outAng)*outDist;
-        hp.scEndY=hp.scStartY+Math.sin(outAng)*outDist;
-        var curl=(i%2===0?1:-1)*(0.12+randSeed(i*61+3)*0.16);
-        hp.scCtrlX=(hp.scStartX+hp.scEndX)*0.5-(hp.scEndY-hp.scStartY)*curl;
-        hp.scCtrlY=(hp.scStartY+hp.scEndY)*0.5+(hp.scEndX-hp.scStartX)*curl;
-        hp.scDelay=randSeed(i*29+5)*(fast?0.04:0.12);
-
-        // Emit a crisp pulse wave from the hero curve dots on release
-        if(hp.wgt>=0.70&&!fast){{
-          pulses.push({{x:hp.scStartX,y:hp.scStartY,r0:hp.tr,age:0}});
-        }}
-
-        // 6 luminous micro-dots bursting out of each Logo #05 dot across the entire screen
-        var shardCount=hp.wgt>=0.65?7:5;
-        for(var k=0;k<shardCount;k++){{
-          var sid=i*71+k*37+19;
-          var sAng=outAng+(randSeed(sid)-0.5)*1.65;
-          var sDist=diag*(0.18+randSeed(sid+2)*0.46);
-          var ex=hp.scStartX+Math.cos(sAng)*sDist;
-          var ey=hp.scStartY+Math.sin(sAng)*sDist;
-          var sCurl=(k%2===0?1:-1)*(0.10+randSeed(sid+4)*0.22);
-          scatterShards.push({{
-            sx:hp.scStartX, sy:hp.scStartY,
-            cx:(hp.scStartX+ex)*0.5-(ey-hp.scStartY)*sCurl,
-            cy:(hp.scStartY+ey)*0.5+(ex-hp.scStartX)*sCurl,
-            ex:ex, ey:ey,
-            r:1.0+randSeed(sid+6)*(1.2+hp.wgt*2.0),
-            delay:randSeed(sid+8)*(fast?0.04:0.14),
-            trail:[]
-          }});
-        }}
-      }}
-    }}
-
-    function renderIntro(ts){{
-      if(!running)return;
-      if(!startMs)startMs=ts;
-      var t=(ts-startMs)/1000;
-      var isLight=document.documentElement.dataset.theme==='light';
-      ensureSprites(isLight);
-      var rgb=isLight?'22,25,30':'242,245,250';
-
-      // Clear alpha canvas every frame so background can dissolve seamlessly through the live app
-      ctx.clearRect(0,0,W,H);
-
-      var scatterP=0;
-      var bgAlpha=1.0;
-      if(scattering){{
-        scatterP=Math.min(1,Math.max(0,(ts-scatterStartMs)/(scatterDur*1000)));
-        // Backdrop dissolves smoothly from 1.0 -> 0.0 while glowing dots are actively scattering across the live app!
-        var bgT=Math.min(1,Math.max(0,(scatterP-0.06)/0.64));
-        bgAlpha=1.0-easeInOutCubic(bgT);
-        if(scatterP>=0.36&&!overlay.classList.contains('is-passthrough')){{
-          overlay.classList.add('is-passthrough');
-          document.documentElement.classList.remove('intro-active');
-          overlay.style.display='flex';
-        }}
-        if(scatterP>=1.0){{
-          overlay.style.display='';
-          cleanupIntro();
-          return;
-        }}
-      }}
-
-      // Paint controllable obsidian/light backdrop (dissolves cleanly through the app during scatter!)
-      if(bgAlpha>0.004){{
-        ctx.globalAlpha=bgAlpha;
-        ctx.fillStyle=isLight?'#e9ecef':'#030405';
-        ctx.fillRect(0,0,W,H);
-        // Subtle atmospheric center glow
-        var centerGlow=Math.min(1,Math.max(0,(t-0.35)/0.95))*bgAlpha;
-        if(centerGlow>0.01){{
-          var cg=ctx.createRadialGradient(CX,CY,0,CX,CY,LOGO_SIZE*2.5);
-          cg.addColorStop(0,'rgba('+rgb+','+(isLight?0.065*centerGlow:0.105*centerGlow).toFixed(3)+')');
-          cg.addColorStop(0.45,'rgba('+rgb+','+(isLight?0.02*centerGlow:0.035*centerGlow).toFixed(3)+')');
-          cg.addColorStop(1,'rgba(0,0,0,0)');
-          ctx.fillStyle=cg;
-          ctx.beginPath();
-          ctx.arc(CX,CY,LOGO_SIZE*2.5,0,Math.PI*2);
-          ctx.fill();
-        }}
-      }}
-      if(!overlay.classList.contains('is-canvas-ready')){{
-        overlay.classList.add('is-canvas-ready');
-      }}
-
-      // 1) Ambient glowing field dots (gently expand outward & blend into live halftone wave on scatter)
-      var pullPhase=t<1.45?easeInOutCubic(Math.min(1,t/1.45)):(1.0-(t-1.45)*0.22);
-      var ambScatterEase=scattering?easeOutCubic(scatterP):0;
-      var ambFade=scattering?Math.max(0,1-Math.pow(scatterP,1.35)):1;
-      if(ambFade>0.01){{
-        for(var ai=0;ai<ambient.length;ai++){{
-          var am=ambient[ai];
-          var ax=am.x0+am.vx*pullPhase*0.65+Math.cos(am.outAng)*am.outDist*ambScatterEase;
-          var ay=am.y0+am.vy*pullPhase*0.65+Math.sin(am.outAng)*am.outDist*ambScatterEase;
-          var tw=0.5+0.5*Math.sin(t*am.freq+am.phase);
-          var fadeIn=Math.min(1,t/0.35);
-          var aAlpha=(0.14+tw*0.56)*fadeIn*ambFade;
-          var ar=am.r*(0.85+tw*0.38)*(1-ambScatterEase*0.25);
-          if(am.glow>0.5&&tw>0.55){{
-            var agr=ar*4.0;
-            ctx.globalAlpha=aAlpha*0.40;
-            ctx.drawImage(sprHalo,ax-agr,ay-agr,agr*2,agr*2);
-          }}
-          ctx.globalAlpha=aAlpha;
-          ctx.drawImage(sprCore,ax-ar,ay-ar,ar*2,ar*2);
-        }}
-      }}
-
-      // 2) Converging satellite fusion sparks (pre-scatter only)
-      if(!scattering){{
-        for(var si=0;si<sparks.length;si++){{
-          var sp=sparks[si];
-          if(t<sp.tStart)continue;
-          var u=(t-sp.tStart)/Math.max(0.05,sp.tEnd-sp.tStart);
-          if(u>=1){{
-            if(!sp.fused){{
-              sp.fused=true;
-              if(heroPts[sp.targetIdx])heroPts[sp.targetIdx].flash=Math.min(1.2,heroPts[sp.targetIdx].flash+0.26);
-            }}
-            continue;
-          }}
-          var e=easeOutQuint(u);
-          var sx=qBez(e,sp.sx,sp.mx,sp.tx);
-          var sy=qBez(e,sp.sy,sp.my,sp.ty);
-          sp.trail.push([sx,sy]);
-          if(sp.trail.length>7)sp.trail.shift();
-
-          var fadeEdge=Math.min(1,u*5)*Math.min(1,(1-u)*4.2);
-          for(var ti=0;ti<sp.trail.length-1;ti++){{
-            var tp=sp.trail[ti];
-            var frac=(ti+1)/sp.trail.length;
-            var tr2=sp.r*frac*0.82;
-            ctx.globalAlpha=fadeEdge*frac*0.32;
-            ctx.drawImage(sprCore,tp[0]-tr2,tp[1]-tr2,tr2*2,tr2*2);
-          }}
-          var hr=sp.r*3.8;
-          ctx.globalAlpha=fadeEdge*0.58;
-          ctx.drawImage(sprHalo,sx-hr,sy-hr,hr*2,hr*2);
-          ctx.globalAlpha=fadeEdge*0.95;
-          ctx.drawImage(sprCore,sx-sp.r,sy-sp.r,sp.r*2,sp.r*2);
-        }}
-
-        // 3) Subtle geometric telemetry filaments briefly linking arriving dots
-        if(t>0.55&&t<1.65){{
-          var netFade=Math.min(1,(t-0.55)/0.35)*Math.min(1,(1.65-t)/0.40);
-          ctx.globalAlpha=1;
-          ctx.lineWidth=0.75;
-          for(var f1=0;f1<heroPts.length;f1++){{
-            var pA=heroPts[f1];
-            if(pA.trail.length===0)continue;
-            var lastA=pA.trail[pA.trail.length-1];
-            for(var f2=f1+1;f2<heroPts.length;f2++){{
-              var pB=heroPts[f2];
-              if(Math.abs(pA.col-pB.col)+Math.abs(pA.row-pB.row)!==1)continue;
-              if(pB.trail.length===0)continue;
-              var lastB=pB.trail[pB.trail.length-1];
-              var dAB=Math.hypot(lastA[0]-lastB[0],lastA[1]-lastB[1]);
-              if(dAB<LOGO_SIZE*0.72){{
-                var la=(1-dAB/(LOGO_SIZE*0.72))*0.15*netFade;
-                ctx.strokeStyle='rgba('+rgb+','+la.toFixed(3)+')';
-                ctx.beginPath();
-                ctx.moveTo(lastA[0],lastA[1]);
-                ctx.lineTo(lastB[0],lastB[1]);
-                ctx.stroke();
-              }}
-            }}
-          }}
-        }}
-      }}
-
-      // 4) Expanding lock-in & release light rings
-      for(var pi=pulses.length-1;pi>=0;pi--){{
-        var pl=pulses[pi];
-        pl.age+=0.038;
-        if(pl.age>=1){{ pulses.splice(pi,1); continue; }}
-        var pr=pl.r0+easeOutQuint(pl.age)*pl.r0*2.8;
-        ctx.globalAlpha=(1-pl.age)*(isLight?0.30:0.44);
-        ctx.strokeStyle='rgba('+rgb+',1)';
-        ctx.lineWidth=1.15*(1-pl.age*0.5);
-        ctx.beginPath();
-        ctx.arc(pl.x,pl.y,pr,0,Math.PI*2);
-        ctx.stroke();
-      }}
-
-      // 5) Scatter Shards erupting outward from Logo #05 directly across the emerging live app!
-      if(scattering){{
-        for(var qi=0;qi<scatterShards.length;qi++){{
-          var sh=scatterShards[qi];
-          var su=Math.min(1,Math.max(0,(scatterP-sh.delay)/Math.max(0.15,1-sh.delay)));
-          if(su<=0||su>=1)continue;
-          var se=easeOutCubic(su);
-          var qx=qBez(se,sh.sx,sh.cx,sh.ex);
-          var qy=qBez(se,sh.sy,sh.cy,sh.ey);
-          sh.trail.push([qx,qy]);
-          if(sh.trail.length>6)sh.trail.shift();
-          var sAlpha=Math.min(1,su*7)*Math.pow(1-su,1.45);
-          var sr=sh.r*(1-su*0.42);
-          for(var st=0;st<sh.trail.length-1;st++){{
-            var stp=sh.trail[st];
-            var sf=(st+1)/sh.trail.length;
-            var str=sr*sf*0.75;
-            ctx.globalAlpha=sAlpha*sf*0.30;
-            ctx.drawImage(sprCore,stp[0]-str,stp[1]-str,str*2,str*2);
-          }}
-          var shr=sr*3.8;
-          ctx.globalAlpha=sAlpha*(isLight?0.42:0.65);
-          ctx.drawImage(sprHalo,qx-shr,qy-shr,shr*2,shr*2);
-          ctx.globalAlpha=sAlpha*0.95;
-          ctx.drawImage(sprCore,qx-sr,qy-sr,sr*2,sr*2);
-        }}
-      }}
-
-      // 6) The 16 Hero Archipelago Matrix Dots (Converging -> Locked Logo #05 -> 360° Scatter Outward!)
-      var sheenPos=(t-1.38)/0.68;
-      for(var hi=0;hi<heroPts.length;hi++){{
-        var hp=heroPts[hi];
-        if(!scattering){{
-          if(t<hp.tStart)continue;
-          var u2=Math.min(1,(t-hp.tStart)/Math.max(0.05,hp.tEnd-hp.tStart));
-          var e2=easeOutQuint(u2);
-          var hx=qBez(e2,hp.sx,hp.mx,hp.tx);
-          var hy=qBez(e2,hp.sy,hp.my,hp.ty);
-          hp.curX=hx; hp.curY=hy;
-          hp.trail.push([hx,hy]);
-          if(hp.trail.length>8)hp.trail.shift();
-
-          if(u2>=0.985&&!hp.locked){{
-            hp.locked=true;
-            hp.flash=Math.max(hp.flash,0.95);
-            if(hp.wgt>=0.55){{
-              pulses.push({{x:hp.tx,y:hp.ty,r0:hp.tr,age:0}});
-            }}
-          }}
-          hp.flash*=0.90;
-
-          if(u2<0.97){{
-            var trailFade=Math.min(1,(1-u2)*6);
-            for(var k2=0;k2<hp.trail.length-1;k2++){{
-              var pt=hp.trail[k2];
-              var fr=(k2+1)/hp.trail.length;
-              var rTrail=(1.4+hp.tr*0.42)*fr;
-              ctx.globalAlpha=trailFade*fr*0.34;
-              ctx.drawImage(sprCore,pt[0]-rTrail,pt[1]-rTrail,rTrail*2,rTrail*2);
-            }}
-          }}
-
-          var curR=1.6+(hp.tr-1.6)*Math.pow(e2,1.6);
-          var sheenBoost=0;
-          if(sheenPos>-0.25&&sheenPos<1.35){{
-            var sd=Math.abs(hp.diag-sheenPos);
-            if(sd<0.28){{ sheenBoost=Math.pow(1-sd/0.28,2); }}
-          }}
-          curR*=(1+hp.flash*0.14+sheenBoost*0.14);
-          hp.curR=curR;
-
-          var haloStrength=(u2<0.98?0.78:0.24+hp.wgt*0.20)+hp.flash*0.62+sheenBoost*0.68;
-          var haloR=curR*(2.4+hp.flash*1.6+sheenBoost*1.4);
-          ctx.globalAlpha=Math.min(0.85,haloStrength*(isLight?0.45:0.78));
-          ctx.drawImage(sprHalo,hx-haloR,hy-haloR,haloR*2,haloR*2);
-
-          var baseOp=u2<0.98?Math.min(1,u2*4+0.3):(0.58+hp.wgt*0.42);
-          ctx.globalAlpha=Math.min(1,baseOp+sheenBoost*0.35+hp.flash*0.25);
-          ctx.drawImage(sprCore,hx-curR,hy-curR,curR*2,curR*2);
-        }} else {{
-          // Scatter outward across the emerging live workspace!
-          var hu=Math.min(1,Math.max(0,(scatterP-hp.scDelay)/Math.max(0.18,1-hp.scDelay)));
-          var he=easeOutCubic(hu);
-          var ox=qBez(he,hp.scStartX,hp.scCtrlX,hp.scEndX);
-          var oy=qBez(he,hp.scStartY,hp.scCtrlY,hp.scEndY);
-          hp.trail.push([ox,oy]);
-          if(hp.trail.length>7)hp.trail.shift();
-
-          // Smoothly shrink Logo #05 dot into a fine luminous halftone spark as it scatters into the app
-          var outR=Math.max(1.2,hp.tr*(1-he*0.72));
-          var outAlpha=Math.pow(Math.max(0,1-hu),1.35);
-          if(outAlpha<=0.01)continue;
-
-          for(var kt=0;kt<hp.trail.length-1;kt++){{
-            var otp=hp.trail[kt];
-            var ofr=(kt+1)/hp.trail.length;
-            var otr=outR*ofr*0.8;
-            ctx.globalAlpha=outAlpha*ofr*0.34;
-            ctx.drawImage(sprCore,otp[0]-otr,otp[1]-otr,otr*2,otr*2);
-          }}
-          var ohr=outR*(3.2+he*1.4);
-          ctx.globalAlpha=outAlpha*(isLight?0.44:0.72);
-          ctx.drawImage(sprHalo,ox-ohr,oy-ohr,ohr*2,ohr*2);
-          ctx.globalAlpha=outAlpha;
-          ctx.drawImage(sprCore,ox-outR,oy-outR,outR*2,outR*2);
-        }}
-      }}
-
-      // Reveal crisp "IDX Research" wordmark once dots converge
-      if(!scattering&&t>=1.28&&!overlay.classList.contains('is-wordmark-on')){{
-        overlay.classList.add('is-wordmark-on');
-      }}
-
-      // Trigger seamless 360° scatter-through-the-app transition (NO flat fade-out!)
-      if(!scattering&&t>=2.28){{
-        enterScatter(false);
-      }}
-
-      if(running){{
-        rafId=requestAnimationFrame(renderIntro);
-      }}
-    }}
-
-    function startIntro(){{
-      var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      soundPrefOn=localStorage.getItem('idx-sound')!=='off';
-      overlay.style.display='';
-      document.documentElement.classList.add('intro-active');
-      overlay.classList.remove('is-canvas-ready','is-wordmark-on','is-scattering','is-passthrough');
-      if(rafId){{ cancelAnimationFrame(rafId); rafId=0; }}
-      running=true;
-      scattering=false;
-      startMs=0;
-      buildParticles();
-      initIntroAudio(0);
-      if(reduced){{
-        heroPts.forEach(function(hp){{ hp.tStart=0; hp.tEnd=0.01; hp.locked=true; hp.curX=hp.tx; hp.curY=hp.ty; }});
-        sparks=[];
-        overlay.classList.add('is-wordmark-on');
-        renderIntro(performance.now()+1800);
-        setTimeout(function(){{ cleanupIntro(); }},480);
-        return;
-      }}
-      rafId=requestAnimationFrame(renderIntro);
-    }}
-
-    window.IDXReplayIntro=startIntro;
-    overlay.addEventListener('click',function(){{ enterScatter(true); }});
-    document.addEventListener('keydown',function(e){{
-      if(e.key==='Escape'&&running)enterScatter(true);
-    }});
-    window.addEventListener('resize',function(){{ if(running)layoutIntro(); }},{{passive:true}});
-
-    if(document.documentElement.classList.contains('intro-active')){{
-      startIntro();
-    }}
-  }})();
-
-
-  // ---------- Customizable Watchlist (Search to Add + Hover to Remove) ----------
-  function bindWatchlist(){{
-  (function(){{
-    var wlInp=document.getElementById('wlSearchInput');
-    var wlMenu=document.getElementById('wlAcMenu');
-    var langParam='{lang_s}';
-    function escH(s){{ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }}
-    function fmtPct(v){{
-      if(v===null||v===undefined||!isFinite(v))return 'n/a';
-      return (v*100).toFixed(1)+'%';
-    }}
-    function fmtPrice(v){{
-      if(v===null||v===undefined||!isFinite(v))return 'n/a';
-      return Number(v).toLocaleString('en-US',{{minimumFractionDigits:2,maximumFractionDigits:2}});
-    }}
-    function syncEmptyState(container){{
-      if(!container)return;
-      var items=container.querySelectorAll('[data-watch-ticker]');
-      var emp=container.querySelector('.wl-empty');
-      if(items.length===0&&!emp){{
-        var d=document.createElement('div');
-        d.className='wl-empty';
-        d.textContent='Watchlist is empty. Use the search box above to add stocks.';
-        container.appendChild(d);
-      }} else if(items.length>0&&emp){{
-        emp.remove();
-      }}
-    }}
-    if(wlInp&&wlMenu&&window.bindStockAutocomplete){{
-      window.bindStockAutocomplete(wlInp,wlMenu,{{
-        onSelect:function(it){{
-          wlInp.value='';
-          var ticker=(it.ticker||'').toUpperCase();
-          var market=(it.market==='IDX')?'IDX':'US';
-          if(!ticker)return;
-          fetch('/api/watchlist/add',{{
-            method:'POST',
-            headers:{{'Content-Type':'application/json'}},
-            body:JSON.stringify({{ticker:ticker,market:market}})
-          }}).then(function(r){{ return r.json(); }}).then(function(d){{
-            if(!d||!d.ok)return;
-            var mode=wlInp.dataset.wlMode||'pills';
-            var listEl=document.getElementById('watchlistItems');
-            if(!listEl)return;
-            var existing=listEl.querySelector('[data-watch-ticker="'+d.ticker+'"]');
-            if(existing){{
-              existing.style.outline='1px solid var(--ice)';
-              setTimeout(function(){{ existing.style.outline=''; }},700);
-              return;
-            }}
-            var emp=listEl.querySelector('.wl-empty');
-            if(emp)emp.remove();
-            var pct=d.change_pct;
-            var up=pct!==null&&pct!==undefined&&pct>=0;
-            if(mode==='pills'){{
-              var wrap=document.createElement('div');
-              wrap.className='watch-pill-item';
-              wrap.dataset.watchTicker=d.ticker;
-              wrap.innerHTML='<a class="watch-pill" href="/stock/'+encodeURIComponent(d.ticker)+'?market='+encodeURIComponent(d.market)+'&lang='+encodeURIComponent(langParam)+'">'
-                +'<span class="watch-pill-left"><img class="co-logo co-logo-xs" src="/api/logo/'+encodeURIComponent(d.ticker)+'" alt="'+escH(d.ticker)+'"><span>'+escH(d.ticker)+'</span></span>'
-                +'<span class="'+(up?'watch-pill-delta-up':'watch-pill-delta-down')+'">'+fmtPct(pct)+'</span></a>'
-                +'<button type="button" class="watch-rm-btn" data-watch-rm="'+escH(d.ticker)+'" aria-label="Remove '+escH(d.ticker)+'" title="Remove '+escH(d.ticker)+' from watchlist">&times;</button>';
-              listEl.appendChild(wrap);
-            }} else {{
-              var row=document.createElement('div');
-              row.className='watchrow';
-              row.dataset.watchTicker=d.ticker;
-              var chgHtml=(pct===null||pct===undefined)?'n/a':'<span class="'+(up?'up':'down')+' stat-nums">'+(pct>0?'+':'')+(pct*100).toFixed(2)+'%</span>';
-              row.innerHTML='<a class="co-cell" href="/stock/'+encodeURIComponent(d.ticker)+'?market='+encodeURIComponent(d.market)+'&lang='+encodeURIComponent(langParam)+'">'
-                +'<img class="co-logo co-logo-xs" src="/api/logo/'+encodeURIComponent(d.ticker)+'" alt="'+escH(d.ticker)+'">'
-                +'<span class="ticker">'+escH(d.ticker)+'</span></a>'
-                +'<span class="wr-main"><span class="wr-name">'+escH(d.name||d.ticker)+'</span></span>'
-                +'<span class="wr-vals"><span class="stat-nums">'+fmtPrice(d.price)+'</span> <span class="muted xs">'+escH(d.currency||'')+'</span><br>'+chgHtml+'</span>'
-                +'<button type="button" class="watch-rm-btn" data-watch-rm="'+escH(d.ticker)+'" aria-label="Remove '+escH(d.ticker)+'" title="Remove '+escH(d.ticker)+' from watchlist">&times;</button>';
-              listEl.appendChild(row);
-            }}
-          }}).catch(function(){{}});
-        }}
-      }});
-    }}
-    document.addEventListener('click',function(e){{
-      var rm=e.target&&e.target.closest?e.target.closest('.watch-rm-btn'):null;
-      if(!rm)return;
-      e.preventDefault();
-      e.stopPropagation();
-      var ticker=rm.dataset.watchRm;
-      if(!ticker)return;
-      var item=rm.closest('[data-watch-ticker]');
-      var listEl=item&&item.parentElement;
-      if(item)item.remove();
-      syncEmptyState(listEl);
-      fetch('/api/watchlist/remove',{{
-        method:'POST',
-        headers:{{'Content-Type':'application/json'}},
-        body:JSON.stringify({{ticker:ticker}})
-      }}).catch(function(){{}});
-    }});
-  }})();
-  }}
-
-  // ---------- Customizable Workspace Boxes Engine (Drag, Swap, Presets, Add/Hide · SQLite + localStorage) ----------
-  function bindWorkspace(){{
-  (function(){{
-    var KEY='idx-hidden-widgets';
-    var LAYOUT_KEY='idx-workspace-layout';
-    var PRESET_KEY='idx-workspace-preset';
-    var DEFAULT_LAYOUT={{
-      left:[['overview'],['heatmap','capital'],['fin_flow','rsi'],['financials'],['peers'],['dcf_sandbox'],['layer2','layer3'],['exec_summary']],
-      right:[['watchlist'],['thesis_notes'],['layers_donut'],['ai_assistant'],['upload'],['news']]
-    }};
-    var ALL_WIDGET_IDS=['overview','heatmap','capital','fin_flow','rsi','financials','peers','dcf_sandbox','layer2','layer3','exec_summary','watchlist','thesis_notes','layers_donut','ai_assistant','upload','news'];
-    var RIGHT_DEFAULT_SET={{watchlist:1,thesis_notes:1,layers_donut:1,ai_assistant:1,upload:1,news:1}};
-    var PRESETS={{
-      full:{{
-        name:'Full Terminal',
-        desc:'All 17 charts, statements, DCF, filings, AI & news.',
-        hidden:[],
-        layout:DEFAULT_LAYOUT
-      }},
-      stock_reader:{{
-        name:'Stock Reader (Price & News)',
-        desc:'Clean price action, RSI, activity heatmap, watchlist, notes & news.',
-        hidden:['capital','fin_flow','financials','peers','dcf_sandbox','layer2','layer3','exec_summary','layers_donut','ai_assistant','upload'],
-        layout:{{
-          left:[['overview'],['rsi','heatmap'],['peers'],['financials'],['capital','fin_flow'],['dcf_sandbox'],['layer2','layer3'],['exec_summary']],
-          right:[['watchlist'],['news'],['thesis_notes'],['ai_assistant'],['layers_donut'],['upload']]
-        }}
-      }},
-      tech_numbers:{{
-        name:'Technical & Numbers Analyst',
-        desc:'Charts, RSI, heatmap, financials, multiples & live DCF valuation.',
-        hidden:['layer2','layer3','exec_summary','layers_donut','ai_assistant','upload','news','thesis_notes'],
-        layout:{{
-          left:[['overview'],['rsi','heatmap'],['fin_flow','capital'],['financials'],['peers'],['dcf_sandbox'],['layer2','layer3'],['exec_summary']],
-          right:[['watchlist'],['thesis_notes'],['layers_donut'],['ai_assistant'],['upload'],['news']]
-        }}
-      }},
-      fundamental:{{
-        name:'Fundamental Deep-Dive',
-        desc:'Financials, DCF sandbox, peers, MD&A, ESG, executive summary & filing AI.',
-        hidden:['heatmap','rsi','news'],
-        layout:{{
-          left:[['overview'],['financials'],['dcf_sandbox'],['peers'],['layer2','layer3'],['exec_summary'],['fin_flow','capital'],['heatmap','rsi']],
-          right:[['watchlist'],['thesis_notes'],['ai_assistant'],['layers_donut'],['upload'],['news']]
-        }}
-      }},
-      exec_minimal:{{
-        name:'Executive Brief (Minimal)',
-        desc:'Focused 1-screen decision view: chart, summary, peers, AI & notes.',
-        hidden:['heatmap','capital','fin_flow','rsi','financials','dcf_sandbox','layer2','layer3','layers_donut','upload','news'],
-        layout:{{
-          left:[['overview'],['exec_summary'],['peers'],['financials'],['dcf_sandbox'],['heatmap','capital'],['fin_flow','rsi'],['layer2','layer3']],
-          right:[['watchlist'],['thesis_notes'],['ai_assistant'],['layers_donut'],['upload'],['news']]
-        }}
-      }}
-    }};
-    var PRESET_ORDER=['full','stock_reader','tech_numbers','fundamental','exec_minimal'];
-    var toastTimer=null;
-    var draggingId=null;
-
-    function cloneLayout(l){{
-      return JSON.parse(JSON.stringify(l||DEFAULT_LAYOUT));
-    }}
-    function normalizeLayout(raw){{
-      if(!raw||typeof raw!=='object'||!Array.isArray(raw.left)||!Array.isArray(raw.right))return cloneLayout(DEFAULT_LAYOUT);
-      var seen=new Set();
-      function cleanCol(col){{
-        var out=[];
-        col.forEach(function(slot){{
-          var arr=Array.isArray(slot)?slot:[slot];
-          var row=[];
-          arr.forEach(function(id){{
-            if(typeof id==='string'&&ALL_WIDGET_IDS.indexOf(id)!==-1&&!seen.has(id)){{
-              seen.add(id);
-              row.push(id);
-            }}
-          }});
-          if(row.length)out.push(row.slice(0,2));
-        }});
-        return out;
-      }}
-      var res={{left:cleanCol(raw.left),right:cleanCol(raw.right)}};
-      ALL_WIDGET_IDS.forEach(function(id){{
-        if(!seen.has(id)){{
-          (RIGHT_DEFAULT_SET[id]?res.right:res.left).push([id]);
-          seen.add(id);
-        }}
-      }});
-      return res;
-    }}
-    function readLocalHidden(){{
-      try{{
-        var v=JSON.parse(localStorage.getItem(KEY)||'[]');
-        return Array.isArray(v)?v:[];
-      }}catch(e){{ return []; }}
-    }}
-    function readLocalLayout(){{
-      try{{
-        var raw=localStorage.getItem(LAYOUT_KEY);
-        return raw?normalizeLayout(JSON.parse(raw)):cloneLayout(DEFAULT_LAYOUT);
-      }}catch(e){{ return cloneLayout(DEFAULT_LAYOUT); }}
-    }}
-    var hidden=new Set(readLocalHidden());
-    var layout=readLocalLayout();
-    var activePreset=localStorage.getItem(PRESET_KEY)||'';
-
-    function persist(includeLayout){{
-      var arr=Array.from(hidden);
-      try{{ localStorage.setItem(KEY,JSON.stringify(arr)); }}catch(e){{}}
-      try{{ localStorage.setItem(PRESET_KEY,activePreset||''); }}catch(e){{}}
-      var payload={{hidden:arr}};
-      if(includeLayout){{
-        try{{ localStorage.setItem(LAYOUT_KEY,JSON.stringify(layout)); }}catch(e){{}}
-        payload.layout=layout;
-      }}
-      return fetch('/api/prefs/widgets',{{
-        method:'POST',
-        headers:{{'Content-Type':'application/json'}},
-        body:JSON.stringify(payload)
-      }}).catch(function(){{}});
-    }}
-
-    function ensurePanelControls(panel){{
-      if(panel.dataset.wsBound==='1')return;
-      panel.dataset.wsBound='1';
-      var id=panel.dataset.widget;
-      var head=panel.querySelector('.panel-head')||panel.querySelector('.chart-topbar');
-      if(head){{
-        var grip=document.createElement('span');
-        grip.className='widget-drag-handle';
-        grip.title='Drag to move or swap with another box';
-        grip.setAttribute('aria-label','Drag to reorder');
-        grip.innerHTML='<svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3" r="1.25"/><circle cx="8.5" cy="3" r="1.25"/><circle cx="3.5" cy="7" r="1.25"/><circle cx="8.5" cy="7" r="1.25"/><circle cx="3.5" cy="11" r="1.25"/><circle cx="8.5" cy="11" r="1.25"/></svg>';
-        grip.addEventListener('mousedown',function(){{ panel.dataset.gripDown='1'; }});
-        var titleAnchor=head.querySelector('.panel-head-left')||head.querySelector('.panel-title')||head.querySelector('.asset-badge');
-        if(titleAnchor){{
-          titleAnchor.insertBefore(grip,titleAnchor.firstChild);
-        }} else {{
-          head.insertBefore(grip,head.firstChild);
-        }}
-
-        var hideBtn=head.querySelector('.widget-hide-btn');
-        if(hideBtn&&hideBtn.parentElement){{
-          var swapBtn=document.createElement('button');
-          swapBtn.type='button';
-          swapBtn.className='widget-swap-btn';
-          swapBtn.title='Swap Left ↔ Right in this row';
-          swapBtn.setAttribute('aria-label','Swap position');
-          swapBtn.innerHTML='&#8644;';
-          swapBtn.addEventListener('click',function(ev){{
-            ev.preventDefault();
-            ev.stopPropagation();
-            swapWithPairSibling(id);
-          }});
-          hideBtn.parentElement.insertBefore(swapBtn,hideBtn);
-        }}
-      }}
-      panel.setAttribute('draggable','true');
-      panel.addEventListener('dragstart',function(e){{
-        var allow=panel.dataset.gripDown==='1'||document.body.classList.contains('is-editing-layout');
-        if(!allow){{
-          var t=e.target;
-          if(t&&t.closest&&t.closest('a,button,input,textarea,select,svg,table')){{ e.preventDefault(); return; }}
-          if(!(t&&t.closest&&t.closest('.panel-head,.chart-topbar'))){{ e.preventDefault(); return; }}
-        }}
-        panel.dataset.gripDown='0';
-        draggingId=id;
-        panel.classList.add('is-dragging');
-        document.body.classList.add('is-dragging-any');
-        if(e.dataTransfer){{
-          e.dataTransfer.effectAllowed='move';
-          e.dataTransfer.setData('text/plain',id);
-        }}
-      }});
-      panel.addEventListener('dragend',function(){{
-        panel.dataset.gripDown='0';
-        draggingId=null;
-        panel.classList.remove('is-dragging');
-        document.body.classList.remove('is-dragging-any');
-        document.querySelectorAll('.is-drop-target').forEach(function(x){{ x.classList.remove('is-drop-target'); }});
-      }});
-      panel.addEventListener('dragover',function(e){{
-        if(!draggingId||draggingId===id)return;
-        e.preventDefault();
-        if(e.dataTransfer)e.dataTransfer.dropEffect='move';
-        panel.classList.add('is-drop-target');
-      }});
-      panel.addEventListener('dragleave',function(e){{
-        if(!panel.contains(e.relatedTarget))panel.classList.remove('is-drop-target');
-      }});
-      panel.addEventListener('drop',function(e){{
-        e.preventDefault();
-        panel.classList.remove('is-drop-target');
-        var src=draggingId||(e.dataTransfer&&e.dataTransfer.getData('text/plain'));
-        if(!src||src===id)return;
-        swapWidgets(src,id);
-      }});
-    }}
-
-    function flashWidget(id){{
-      var el=document.querySelector('[data-widget="'+id+'"]');
-      if(!el)return;
-      el.classList.remove('is-just-swapped');
-      void el.offsetWidth;
-      el.classList.add('is-just-swapped');
-    }}
-
-    function swapWidgets(idA,idB){{
-      var posA=null,posB=null;
-      ['left','right'].forEach(function(col){{
-        layout[col].forEach(function(row,ri){{
-          row.forEach(function(w,ci){{
-            if(w===idA)posA={{col:col,ri:ri,ci:ci}};
-            if(w===idB)posB={{col:col,ri:ri,ci:ci}};
-          }});
-        }});
-      }});
-      if(!posA||!posB)return;
-      layout[posA.col][posA.ri][posA.ci]=idB;
-      layout[posB.col][posB.ri][posB.ci]=idA;
-      activePreset='';
-      applyDomOrder();
-      applyVisibility();
-      persist(true);
-      flashWidget(idA);
-      flashWidget(idB);
-    }}
-
-    function swapWithPairSibling(id){{
-      var sibling=null;
-      ['left','right'].forEach(function(col){{
-        layout[col].forEach(function(row){{
-          if(row.length===2){{
-            if(row[0]===id)sibling=row[1];
-            else if(row[1]===id)sibling=row[0];
-          }}
-        }});
-      }});
-      if(sibling)swapWidgets(id,sibling);
-    }}
-
-    function moveWidgetToCol(id,targetCol){{
-      ['left','right'].forEach(function(col){{
-        layout[col]=layout[col].map(function(row){{
-          return row.filter(function(w){{ return w!==id; }});
-        }}).filter(function(row){{ return row.length>0; }});
-      }});
-      layout[targetCol].push([id]);
-      activePreset='';
-      applyDomOrder();
-      applyVisibility();
-      persist(true);
-      flashWidget(id);
-    }}
-
-    function applyDomOrder(){{
-      var grid=document.getElementById('wsGrid');
-      if(!grid)return;
-      var leftCol=grid.querySelector('[data-ws-col="left"]');
-      var rightCol=grid.querySelector('[data-ws-col="right"]');
-      if(!leftCol||!rightCol)return;
-      var byId={{}};
-      grid.querySelectorAll('[data-widget]').forEach(function(el){{
-        ensurePanelControls(el);
-        byId[el.dataset.widget]=el;
-      }});
-      function rebuildCol(colEl,rows,colKey){{
-        var dz=colEl.querySelector('.ws-col-dropzone');
-        while(colEl.firstChild)colEl.removeChild(colEl.firstChild);
-        rows.forEach(function(row){{
-          var els=row.map(function(id){{ return byId[id]; }}).filter(Boolean);
-          if(!els.length)return;
-          if(els.length===2){{
-            var split=document.createElement('div');
-            split.className='bento-split';
-            els.forEach(function(el){{
-              var sb=el.querySelector('.widget-swap-btn');
-              if(sb)sb.style.display='';
-              split.appendChild(el);
-            }});
-            colEl.appendChild(split);
-          }} else {{
-            var sb=els[0].querySelector('.widget-swap-btn');
-            if(sb)sb.style.display='none';
-            colEl.appendChild(els[0]);
-          }}
-        }});
-        if(!dz){{
-          dz=document.createElement('div');
-          dz.className='ws-col-dropzone';
-          dz.dataset.dropCol=colKey;
-          dz.textContent='Drop any box here to move to '+(colKey==='left'?'Left':'Right')+' column';
-          dz.addEventListener('dragover',function(e){{
-            if(!draggingId)return;
-            e.preventDefault();
-            dz.classList.add('is-drop-target');
-          }});
-          dz.addEventListener('dragleave',function(){{ dz.classList.remove('is-drop-target'); }});
-          dz.addEventListener('drop',function(e){{
-            e.preventDefault();
-            dz.classList.remove('is-drop-target');
-            var src=draggingId||(e.dataTransfer&&e.dataTransfer.getData('text/plain'));
-            if(src)moveWidgetToCol(src,colKey);
-          }});
-        }}
-        colEl.appendChild(dz);
-      }}
-      rebuildCol(leftCol,layout.left,'left');
-      rebuildCol(rightCol,layout.right,'right');
-    }}
-
-    function showToastMsg(html){{
-      var toast=document.getElementById('undoToast');
-      if(!toast)return;
-      toast.innerHTML=html;
-      toast.classList.add('is-open');
-      clearTimeout(toastTimer);
-      toastTimer=setTimeout(function(){{ toast.classList.remove('is-open'); }},4200);
-    }}
-
-    function syncWorkspaceToolbar(){{
-      var countEl=document.getElementById('wsHiddenCount');
-      if(countEl){{
-        var n=hidden.size;
-        countEl.textContent=n>0?(n+' hidden'):'All visible';
-        countEl.style.display=n>0?'':'none';
-      }}
-      var pList=document.getElementById('wsPresetList');
-      if(pList){{
-        var ph='';
-        PRESET_ORDER.forEach(function(k){{
-          var p=PRESETS[k];
-          if(!p)return;
-          var visCnt=ALL_WIDGET_IDS.length-p.hidden.length;
-          var isAct=activePreset===k?' is-active':'';
-          ph+='<button type="button" class="ws-preset-item'+isAct+'" data-apply-preset="'+k+'">'
-            +'<span class="ws-preset-top"><strong>'+p.name+'</strong><span class="badge">'+visCnt+' boxes</span></span>'
-            +'<span class="ws-preset-desc">'+p.desc+'</span>'
-            +'</button>';
-        }});
-        pList.innerHTML=ph;
-        pList.querySelectorAll('[data-apply-preset]').forEach(function(b){{
-          b.addEventListener('click',function(){{
-            var pk=b.dataset.applyPreset;
-            window.IDXWidgets.applyPreset(pk);
-            var pm=document.getElementById('wsPresetMenu');
-            if(pm)pm.classList.remove('is-open');
-          }});
-        }});
-      }}
-      var menu=document.getElementById('wsAddMenu');
-      if(menu){{
-        var list=menu.querySelector('#wsAddList');
-        if(list){{
-          var grid=document.getElementById('wsGrid');
-          if(!grid)return;
-          var html='';
-          ALL_WIDGET_IDS.forEach(function(id){{
-            var el=grid.querySelector('[data-widget="'+id+'"]');
-            if(!el)return;
-            var lbl=el.dataset.widgetLabel||id;
-            var on=!hidden.has(id);
-            html+='<label class="ws-add-item"><span>'+String(lbl).replace(/</g,'&lt;')+'</span><input type="checkbox" data-ws-toggle="'+id+'"'+(on?' checked':'')+'></label>';
-          }});
-          list.innerHTML=html;
-          list.querySelectorAll('[data-ws-toggle]').forEach(function(cb){{
-            cb.addEventListener('change',function(){{
-              if(cb.checked)window.IDXWidgets.show(cb.dataset.wsToggle);
-              else window.IDXWidgets.hide(cb.dataset.wsToggle);
-            }});
-          }});
-        }}
-      }}
-    }}
-
-    function applyVisibility(){{
-      document.querySelectorAll('[data-widget]').forEach(function(el){{
-        el.classList.toggle('is-widget-hidden',hidden.has(el.dataset.widget));
-      }});
-      document.querySelectorAll('.bento-split').forEach(function(sp){{
-        var kids=Array.prototype.slice.call(sp.children).filter(function(c){{ return c.hasAttribute('data-widget'); }});
-        if(!kids.length)return;
-        var vis=kids.filter(function(c){{ return !c.classList.contains('is-widget-hidden'); }}).length;
-        sp.classList.toggle('is-widget-hidden',vis===0);
-        sp.classList.toggle('is-single',vis===1);
-        kids.forEach(function(k){{
-          var sb=k.querySelector('.widget-swap-btn');
-          if(sb)sb.style.display=(vis===2)?'':'none';
-        }});
-      }});
-      document.querySelectorAll('.bento-grid').forEach(function(grid){{
-        var cols=Array.prototype.slice.call(grid.children).filter(function(c){{ return c.classList.contains('col-stack'); }});
-        if(cols.length!==2)return;
-        var visibleCols=0;
-        cols.forEach(function(col){{
-          var panels=Array.prototype.slice.call(col.querySelectorAll('[data-widget]'));
-          if(!panels.length){{ visibleCols++; return; }}
-          var hasVis=panels.some(function(p){{ return !p.classList.contains('is-widget-hidden'); }});
-          col.classList.toggle('is-widget-hidden',!hasVis&&!document.body.classList.contains('is-editing-layout'));
-          if(hasVis||document.body.classList.contains('is-editing-layout'))visibleCols++;
-        }});
-        grid.classList.toggle('is-single-col',visibleCols<=1);
-      }});
-      syncWorkspaceToolbar();
-    }}
-
-    function showUndoToast(id,label){{
-      showToastMsg('<span>Hid <strong>'+String(label||id).replace(/</g,'&lt;')+'</strong></span>'
-        +'<button type="button" class="btn btn-sm btn-primary" id="toastUndoBtn">Undo</button>'
-        +'<a class="btn btn-sm" href="/settings?lang={lang_s}#customize-workspace">Settings</a>');
-      var ub=document.getElementById('toastUndoBtn');
-      if(ub)ub.addEventListener('click',function(){{
-        window.IDXWidgets.show(id);
-        var toast=document.getElementById('undoToast');
-        if(toast)toast.classList.remove('is-open');
-      }});
-    }}
-
-    window.IDXWidgets={{
-      getHidden:function(){{ return Array.from(hidden); }},
-      isHidden:function(id){{ return hidden.has(id); }},
-      getLayout:function(){{ return cloneLayout(layout); }},
-      getPresets:function(){{ return PRESETS; }},
-      getAllIds:function(){{ return ALL_WIDGET_IDS.slice(); }},
-      swap:swapWidgets,
-      applyPreset:function(key){{
-        var p=PRESETS[key];
-        if(!p)return;
-        hidden=new Set(p.hidden||[]);
-        layout=normalizeLayout(cloneLayout(p.layout||DEFAULT_LAYOUT));
-        activePreset=key;
-        applyDomOrder();
-        applyVisibility();
-        var pr=persist(true);
-        showToastMsg('<span>Applied preset <strong>'+p.name+'</strong></span><button type="button" class="btn btn-sm" id="toastPresetReset">Reset</button>');
-        var rb=document.getElementById('toastPresetReset');
-        if(rb)rb.addEventListener('click',function(){{ window.IDXWidgets.resetAll(); }});
-        window.dispatchEvent(new CustomEvent('idx-widgets-synced',{{detail:Array.from(hidden)}}));
-        return pr;
-      }},
-      hide:function(id,label){{
-        hidden.add(id);
-        activePreset='';
-        applyVisibility();
-        persist(false);
-        if(label)showUndoToast(id,label);
-      }},
-      show:function(id){{
-        hidden.delete(id);
-        activePreset='';
-        applyVisibility();
-        persist(false);
-      }},
-      setHidden:function(list){{
-        hidden=new Set(Array.isArray(list)?list:[]);
-        activePreset='';
-        applyVisibility();
-        return persist(false);
-      }},
-      resetAll:function(){{
-        hidden=new Set();
-        layout=cloneLayout(DEFAULT_LAYOUT);
-        activePreset='full';
-        applyDomOrder();
-        applyVisibility();
-        return persist(true);
-      }},
-      apply:function(){{ applyDomOrder(); applyVisibility(); }}
-    }};
-
-    document.addEventListener('click',function(e){{
-      var btn=e.target&&e.target.closest?e.target.closest('.widget-hide-btn'):null;
-      if(btn){{
-        var panel=btn.closest('[data-widget]');
-        if(panel)window.IDXWidgets.hide(panel.dataset.widget,panel.dataset.widgetLabel||panel.dataset.widget);
-        return;
-      }}
-      var editBtn=e.target&&e.target.closest?e.target.closest('#wsEditToggleBtn'):null;
-      if(editBtn){{
-        var on=document.body.classList.toggle('is-editing-layout');
-        editBtn.textContent=on?'Done':'Customize Layout';
-        editBtn.classList.toggle('btn-primary',on);
-        applyVisibility();
-        return;
-      }}
-      var presetBtn=e.target&&e.target.closest?e.target.closest('#wsPresetBtn'):null;
-      if(presetBtn){{
-        var pm=document.getElementById('wsPresetMenu');
-        var am=document.getElementById('wsAddMenu');
-        if(am)am.classList.remove('is-open');
-        if(pm){{ syncWorkspaceToolbar(); pm.classList.toggle('is-open'); }}
-        return;
-      }}
-      var addBtn=e.target&&e.target.closest?e.target.closest('#wsAddBoxBtn'):null;
-      if(addBtn){{
-        var menu=document.getElementById('wsAddMenu');
-        var pm2=document.getElementById('wsPresetMenu');
-        if(pm2)pm2.classList.remove('is-open');
-        if(menu){{
-          syncWorkspaceToolbar();
-          menu.classList.toggle('is-open');
-        }}
-        return;
-      }}
-      var resetBtn=e.target&&e.target.closest?e.target.closest('#wsResetLayoutBtn'):null;
-      if(resetBtn){{
-        window.IDXWidgets.resetAll();
-        return;
-      }}
-      var addWrap=e.target&&e.target.closest?e.target.closest('.ws-add-wrap'):null;
-      if(!addWrap){{
-        var m1=document.getElementById('wsAddMenu');
-        var m2=document.getElementById('wsPresetMenu');
-        if(m1)m1.classList.remove('is-open');
-        if(m2)m2.classList.remove('is-open');
-      }}
-    }});
-
-    applyDomOrder();
-    applyVisibility();
-    fetch('/api/prefs/widgets').then(function(r){{ return r.json(); }}).then(function(d){{
-      if(!d)return;
-      if(Array.isArray(d.hidden)){{
-        hidden=new Set(d.hidden);
-        try{{ localStorage.setItem(KEY,JSON.stringify(d.hidden)); }}catch(e){{}}
-      }}
-      if(d.layout&&typeof d.layout==='object'){{
-        layout=normalizeLayout(d.layout);
-        try{{ localStorage.setItem(LAYOUT_KEY,JSON.stringify(layout)); }}catch(e){{}}
-      }}
-      applyDomOrder();
-      applyVisibility();
-      window.dispatchEvent(new CustomEvent('idx-widgets-synced',{{detail:Array.from(hidden)}}));
-    }}).catch(function(){{}});
-  }})();
-  }}
-
-  // ---------- Live Streaming SSE Filing Q&A (Pre-Analyzed Brief + FTS5) ----------
-  function bindQa(){{
-  (function(){{
-    var panel=document.getElementById('ai-assistant');
-    var form=document.getElementById('qaAjaxForm');
-    var inp=document.getElementById('qaInput');
-    var feed=document.getElementById('qa-feed');
-    var sendBtn=document.getElementById('qaSendBtn');
-    var stopBtn=document.getElementById('qaStopBtn');
-    var briefPill=document.getElementById('qaBriefPill');
-    if(!panel||!form||!inp||!feed)return;
-    var ticker=panel.dataset.qaTicker||'';
-    var market=panel.dataset.qaMarket||'IDX';
-    var busy=false;
-    var activeCtrl=null;
-
-    function escH(s){{ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }}
-    function inlineMd(line){{
-      var s=escH(line);
-      s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
-      s=s.replace(/__([^_]+)__/g,'<strong>$1</strong>');
-      s=s.replace(/`([^`]+)`/g,'<code>$1</code>');
-      s=s.replace(/\*([^\s*][^*]*)\*/g,'<em>$1</em>');
-      s=s.replace(/\[((?:Annual|ESG|Financials?|Statements|MD&amp;A|Risk Factors|p\.\d+)[^\]]{{0,24}})\]/gi,'<span class="qa-cite">[$1]</span>');
-      return s;
-    }}
-    function renderMdLive(raw, streaming){{
-      var lines=String(raw||'').split(/\r?\n/);
-      var html='', inList=false;
-      for(var i=0;i<lines.length;i++){{
-        var ln=lines[i].trim();
-        if(!ln){{ if(inList){{ html+='</ul>'; inList=false; }} continue; }}
-        var m=ln.match(/^[-*•]\s+(.*)$/);
-        if(m){{
-          if(!inList){{ html+='<ul>'; inList=true; }}
-          html+='<li>'+inlineMd(m[1])+'</li>';
-        }}else{{
-          if(inList){{ html+='</ul>'; inList=false; }}
-          html+='<p>'+inlineMd(ln)+'</p>';
-        }}
-      }}
-      if(inList) html+='</ul>';
-      if(streaming){{
-        if(!html) html='<p><span class="qa-stream-cursor"></span></p>';
-        else if(html.endsWith('</p>')) html=html.slice(0,-4)+'<span class="qa-stream-cursor"></span></p>';
-        else if(html.endsWith('</li></ul>')) html=html.slice(0,-10)+'<span class="qa-stream-cursor"></span></li></ul>';
-        else html+='<span class="qa-stream-cursor"></span>';
-      }}
-      return html;
-    }}
-    function setStreamingUi(on){{
-      busy=on;
-      if(stopBtn) stopBtn.classList.toggle('is-active', on);
-      if(sendBtn) sendBtn.style.display=on?'none':'';
-    }}
-    if(stopBtn){{
-      stopBtn.addEventListener('click',function(){{
-        if(activeCtrl){{ try{{ activeCtrl.abort(); }}catch(e){{}} }}
-      }});
-    }}
-    function scrollNearBottom(){{
-      if(feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140){{
-        feed.scrollTop=feed.scrollHeight;
-      }}
-    }}
-    function askAjax(q){{
-      q=String(q||'').trim();
-      if(!q||busy)return;
-      setStreamingUi(true);
-      var uDiv=document.createElement('div');
-      uDiv.className='qa-msg qa-msg-user';
-      uDiv.innerHTML=escH(q)+'<span class="qa-meta">You</span>';
-      feed.appendChild(uDiv);
-      var bDiv=document.createElement('div');
-      bDiv.className='qa-msg qa-msg-bot is-streaming';
-      var bodyEl=document.createElement('div');
-      bodyEl.className='qa-body';
-      bodyEl.innerHTML='<p>Searching pre-analyzed brief &amp; filings<span class="qa-stream-cursor"></span></p>';
-      var metaEl=document.createElement('span');
-      metaEl.className='qa-meta';
-      metaEl.textContent='Streaming…';
-      bDiv.appendChild(bodyEl);
-      bDiv.appendChild(metaEl);
-      feed.appendChild(bDiv);
-      feed.scrollTop=feed.scrollHeight;
-      inp.value='';
-
-      var acc='';
-      var finalMode='Grounded';
-      var gotDone=false;
-      var ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
-      activeCtrl=ctrl;
-
-      fetch('/api/qa/stream',{{
-        method:'POST',
-        headers:{{'Content-Type':'application/json','Accept':'text/event-stream'}},
-        body:JSON.stringify({{ticker:ticker,market:market,question:q}}),
-        signal:ctrl?ctrl.signal:undefined
-      }}).then(function(resp){{
-        if(!resp.ok||!resp.body||!resp.body.getReader){{
-          throw new Error('stream_unavailable');
-        }}
-        var reader=resp.body.getReader();
-        var dec=new TextDecoder('utf-8');
-        var buf='';
-        var curEvent='message';
-        function pump(){{
-          return reader.read().then(function(res){{
-            if(res.done){{
-              if(!gotDone){{
-                bDiv.classList.remove('is-streaming');
-                bodyEl.innerHTML=renderMdLive(acc||'No response.', false);
-                metaEl.textContent=finalMode;
-              }}
-              return;
-            }}
-            buf+=dec.decode(res.value,{{stream:true}});
-            var parts=buf.split('\n');
-            buf=parts.pop();
-            for(var i=0;i<parts.length;i++){{
-              var ln=parts[i].replace(/\r$/,'');
-              if(ln===''){{ curEvent='message'; continue; }}
-              if(ln.indexOf('event:')===0){{ curEvent=ln.slice(6).trim(); continue; }}
-              if(ln.indexOf('data:')===0){{
-                var rawD=ln.slice(5).trim();
-                if(!rawD)continue;
-                var obj=null;
-                try{{ obj=JSON.parse(rawD); }}catch(e){{ continue; }}
-                if(curEvent==='meta'){{
-                  finalMode=obj.mode||finalMode;
-                  metaEl.textContent=finalMode+' · streaming…';
-                  if(briefPill&&obj.brief_label) briefPill.textContent=obj.brief_label;
-                }}else if(curEvent==='delta'){{
-                  acc+=(obj.text||'');
-                  bodyEl.innerHTML=renderMdLive(acc, true);
-                  scrollNearBottom();
-                }}else if(curEvent==='done'){{
-                  gotDone=true;
-                  bDiv.classList.remove('is-streaming');
-                  bodyEl.innerHTML=obj.answer_html||renderMdLive(acc, false);
-                  metaEl.textContent=obj.mode||finalMode;
-                  scrollNearBottom();
-                }}else if(curEvent==='error'){{
-                  gotDone=true;
-                  bDiv.classList.remove('is-streaming');
-                  bodyEl.innerHTML='<p>'+escH(obj.message||'Error generating response.')+'</p>';
-                  metaEl.textContent='Error';
-                }}
-              }}
-            }}
-            return pump();
-          }});
-        }}
-        return pump();
-      }}).catch(function(err){{
-        bDiv.classList.remove('is-streaming');
-        if(err&&err.name==='AbortError'){{
-          bodyEl.innerHTML=renderMdLive(acc||'_Stopped._', false);
-          metaEl.textContent=finalMode+' · stopped';
-          return;
-        }}
-        // Fallback to non-streaming /api/qa if streaming was blocked
-        return fetch('/api/qa',{{
-          method:'POST',
-          headers:{{'Content-Type':'application/json'}},
-          body:JSON.stringify({{ticker:ticker,market:market,question:q}})
-        }}).then(function(r){{ return r.json(); }}).then(function(d){{
-          if(d&&d.ok){{
-            bodyEl.innerHTML=d.answer_html||'<p>No response.</p>';
-            metaEl.textContent=d.mode||'Grounded';
-          }}else{{
-            bodyEl.innerHTML='<p>Could not answer right now. Try again.</p>';
-            metaEl.textContent='Error';
-          }}
-          feed.scrollTop=feed.scrollHeight;
-        }}).catch(function(){{
-          bodyEl.innerHTML='<p>Connection interrupted. Please retry.</p>';
-          metaEl.textContent='Offline';
-        }});
-      }}).finally(function(){{
-        activeCtrl=null;
-        setStreamingUi(false);
-        inp.focus();
-      }});
-    }}
-    form.addEventListener('submit',function(e){{
-      e.preventDefault();
-      askAjax(inp.value);
-    }});
-    panel.querySelectorAll('.qa-chip-ajax').forEach(function(chip){{
-      chip.addEventListener('click',function(e){{
-        if(e.ctrlKey||e.metaKey||e.shiftKey)return;
-        e.preventDefault();
-        askAjax(chip.dataset.qaQ||chip.textContent);
-      }});
-    }});
-  }})();
-  }}
-
-  // ---------- Live Interactive Valuation / DCF Sandbox ----------
-  function bindDcf(){{
-  (function(){{
-    var box=document.getElementById('dcfSandbox');
-    if(!box||!box.dataset.dcf)return;
-    var cfg;
-    try{{ cfg=JSON.parse(box.dataset.dcf); }}catch(e){{ return; }}
-    var s1=document.getElementById('dcfS1'), s2=document.getElementById('dcfS2'),
-        s3=document.getElementById('dcfS3'), s4=document.getElementById('dcfS4');
-    var v1=document.getElementById('dcfV1'), v2=document.getElementById('dcfV2'),
-        v3=document.getElementById('dcfV3'), v4=document.getElementById('dcfV4');
-    var fvEl=document.getElementById('dcfFv'), upEl=document.getElementById('dcfUp'),
-        mosEl=document.getElementById('dcfMos'), verdEl=document.getElementById('dcfVerd'),
-        subEl=document.getElementById('dcfSub'), xlBtn=document.getElementById('dcfExportBtn');
-    if(!s1||!s2||!s3||!s4)return;
-    var isIdr=(cfg.currency||'').toUpperCase()==='IDR';
-    function fmtP(x){{
-      if(!isFinite(x))return 'n/a';
-      return x.toLocaleString('en-US',{{minimumFractionDigits:isIdr?0:2,maximumFractionDigits:isIdr?0:2}});
-    }}
-    function fmtBig(x){{
-      if(!isFinite(x))return 'n/a';
-      var a=Math.abs(x), sign=x<0?'-':'';
-      if(a>=1e12)return sign+(a/1e12).toFixed(2)+'T';
-      if(a>=1e9)return sign+(a/1e9).toFixed(2)+'B';
-      if(a>=1e6)return sign+(a/1e6).toFixed(1)+'M';
-      return sign+a.toFixed(0);
-    }}
-    function recalc(){{
-      var p1=parseFloat(s1.value), p2=parseFloat(s2.value), p3=parseFloat(s3.value), p4=parseFloat(s4.value);
-      if(v1)v1.textContent=p1.toFixed(1)+'%';
-      if(v2)v2.textContent=p2.toFixed(1)+'%';
-      if(v3)v3.textContent=p3.toFixed(1)+'%';
-      if(v4)v4.textContent=(cfg.is_bank?(p4>=0?'+':'')+p4.toFixed(0)+'%':p4.toFixed(1)+'%');
-
-      var fv=NaN, subTxt='';
-      if(cfg.is_bank){{
-        var roe=p1/100, coe=p2/100, g=Math.min(p3/100, coe-0.01);
-        var bvps=cfg.bvps*(1+p4/100);
-        var jpbv=Math.max(0.2,Math.min(6.0,(roe-g)/Math.max(0.01,coe-g)));
-        fv=bvps*jpbv;
-        subTxt='Justified P/B: <strong>'+jpbv.toFixed(2)+'x</strong> · Adj. BVPS: <strong>'+cfg.currency+' '+fmtP(bvps)+'</strong>';
-      }} else {{
-        var gr=p1/100, em=p2/100, wacc=p3/100, tg=Math.min(p4/100, wacc-0.01);
-        var rev=cfg.rev, wcPrev=(cfg.wc_days/365)*rev, pvSum=0, lastFcff=0;
-        for(var i=1;i<=5;i++){{
-          rev*=(1+gr);
-          var ebitda=rev*em;
-          var da=rev*cfg.da_pct;
-          var nopat=(ebitda-da)*(1-cfg.tax);
-          var capex=rev*cfg.capex_pct;
-          var wcNow=(cfg.wc_days/365)*rev;
-          var fcff=nopat+da-capex-(wcNow-wcPrev);
-          wcPrev=wcNow;
-          pvSum+=fcff/Math.pow(1+wacc,i);
-          lastFcff=fcff;
-        }}
-        var term=(wacc>tg)?(lastFcff*(1+tg)/(wacc-tg)):(lastFcff*10);
-        var ev=pvSum+term/Math.pow(1+wacc,5);
-        var eq=ev-cfg.net_debt;
-        fv=cfg.shares>0?(eq/cfg.shares):NaN;
-        subTxt='Implied EV: <strong>'+cfg.currency+' '+fmtBig(ev)+'</strong> · Equity Value: <strong>'+cfg.currency+' '+fmtBig(eq)+'</strong>';
-      }}
-      var cp=cfg.price;
-      var mos=fv*(cfg.is_bank?0.80:0.75);
-      if(fvEl)fvEl.textContent=isFinite(fv)?(cfg.currency+' '+fmtP(fv)):'n/a';
-      if(mosEl)mosEl.textContent=isFinite(mos)?(cfg.currency+' '+fmtP(mos)):'n/a';
-      if(subEl)subEl.innerHTML=subTxt;
-      if(cp>0&&isFinite(fv)){{
-        var up=(fv/cp-1)*100;
-        if(upEl){{
-          upEl.textContent=(up>=0?'+':'')+up.toFixed(1)+'%';
-          upEl.className='dcf-kpi-v '+(up>=5?'up':(up<=-5?'down':'flat'));
-        }}
-        var vTxt='HOLD', vCls='badge';
-        if(up>=20){{ vTxt='BUY · Undervalued'; vCls='badge green'; }}
-        else if(up<=-15){{ vTxt='SELL · Overvalued'; vCls='badge red'; }}
-        else {{ vTxt='HOLD · Fairly Valued'; vCls='badge amber'; }}
-        if(verdEl){{ verdEl.textContent=vTxt; verdEl.className=vCls; }}
-      }}
-      if(xlBtn){{
-        var qs='?market='+encodeURIComponent(cfg.market);
-        if(!cfg.is_bank){{
-          qs+='&growth='+(p1/100).toFixed(4)+'&wacc='+(p3/100).toFixed(4)+'&terminal='+(p4/100).toFixed(4);
-        }} else {{
-          qs+='&terminal='+(p3/100).toFixed(4);
-        }}
-        xlBtn.href='/model/'+encodeURIComponent(cfg.ticker)+qs;
-      }}
-    }}
-    [s1,s2,s3,s4].forEach(function(sl){{ sl.addEventListener('input',recalc); }});
-    box.querySelectorAll('[data-dcf-case]').forEach(function(btn){{
-      btn.addEventListener('click',function(){{
-        var c=btn.dataset.dcfCase;
-        box.querySelectorAll('[data-dcf-case]').forEach(function(b){{ b.classList.toggle('active',b===btn); }});
-        if(cfg.is_bank){{
-          if(c==='bear'){{ s1.value=Math.max(5,cfg.s1-3).toFixed(1); s2.value=Math.min(18,cfg.s2+1.2).toFixed(1); s3.value=Math.max(1,cfg.s3-0.5).toFixed(1); s4.value='-5'; }}
-          else if(c==='bull'){{ s1.value=Math.min(30,cfg.s1+2).toFixed(1); s2.value=Math.max(7,cfg.s2-0.8).toFixed(1); s3.value=Math.min(6,cfg.s3+0.5).toFixed(1); s4.value='5'; }}
-          else {{ s1.value=cfg.s1.toFixed(1); s2.value=cfg.s2.toFixed(1); s3.value=cfg.s3.toFixed(1); s4.value='0'; }}
-        }} else {{
-          if(c==='bear'){{ s1.value=Math.max(-5,cfg.s1-4).toFixed(1); s2.value=Math.max(5,cfg.s2-1.5).toFixed(1); s3.value=Math.min(18,cfg.s3+1).toFixed(1); s4.value=Math.max(1,cfg.s4-0.5).toFixed(1); }}
-          else if(c==='bull'){{ s1.value=Math.min(35,cfg.s1+3).toFixed(1); s2.value=Math.min(75,cfg.s2+1.5).toFixed(1); s3.value=Math.max(5,cfg.s3-1).toFixed(1); s4.value=Math.min(6,cfg.s4+0.5).toFixed(1); }}
-          else {{ s1.value=cfg.s1.toFixed(1); s2.value=cfg.s2.toFixed(1); s3.value=cfg.s3.toFixed(1); s4.value=cfg.s4.toFixed(1); }}
-        }}
-        recalc();
-      }});
-    }});
-    recalc();
-  }})();
-  }}
-
-  // ---------- Personal Thesis Notes & Target Buy Price (SQLite-Persisted) ----------
-  function bindThesisNotes(){{
-  (function(){{
-    var form=document.getElementById('thesisNotesForm');
-    if(!form)return;
-    var ticker=form.dataset.ticker||'', market=form.dataset.market||'IDX';
-    var price=parseFloat(form.dataset.price||'0')||0;
-    var tgtInp=document.getElementById('noteTargetInput');
-    var txtInp=document.getElementById('noteThesisInput');
-    var distEl=document.getElementById('noteTargetDist');
-    var stEl=document.getElementById('noteSaveStatus');
-    function updateDist(){{
-      if(!distEl||!tgtInp)return;
-      var t=parseFloat(tgtInp.value);
-      if(!isFinite(t)||t<=0||price<=0){{ distEl.textContent='No target set'; distEl.className='badge'; return; }}
-      var diff=(t/price-1)*100;
-      if(price<=t){{ distEl.textContent='In buy zone ('+(diff>=0?'+':'')+diff.toFixed(1)+'%)'; distEl.className='badge green'; }}
-      else {{ distEl.textContent=diff.toFixed(1)+'% to target'; distEl.className='badge amber'; }}
-    }}
-    if(tgtInp)tgtInp.addEventListener('input',updateDist);
-    updateDist();
-    form.addEventListener('submit',function(e){{
-      e.preventDefault();
-      var tVal=parseFloat(tgtInp&&tgtInp.value);
-      var payload={{ market:market, target_buy:(isFinite(tVal)&&tVal>0)?tVal:null, thesis:txtInp?txtInp.value:'' }};
-      if(stEl)stEl.textContent='Saving…';
-      fetch('/api/notes/'+encodeURIComponent(ticker),{{
-        method:'POST',
-        headers:{{'Content-Type':'application/json'}},
-        body:JSON.stringify(payload)
-      }}).then(function(r){{ return r.json(); }}).then(function(d){{
-        if(d&&d.ok&&stEl){{ stEl.textContent='Saved locally · '+(d.updated_at||'just now'); }}
-        updateDist();
-      }}).catch(function(){{ if(stEl)stEl.textContent='Save failed'; }});
-    }});
-  }})();
-  }}
-
-  // Re-run content binders after a partial navigation swaps #main-content.
-  function bindContent(){{
-    try {{ bindChartHover(); }} catch(e) {{}}
-    try {{ bindFileSlots(); }} catch(e) {{}}
-    try {{ bindWatchlist(); }} catch(e) {{}}
-    try {{ bindWorkspace(); }} catch(e) {{}}
-    try {{ bindQa(); }} catch(e) {{}}
-    try {{ bindDcf(); }} catch(e) {{}}
-    try {{ bindThesisNotes(); }} catch(e) {{}}
-  }}
-  bindContent();
-  document.addEventListener('idx:navigated',bindContent);
-}})();
-</script>
 </body></html>"##,
         status_title = esc(&status_title),
         status_sub = esc(&status_sub),
         status_mono = esc(&status_mono),
+        token = esc(token),
     )
 }
 
@@ -4870,6 +3196,7 @@ async fn home(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> Html<St
         "Market",
         lang,
         Some(&settings_now),
+        &state.token,
         &body,
     ))
 }
@@ -7395,7 +5722,7 @@ async fn stock_page(
     };
     let uploaded_banner = if q.saved.is_some() {
         format!(
-            r##"<div class="notice"><strong>✓</strong> {}</div><script>setTimeout(function(){{var el=document.getElementById('upload-panel');if(el)el.scrollIntoView({{block:'start'}});}},120);</script>"##,
+            r##"<div class="notice" data-scroll-to="upload-panel"><strong>✓</strong> {}</div>"##,
             pick(
                 "Filings loaded. Ratios and tables below now use your filing.",
                 "Filing termuat. Rasio dan tabel di bawah kini memakai filing Anda.",
@@ -7580,7 +5907,6 @@ async fn stock_page(
       <div class="progress-track"><div class="progress-bar" id="jobBar" style="width:5%"></div></div>
       <ul class="job-stages"><li data-min="20">Statements</li><li data-min="45">Balance data</li><li data-min="65">Annual report &amp; ESG</li><li data-min="85">Analyzing</li><li data-min="100">Done</li></ul>
       <p class="small muted" id="jobNote" style="margin-top:8px">Downloading and extracting documents. Large annual reports can take a minute.</p>
-      <script>(function(){{var panel=document.getElementById('jobPanel');if(!panel)return;var id=panel.dataset.jobId;var bar=document.getElementById('jobBar');var stage=document.getElementById('jobStage');var note=document.getElementById('jobNote');document.querySelectorAll('#uploadSubmitBtn,#autoDlBtn').forEach(function(b){{b.disabled=true;}});if(panel)panel.scrollIntoView({{block:'start'}});function poll(){{fetch('/job/'+id+'/status').then(function(r){{if(!r.ok)throw new Error('nf');return r.json();}}).then(function(s){{if(bar)bar.style.width=s.pct+'%';document.querySelectorAll('#jobPanel .job-stages li').forEach(function(li){{var min=+li.dataset.min;li.classList.toggle('is-done',!!s.done||s.pct>min);li.classList.toggle('is-active',!s.done&&s.pct>=min);}});if(stage)stage.textContent=s.stage||'';if(s.done){{if(s.error){{if(note)note.textContent='Failed: '+s.error;if(bar)bar.classList.add('error');}}else{{if(note)note.textContent='Done, refreshing…';var p=new URLSearchParams(location.search);p.delete('job');p.set('saved','1');if(s.note)p.set('warn',s.note);setTimeout(function(){{location.search=p.toString();}},350);}}}}else{{setTimeout(poll,800);}}}}).catch(function(){{if(note)note.textContent='Status unavailable. Refresh the page in a moment to see loaded filings.';}});}}poll();}})();</script>
     </section>"##,
             esc(job_id)
         ),
@@ -8981,7 +7307,8 @@ async fn stock_page(
         </div>
       </div>
       <div style="margin-bottom:10px">{doc_status_html}</div>
-      <form class="upload-form" method="post" action="/upload" enctype="multipart/form-data">
+      <form class="upload-form" method="post" action="/upload" enctype="multipart/form-data" data-idx-token-form>
+        <input type="hidden" name="idx_token" value="">
         <input type="hidden" name="ticker" value="{ticker}">
         <input type="hidden" name="market" value="{market}">
         <input type="hidden" name="lang" value="{l}">
@@ -8991,6 +7318,7 @@ async fn stock_page(
         <button type="submit" class="btn btn-primary" id="uploadSubmitBtn">{upload_btn_label}</button>
       </form>
       <form method="post" action="/auto-download" style="margin-top:8px">
+        <input type="hidden" name="idx_token" value="">
         <input type="hidden" name="ticker" value="{ticker}">
         <input type="hidden" name="market" value="{market}">
         <input type="hidden" name="lang" value="{l}">
@@ -9146,6 +7474,7 @@ async fn stock_page(
         &info.ticker,
         lang,
         Some(&settings_now),
+        &state.token,
         &body,
     ))
 }
@@ -10188,146 +8517,7 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
   {comps_chart_svg}
 </section>
 <p class="xs muted" style="padding:0 2px">{}</p>
-<script>
-(function(){{
-  var hiddenInp=document.getElementById('compsTickers');
-  var searchInp=document.getElementById('compsSearchInp');
-  var menu=document.getElementById('compsAcMenu');
-  var chips=document.getElementById('compsChips');
-  var mktSel=document.getElementById('compsMarket');
-  var form=document.getElementById('compsForm');
-  if(hiddenInp&&searchInp&&menu&&chips){{
-    function getList(){{
-      var seen={{}}, out=[];
-      (hiddenInp.value||'').split(',').forEach(function(s){{
-        var t=s.trim().toUpperCase().replace(/[^A-Z0-9._-]/g,'');
-        if(t&&!seen[t]&&out.length<12){{ seen[t]=1; out.push(t); }}
-      }});
-      return out;
-    }}
-    function setList(arr){{
-      hiddenInp.value=arr.join(',');
-      renderChips();
-    }}
-    function renderChips(){{
-      var list=getList();
-      if(!list.length){{
-        chips.innerHTML='<span class="xs muted">No stocks selected yet — pick a starter pack or search above.</span>';
-        return;
-      }}
-      chips.innerHTML=list.map(function(safe){{
-        return '<span class="comps-chip">'
-          +'<img class="co-logo co-logo-xs" src="/api/logo/'+encodeURIComponent(safe)+'" alt="'+safe+'">'
-          +'<span>'+safe+'</span>'
-          +'<button type="button" class="comps-chip-rm" data-t="'+safe+'" aria-label="Remove '+safe+'">&times;</button>'
-        +'</span>';
-      }}).join('');
-      chips.querySelectorAll('.comps-chip-rm').forEach(function(btn){{
-        btn.addEventListener('click',function(){{
-          var rm=btn.dataset.t;
-          setList(getList().filter(function(x){{ return x!==rm; }}));
-        }});
-      }});
-    }}
-    function addTicker(t,mkt){{
-      var clean=String(t||'').trim().toUpperCase().replace(/[^A-Z0-9._-]/g,'');
-      if(!clean)return;
-      var list=getList();
-      if(list.indexOf(clean)===-1&&list.length<12){{ list.push(clean); }}
-      if(mktSel&&(mkt==='US'||mkt==='IDX')&&list.length===1){{ mktSel.value=mkt; }}
-      setList(list);
-      searchInp.value='';
-      searchInp.focus();
-    }}
-    searchInp.addEventListener('keydown',function(e){{
-      if(e.key==='Enter'&&!menu.classList.contains('is-open')){{
-        var raw=(searchInp.value||'').trim();
-        if(raw){{
-          e.preventDefault();
-          raw.split(',').forEach(function(part){{ addTicker(part,''); }});
-        }}
-      }}
-    }});
-    if(form)form.addEventListener('submit',function(){{
-      var raw=(searchInp.value||'').trim();
-      if(raw){{ raw.split(',').forEach(function(part){{ addTicker(part,''); }}); }}
-    }});
-    function initAc(){{
-      if(!window.bindStockAutocomplete){{ setTimeout(initAc,30); return; }}
-      window.bindStockAutocomplete(searchInp,menu,{{
-        onSelect:function(it){{ addTicker(it.ticker,it.market); }}
-      }});
-    }}
-    renderChips();
-    initAc();
-  }}
-
-  // Click-to-sort Peer Matrix columns
-  var tbl=document.getElementById('compsTable');
-  var tbody=document.getElementById('compsTbody');
-  if(tbl&&tbody){{
-    var sortCol=-1, sortAsc=true;
-    tbl.querySelectorAll('th.sortable').forEach(function(th){{
-      th.addEventListener('click',function(){{
-        var col=parseInt(th.dataset.col,10);
-        var typ=th.dataset.type||'num';
-        if(sortCol===col){{ sortAsc=!sortAsc; }}
-        else {{ sortCol=col; sortAsc=(col===0||col===2||col===3||col===4); }}
-        tbl.querySelectorAll('th.sortable').forEach(function(h){{
-          h.classList.remove('is-sort-asc','is-sort-desc');
-        }});
-        th.classList.add(sortAsc?'is-sort-asc':'is-sort-desc');
-        var rows=Array.prototype.slice.call(tbody.querySelectorAll('tr.comps-data-row'));
-        rows.sort(function(a,b){{
-          if(typ==='str'){{
-            var sa=(a.dataset.ticker||'');
-            var sb=(b.dataset.ticker||'');
-            return sortAsc?sa.localeCompare(sb):sb.localeCompare(sa);
-          }}
-          var ta=a.children[col]&&a.children[col].dataset.val;
-          var tb=b.children[col]&&b.children[col].dataset.val;
-          var na=(ta!==undefined&&ta!=='')?parseFloat(ta):NaN;
-          var nb=(tb!==undefined&&tb!=='')?parseFloat(tb):NaN;
-          if(!isFinite(na)&&!isFinite(nb))return 0;
-          if(!isFinite(na))return 1;
-          if(!isFinite(nb))return -1;
-          return sortAsc?(na-nb):(nb-na);
-        }});
-        rows.forEach(function(r){{ tbody.appendChild(r); }});
-      }});
-    }});
-  }}
-
-  // Safe CSV Export (neutralizes spreadsheet formula-injection prefixes =, +, -, @)
-  var csvBtn=document.getElementById('compsCsvBtn');
-  if(csvBtn&&tbl){{
-    function csvCell(s){{
-      var t=String(s||'').replace(/\s+/g,' ').trim();
-      if(/^[=+\-@\t\r]/.test(t))t="'"+t;
-      return '"'+t.replace(/"/g,'""')+'"';
-    }}
-    csvBtn.addEventListener('click',function(){{
-      var lines=[];
-      lines.push(['Ticker','Company','Price','P/E','PBV','EV/EBITDA','Div %','ROE','Net Margin','Rev Growth'].map(csvCell).join(','));
-      tbl.querySelectorAll('tbody tr.comps-data-row').forEach(function(tr){{
-        var cells=tr.querySelectorAll('td');
-        var vals=[tr.dataset.ticker||'', tr.dataset.name||''];
-        for(var i=1;i<cells.length;i++){{ vals.push(cells[i].textContent||''); }}
-        lines.push(vals.map(csvCell).join(','));
-      }});
-      var blob=new Blob([lines.join('\r\n')],{{type:'text/csv;charset=utf-8;'}});
-      var url=URL.createObjectURL(blob);
-      var a=document.createElement('a');
-      a.href=url;
-      a.download='idx_research_comps.csv';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(function(){{ URL.revokeObjectURL(url); }},1000);
-    }});
-  }}
-}})();
-</script>"##,
+<script src="/app-comps.js" defer></script>"##,
         pick("Compare Stocks Side by Side", "Bandingkan Saham Secara Berdampingan", lang),
         pick("Pick a 1-click industry starter pack or search any company below. Spot the cheapest multiple, highest ROE, and fastest growth at a glance.", "Pilih paket industri 1-klik atau cari perusahaan di bawah. Temukan valuasi termurah, ROE tertinggi, dan pertumbuhan tercepat secara instan.", lang),
         esc(&tickers_raw),
@@ -10353,6 +8543,7 @@ async fn comps_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -> H
         "Comps",
         lang,
         Some(&settings_now),
+        &state.token,
         &body,
     ))
 }
@@ -10397,6 +8588,48 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
         )
     } else {
         String::new()
+    };
+
+    // Host approval for a Custom endpoint: the origin the typed base_url
+    // would send the key to, and whether the user already approved it.
+    let custom_origin = if s.provider == LlmProvider::Custom {
+        let base = crate::config::effective_base_url(&s);
+        crate::config::origin_of_url(&base)
+    } else {
+        None
+    };
+    let host_approval_html = match &custom_origin {
+        Some(origin) => {
+            let approved = crate::config::host_is_approved(&s, origin);
+            let badge = if approved {
+                r##"<span class="badge green">Host approved</span>"##
+            } else {
+                r##"<span class="badge amber">Host not approved — key will not be sent</span>"##
+            };
+            format!(
+                r##"<div class="field" style="grid-column:1/-1" id="hostApproval">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" name="approve_host" value="1" {checked}>
+          <span>{label} <strong>{origin}</strong></span>
+        </label>
+        <div class="hint">{badge} · {hint}</div>
+      </div>"##,
+                checked = if approved { "checked" } else { "" },
+                label = pick(
+                    "Send my API key to this host:",
+                    "Kirim kunci API saya ke host ini:",
+                    lang
+                ),
+                origin = esc(origin),
+                badge = badge,
+                hint = pick(
+                    "Custom endpoints keep working, but a new host is only used after you confirm it here and save. Clearing this box revokes the approval; known providers are always pinned to their own vendor host.",
+                    "Endpoint kustom tetap berfungsi, tetapi host baru hanya dipakai setelah Anda konfirmasi di sini dan simpan. Menghapus centang mencabut persetujuan; penyedia bawaan selalu dipaku ke host vendornya.",
+                    lang
+                ),
+            )
+        }
+        None => String::new(),
     };
 
     let left_widgets: [(&str, &str, &str); 11] = [
@@ -10502,6 +8735,19 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
         r##"<span class="badge">Deterministic mode</span>"##
     };
     let key_url = s.provider.key_help_url();
+    let idx_token = esc(&state.token);
+    let env_path = crate::config::dotenv_write_path();
+    let env_hint = pick(
+        &format!(
+            "Writes your key to {} (only readable by your OS user; never leaves this machine).",
+            env_path.display()
+        ),
+        &format!(
+            "Menyimpan kunci Anda ke {} (hanya dapat dibaca pengguna OS Anda; tidak pernah keluar dari mesin ini).",
+            env_path.display()
+        ),
+        lang,
+    );
 
     let body = format!(
         r##"<div class="settings-stack">
@@ -10595,6 +8841,7 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
     </div>
   </div>
   <form method="post" action="/settings/save">
+    <input type="hidden" name="idx_token" value="{idx_token}">
     <input type="hidden" name="lang" value="{lang_s}">
     <input type="hidden" name="provider" id="providerSelect" value="{}">
     <div class="widget-group-title">1. Choose LLM Provider</div>
@@ -10616,6 +8863,7 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
         <input id="inpBaseUrl" name="base_url" value="{}" placeholder="Leave blank for provider default">
         <div class="hint">{}</div>
       </div>
+      {host_approval_html}
       <div class="field">
         <label for="inpSearchProv">{}</label>
         <select id="inpSearchProv" name="search_provider">{sp_opts}</select>
@@ -10629,7 +8877,7 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
     <label class="widget-toggle-card" style="margin-top:14px">
       <span class="widget-toggle-meta">
         <span class="widget-toggle-name">{}</span>
-        <span class="widget-toggle-desc">Writes your key to local .env (gitignored, never leaves this machine).</span>
+        <span class="widget-toggle-desc">{env_hint}</span>
       </span>
       <span class="switch">
         <input type="checkbox" name="remember" value="1">
@@ -10644,163 +8892,7 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
 </section>
 <div class="notice"><strong>{}</strong> {}</div>
 </div>
-<script>
-(function(){{
-  var ALL_IDS=(window.IDXWidgets&&window.IDXWidgets.getAllIds)?window.IDXWidgets.getAllIds():['overview','heatmap','capital','fin_flow','rsi','financials','peers','dcf_sandbox','layer2','layer3','exec_summary','watchlist','thesis_notes','layers_donut','ai_assistant','upload','news'];
-  function syncCheckboxes(hiddenList){{
-    var hset=new Set(hiddenList||[]);
-    var active=0;
-    document.querySelectorAll('.wt-checkbox').forEach(function(cb){{
-      var on=!hset.has(cb.dataset.wtId);
-      cb.checked=on;
-      if(on)active++;
-      var card=cb.closest('.widget-toggle-card');
-      if(card)card.classList.toggle('is-on',on);
-    }});
-    var badge=document.getElementById('wtActiveCount');
-    if(badge)badge.textContent=active+'/'+ALL_IDS.length+' active';
-  }}
-  function saveCurrent(msg){{
-    var hidden=[];
-    document.querySelectorAll('.wt-checkbox').forEach(function(cb){{
-      if(!cb.checked)hidden.push(cb.dataset.wtId);
-    }});
-    syncCheckboxes(hidden);
-    if(window.IDXWidgets)window.IDXWidgets.setHidden(hidden);
-    var st=document.getElementById('wtSaveStatus');
-    if(st)st.textContent=msg||'Saved! Your Workspace layout has been updated.';
-  }}
-  document.querySelectorAll('.wt-checkbox').forEach(function(cb){{
-    cb.addEventListener('change',function(){{ saveCurrent('Saved! Workspace boxes updated.'); }});
-  }});
-  document.querySelectorAll('[data-preset]').forEach(function(btn){{
-    btn.addEventListener('click',function(){{
-      var key=btn.dataset.preset;
-      if(window.IDXWidgets&&window.IDXWidgets.applyPreset){{
-        window.IDXWidgets.applyPreset(key);
-        syncCheckboxes(window.IDXWidgets.getHidden());
-      }}
-      var st=document.getElementById('wtSaveStatus');
-      if(st)st.textContent='Applied "'+btn.textContent.trim()+'" role preset (visibility + box order synced).';
-    }});
-  }});
-  var rb=document.getElementById('wtResetBtn');
-  if(rb)rb.addEventListener('click',function(){{
-    syncCheckboxes([]);
-    if(window.IDXWidgets)window.IDXWidgets.resetAll();
-    var st=document.getElementById('wtSaveStatus');
-    if(st)st.textContent='All workspace boxes and default positions restored.';
-  }});
-  window.addEventListener('idx-widgets-synced',function(e){{ syncCheckboxes(e.detail||[]); }});
-  if(window.IDXWidgets)syncCheckboxes(window.IDXWidgets.getHidden());
-
-  // Appearance controls
-  function refreshAppear(){{
-    var th=document.documentElement.dataset.theme==='light'?'light':'dark';
-    var fx=document.documentElement.dataset.fx==='off'?'off':'on';
-    var fn=localStorage.getItem('idx-font')||'md';
-    var sn=localStorage.getItem('idx-sound')==='off'?'off':'on';
-    document.querySelectorAll('[data-set-theme]').forEach(function(b){{ b.classList.toggle('active',b.dataset.setTheme===th); }});
-    document.querySelectorAll('[data-set-fx]').forEach(function(b){{ b.classList.toggle('active',b.dataset.setFx===fx); }});
-    document.querySelectorAll('[data-set-font]').forEach(function(b){{ b.classList.toggle('active',b.dataset.setFont===fn); }});
-    document.querySelectorAll('[data-set-sound]').forEach(function(b){{ b.classList.toggle('active',b.dataset.setSound===sn); }});
-  }}
-  document.querySelectorAll('[data-set-theme]').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      var v=b.dataset.setTheme;
-      document.documentElement.dataset.theme=v;
-      localStorage.setItem('idx-theme',v);
-      document.querySelectorAll('[data-set-sound]').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      localStorage.setItem('idx-sound',b.dataset.setSound);
-      refreshAppear();
-    }});
-  }});
-  window.addEventListener('idx-sound-changed',refreshAppear);
-  var riBtn=document.getElementById('replayIntroBtn');
-  if(riBtn)riBtn.addEventListener('click',function(){{
-    if(window.IDXReplayIntro)window.IDXReplayIntro();
-  }});
-  refreshAppear();
-    }});
-  }});
-  document.querySelectorAll('[data-set-fx]').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      var want=b.dataset.setFx;
-      var cur=document.documentElement.dataset.fx==='off'?'off':'on';
-      if(want!==cur){{
-        var fxBtn=document.getElementById('fxBtn');
-        if(fxBtn)fxBtn.click();
-        else {{ document.documentElement.dataset.fx=want; localStorage.setItem('idx-fx',want); }}
-      }}
-      document.querySelectorAll('[data-set-sound]').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      localStorage.setItem('idx-sound',b.dataset.setSound);
-      refreshAppear();
-    }});
-  }});
-  window.addEventListener('idx-sound-changed',refreshAppear);
-  var riBtn=document.getElementById('replayIntroBtn');
-  if(riBtn)riBtn.addEventListener('click',function(){{
-    if(window.IDXReplayIntro)window.IDXReplayIntro();
-  }});
-  refreshAppear();
-    }});
-  }});
-  document.querySelectorAll('[data-set-font]').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      var v=b.dataset.setFont;
-      localStorage.setItem('idx-font',v);
-      if(v==='lg'||v==='xl')document.documentElement.dataset.font=v;
-      else delete document.documentElement.dataset.font;
-      document.querySelectorAll('[data-set-sound]').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      localStorage.setItem('idx-sound',b.dataset.setSound);
-      refreshAppear();
-    }});
-  }});
-  window.addEventListener('idx-sound-changed',refreshAppear);
-  var riBtn=document.getElementById('replayIntroBtn');
-  if(riBtn)riBtn.addEventListener('click',function(){{
-    if(window.IDXReplayIntro)window.IDXReplayIntro();
-  }});
-  refreshAppear();
-    }});
-  }});
-  document.querySelectorAll('[data-set-sound]').forEach(function(b){{
-    b.addEventListener('click',function(){{
-      localStorage.setItem('idx-sound',b.dataset.setSound);
-      refreshAppear();
-    }});
-  }});
-  window.addEventListener('idx-sound-changed',refreshAppear);
-  var riBtn=document.getElementById('replayIntroBtn');
-  if(riBtn)riBtn.addEventListener('click',function(){{
-    if(window.IDXReplayIntro)window.IDXReplayIntro();
-  }});
-  refreshAppear();
-
-  // Provider pill switcher
-  var hiddenProv=document.getElementById('providerSelect');
-  var modelInp=document.getElementById('inpModel');
-  var helpLink=document.getElementById('keyHelpLink');
-  var helpNone=document.getElementById('keyHelpNone');
-  var urls={{gemini:'https://aistudio.google.com/apikey',openai:'https://platform.openai.com/api-keys',anthropic:'https://console.anthropic.com/settings/keys',openrouter:'https://openrouter.ai/keys'}};
-  function updProv(p,defModel){{
-    if(hiddenProv)hiddenProv.value=p;
-    document.querySelectorAll('.provider-pill').forEach(function(b){{ b.classList.toggle('is-active',b.dataset.prov===p); }});
-    if(defModel&&modelInp)modelInp.value=defModel;
-    var u=urls[p];
-    if(helpLink&&helpNone){{
-      if(u){{ helpLink.href=u; helpLink.style.display=''; helpNone.style.display='none'; }}
-      else {{ helpLink.style.display='none'; helpNone.style.display=''; }}
-    }}
-  }}
-  document.querySelectorAll('.provider-pill').forEach(function(b){{
-    b.addEventListener('click',function(){{ updProv(b.dataset.prov,b.dataset.model); }});
-  }});
-}})();
-</script>"##,
+<script src="/app-settings.js" defer></script>"##,
         pick("Customize Workspace", "Kustomisasi Workspace", lang),
         pick(
             "Toggle any research box on or off to build your ideal terminal layout. Hidden boxes can be restored anytime here.",
@@ -10843,8 +8935,16 @@ async fn settings_page(State(state): State<Arc<AppState>>, Query(q): Query<Q>) -
         provider_pills_html = provider_pills_html,
         key_badge = key_badge,
         sp_opts = sp_opts,
+        host_approval_html = host_approval_html,
+        env_hint = esc(&env_hint),
     );
-    Html(page_with_settings("Settings", lang, Some(&s), &body))
+    Html(page_with_settings(
+        "Settings",
+        lang,
+        Some(&s),
+        &state.token,
+        &body,
+    ))
 }
 
 fn settings_from_form(form: &HashMap<String, String>, base: &Settings) -> Settings {
@@ -10886,6 +8986,27 @@ fn settings_from_form(form: &HashMap<String, String>, base: &Settings) -> Settin
     s
 }
 
+/// Host approval changes requested by a settings save. Approval is granted
+/// only when the user ticked "Send my API key to this host?" for the exact
+/// origin the form's base_url resolves to; unticking revokes that origin.
+/// Nothing here is ever taken from a hidden field the page could forge
+/// without the user seeing it: the origin is recomputed server-side.
+fn host_approval_for_form(
+    form: &HashMap<String, String>,
+    new: &Settings,
+) -> Option<(String, bool)> {
+    if new.provider != LlmProvider::Custom {
+        return None;
+    }
+    let base = crate::config::effective_base_url(new);
+    let origin = crate::config::origin_of_url(&base)?;
+    let confirmed = form
+        .get("approve_host")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+        .unwrap_or(false);
+    Some((origin, confirmed))
+}
+
 async fn settings_save(
     State(state): State<Arc<AppState>>,
     axum::Form(form): axum::Form<HashMap<String, String>>,
@@ -10895,8 +9016,31 @@ async fn settings_save(
         .settings
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    let new = settings_from_form(&form, &s);
+    let mut new = settings_from_form(&form, &s);
+    // Persist host approvals before the new settings are published, so a write
+    // failure can never leave the key enabled for an unapproved host.
+    if let Some((origin, confirmed)) = host_approval_for_form(&form, &new) {
+        let mut hosts = s.approved_hosts.clone();
+        hosts.retain(|h| !h.eq_ignore_ascii_case(&origin));
+        if confirmed {
+            hosts.push(origin);
+        }
+        match crate::config::save_approved_hosts(&state.db, &hosts) {
+            Ok(()) => new.approved_hosts = hosts,
+            Err(e) => {
+                return Redirect::to(&format!(
+                    "/settings?lang={}&err={}",
+                    lang,
+                    percent_encoding::utf8_percent_encode(
+                        &format!("Could not save host approval: {e}"),
+                        percent_encoding::NON_ALPHANUMERIC
+                    )
+                ));
+            }
+        }
+    }
     *s = new.clone();
+    drop(s);
     if form.contains_key("remember") {
         let key_name = new
             .provider
@@ -10904,11 +9048,27 @@ async fn settings_save(
             .first()
             .copied()
             .unwrap_or("IDXRESEARCH_API_KEY");
+        let mut writes: Vec<(&str, String)> = Vec::new();
         if let Some(k) = &new.api_key {
-            let _ = crate::config::write_dotenv_key(key_name, k);
+            writes.push((key_name, k.clone()));
         }
-        let _ = crate::config::write_dotenv_key("IDXRESEARCH_LLM_PROVIDER", new.provider.as_str());
-        let _ = crate::config::write_dotenv_key("IDXRESEARCH_LLM_MODEL", &new.model);
+        writes.push((
+            "IDXRESEARCH_LLM_PROVIDER",
+            new.provider.as_str().to_string(),
+        ));
+        writes.push(("IDXRESEARCH_LLM_MODEL", new.model.clone()));
+        for (name, val) in writes {
+            if let Err(e) = crate::config::write_dotenv_key(name, &val) {
+                return Redirect::to(&format!(
+                    "/settings?lang={}&err={}",
+                    lang,
+                    percent_encoding::utf8_percent_encode(
+                        &format!("Settings saved for this session, but writing .env failed: {e}"),
+                        percent_encoding::NON_ALPHANUMERIC
+                    )
+                ));
+            }
+        }
     }
     Redirect::to(&format!("/settings?lang={}&saved=1", lang))
 }
@@ -10963,32 +9123,128 @@ fn sanitize_filename(name: &str, fallback: &str) -> String {
     }
 }
 
-async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> Redirect {
+/// Read one multipart field into a temporary file, streaming the bytes and
+/// refusing anything larger than `cap`. Returns the temp path and its size.
+async fn stream_field_to_temp(
+    field: &mut axum::extract::multipart::Field<'_>,
+    cap: usize,
+) -> std::io::Result<(std::path::PathBuf, u64)> {
+    use tokio::io::AsyncWriteExt;
+    let dir = std::env::temp_dir().join("idxresearch-uploads");
+    tokio::fs::create_dir_all(&dir).await?;
+    let tmp = dir.join(format!(
+        "upload-{}-{}.part",
+        std::process::id(),
+        new_token()
+    ));
+    let mut file = tokio::fs::File::create(&tmp).await?;
+    let mut total: u64 = 0;
+    loop {
+        let chunk = match field.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("UPLOAD_ABORTED: {e}"),
+                ));
+            }
+        };
+        total += chunk.len() as u64;
+        if total > cap as u64 {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "UPLOAD_TOO_LARGE",
+            ));
+        }
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok((tmp, total))
+}
+
+fn upload_too_large_redirect(ticker: &str, market: &str, lang_s: &str) -> Redirect {
+    Redirect::to(&format!(
+        "/stock/{}?market={}&lang={}&err={}",
+        tender_escape(ticker),
+        tender_escape(market),
+        tender_escape(lang_s),
+        percent_encoding::utf8_percent_encode(
+            "Upload too large — each filing PDF must be 50 MB or smaller (100 MB per request).",
+            percent_encoding::NON_ALPHANUMERIC
+        )
+    ))
+}
+
+fn tender_escape(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> Response {
     let mut ticker = "BBCA".to_string();
     let mut market_s = "IDX".to_string();
     let mut lang_s = "en".to_string();
-    let mut pending_files: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut pending_files: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+    let mut temp_files: Vec<std::path::PathBuf> = Vec::new();
     let mut invalid_pdf_err: Option<String> = None;
-    while let Ok(Some(field)) = multipart.next_field().await {
+    let mut token_ok = false;
+    let mut too_large = false;
+    loop {
+        let next = multipart.next_field().await;
+        let mut field = match next {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => {
+                too_large = true;
+                break;
+            }
+        };
         let name = field.name().unwrap_or("").to_string();
         if name == "financial" || name == "annual" || name == "esg" {
             if let Some(fname) = field.file_name().map(|s| s.to_string()) {
                 if !fname.is_empty() {
-                    let bytes = field.bytes().await.unwrap_or_default();
-                    if !bytes.is_empty() {
-                        if !bytes.starts_with(b"%PDF-") {
-                            invalid_pdf_err = Some(format!(
-                                "Rejected '{}' — uploaded files must be valid PDF documents.",
-                                sanitize_filename(&fname, "file")
-                            ));
-                        } else {
-                            pending_files.push((name, fname, bytes.to_vec()));
+                    match stream_field_to_temp(&mut field, MAX_UPLOAD_PER_FILE).await {
+                        Ok((tmp, size)) => {
+                            temp_files.push(tmp.clone());
+                            if size == 0 {
+                                continue;
+                            }
+                            // Check the PDF magic from the first bytes only.
+                            let is_pdf = match tokio::fs::File::open(&tmp).await {
+                                Ok(mut f) => {
+                                    use tokio::io::AsyncReadExt;
+                                    let mut head = [0u8; 5];
+                                    f.read_exact(&mut head).await.is_ok() && &head == b"%PDF-"
+                                }
+                                Err(_) => false,
+                            };
+                            if !is_pdf {
+                                invalid_pdf_err = Some(format!(
+                                    "Rejected '{}' — uploaded files must be valid PDF documents.",
+                                    sanitize_filename(&fname, "file")
+                                ));
+                            } else {
+                                pending_files.push((name, fname, tmp));
+                            }
+                        }
+                        Err(e) if e.to_string().contains("UPLOAD_TOO_LARGE") => {
+                            too_large = true;
+                            break;
+                        }
+                        Err(_) => {
+                            too_large = true;
+                            break;
                         }
                     }
                 }
             }
         } else if let Ok(text) = field.text().await {
             match name.as_str() {
+                "idx_token" => token_ok |= token_eq(text.trim(), &state.token),
                 "ticker" => {
                     let s = sanitize_ticker(&text);
                     if !s.is_empty() {
@@ -11006,7 +9262,32 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
     } else {
         Market::Idx
     };
+    let cleanup = |files: &[std::path::PathBuf]| {
+        let files = files.to_vec();
+        async move {
+            for f in files {
+                let _ = tokio::fs::remove_file(&f).await;
+            }
+        }
+    };
+    if too_large {
+        cleanup(&temp_files).await;
+        return upload_too_large_redirect(&ticker, market.as_str(), &lang_s).into_response();
+    }
+    // The multipart body is not read by the token check in `token_gate`, so
+    // the hidden `idx_token` field is verified here too. Missing token: discard
+    // the temp files and refuse without touching the analysis state.
+    if !token_ok {
+        cleanup(&temp_files).await;
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "Forbidden: missing or invalid token. Reload the dashboard and try again.",
+        )
+            .into_response();
+    }
     if let Some(err_msg) = invalid_pdf_err {
+        cleanup(&temp_files).await;
         let enc_e =
             percent_encoding::utf8_percent_encode(&err_msg, percent_encoding::NON_ALPHANUMERIC)
                 .to_string();
@@ -11016,21 +9297,27 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
             market.as_str(),
             lang_s,
             enc_e
-        ));
+        ))
+        .into_response();
     }
     let mut saved_files: HashMap<String, std::path::PathBuf> = HashMap::new();
-    for (name, fname, bytes) in pending_files {
+    for (name, fname, tmp) in &pending_files {
         let dir = crate::paths::data_root().join("uploads").join(&ticker);
         let _ = tokio::fs::create_dir_all(&dir).await;
         let path = dir.join(format!(
             "{}_{}",
             name,
-            sanitize_filename(&fname, &format!("{}.pdf", name))
+            sanitize_filename(fname, &format!("{name}.pdf"))
         ));
-        if tokio::fs::write(&path, &bytes).await.is_ok() {
-            saved_files.insert(name, path);
+        let moved = match tokio::fs::rename(tmp, &path).await {
+            Ok(()) => true,
+            Err(_) => tokio::fs::copy(tmp, &path).await.is_ok(),
+        };
+        if moved {
+            saved_files.insert(name.clone(), path);
         }
     }
+    cleanup(&temp_files).await;
     let job_id = new_job_with(
         &state,
         "Filing analysis",
@@ -11088,6 +9375,7 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
         lang_s,
         job_id
     ))
+    .into_response()
 }
 
 async fn report_dl(
@@ -11099,6 +9387,14 @@ async fn report_dl(
     if ticker.is_empty() {
         return (StatusCode::BAD_REQUEST, "Invalid ticker").into_response();
     }
+    if !rate_allow(&state.report_window, REPORT_PER_MINUTE) {
+        return too_many_text(
+            "Too many report exports in the last minute. Wait a moment and try again.",
+        );
+    }
+    let Ok(_permit) = state.report_sem.clone().acquire_owned().await else {
+        return too_many_text("A report is already being built. Try again in a moment.");
+    };
     let lang = lang_of(&q);
     let market = market_of(&q, &ticker);
     let settings = state
@@ -11142,6 +9438,14 @@ async fn report_pdf_dl(
     if ticker.is_empty() {
         return (StatusCode::BAD_REQUEST, "Invalid ticker").into_response();
     }
+    if !rate_allow(&state.report_window, REPORT_PER_MINUTE) {
+        return too_many_text(
+            "Too many report exports in the last minute. Wait a moment and try again.",
+        );
+    }
+    let Ok(_permit) = state.report_sem.clone().acquire_owned().await else {
+        return too_many_text("A report is already being built. Try again in a moment.");
+    };
     let lang = lang_of(&q);
     let market = market_of(&q, &ticker);
     let settings = state
@@ -11257,6 +9561,14 @@ async fn model_dl(
     if ticker.is_empty() {
         return (StatusCode::BAD_REQUEST, "Invalid ticker").into_response();
     }
+    if !rate_allow(&state.report_window, REPORT_PER_MINUTE) {
+        return too_many_text(
+            "Too many report exports in the last minute. Wait a moment and try again.",
+        );
+    }
+    let Ok(_permit) = state.report_sem.clone().acquire_owned().await else {
+        return too_many_text("A report is already being built. Try again in a moment.");
+    };
     let market = market_of(&q, &ticker);
     let settings = state
         .settings
@@ -11518,6 +9830,18 @@ async fn api_logo(AxPath(ticker_raw): AxPath<String>) -> Response {
         )
             .into_response();
     }
+    fn cache_put(
+        map: &mut HashMap<String, (&'static str, Vec<u8>)>,
+        key: String,
+        val: (&'static str, Vec<u8>),
+    ) {
+        if map.len() >= LOGO_CACHE_MAX && !map.contains_key(&key) {
+            if let Some(victim) = map.keys().next().cloned() {
+                map.remove(&victim);
+            }
+        }
+        map.insert(key, val);
+    }
     let cache = MEM.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(map) = cache.lock() {
         if let Some((ct, bytes)) = map.get(&clean) {
@@ -11537,7 +9861,7 @@ async fn api_logo(AxPath(ticker_raw): AxPath<String>) -> Response {
     if let Ok(bytes) = tokio::fs::read(&disk_path).await {
         if bytes.len() > 100 {
             if let Ok(mut map) = cache.lock() {
-                map.insert(clean.clone(), ("image/png", bytes.clone()));
+                cache_put(&mut map, clean.clone(), ("image/png", bytes.clone()));
             }
             return (
                 [
@@ -11599,7 +9923,7 @@ async fn api_logo(AxPath(ticker_raw): AxPath<String>) -> Response {
                             .await;
                             let _ = tokio::fs::write(&disk_path, &vec_b).await;
                             if let Ok(mut map) = cache.lock() {
-                                map.insert(clean.clone(), ("image/png", vec_b.clone()));
+                                cache_put(&mut map, clean.clone(), ("image/png", vec_b.clone()));
                             }
                             return (
                                 [
@@ -11618,7 +9942,7 @@ async fn api_logo(AxPath(ticker_raw): AxPath<String>) -> Response {
 
     let svg = monogram_svg(&clean);
     if let Ok(mut map) = cache.lock() {
-        map.insert(clean, ("image/svg+xml", svg.clone()));
+        cache_put(&mut map, clean, ("image/svg+xml", svg.clone()));
     }
     (
         [
@@ -11857,34 +10181,77 @@ async fn api_get_widgets(State(state): State<Arc<AppState>>) -> impl IntoRespons
     axum::Json(serde_json::json!({"ok": true, "hidden": hidden, "layout": layout}))
 }
 
+/// Depth of a JSON value, counting arrays/objects nested inside each other.
+fn json_depth(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
+        serde_json::Value::Object(map) => 1 + map.values().map(json_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 async fn api_set_widgets(
     State(state): State<Arc<AppState>>,
     axum::Json(body): axum::Json<WidgetPrefsPayload>,
-) -> impl IntoResponse {
+) -> Response {
+    fn bad(msg: &str) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"ok": false, "error": msg})),
+        )
+            .into_response()
+    }
+    if body.hidden.len() > HIDDEN_MAX_ENTRIES {
+        return bad("Too many hidden widgets.");
+    }
     let mut clean: Vec<String> = body
         .hidden
         .into_iter()
         .map(|s| {
             s.chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(32)
+                .take(HIDDEN_MAX_LEN)
                 .collect::<String>()
         })
         .filter(|s| !s.is_empty())
         .collect();
     clean.sort();
     clean.dedup();
-    if let Ok(json_s) = serde_json::to_string(&clean) {
-        let _ = state.db.set_pref("hidden_widgets", &json_s);
-    }
+    let mut layout_out: Option<serde_json::Value> = None;
     if let Some(ref lay) = body.layout {
-        if let Ok(lay_s) = serde_json::to_string(lay) {
-            if lay_s.len() < 4096 {
-                let _ = state.db.set_pref("workspace_layout", &lay_s);
+        if json_depth(lay) > WIDGETS_MAX_DEPTH {
+            return bad("Widget layout is nested too deeply.");
+        }
+        match serde_json::to_string(lay) {
+            Ok(lay_s) if lay_s.len() < WIDGETS_MAX_BYTES => {
+                if let Err(e) = state.db.set_pref("workspace_layout", &lay_s) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(
+                            serde_json::json!({"ok": false, "error": format!("Could not save layout: {e}")}),
+                        ),
+                    )
+                        .into_response();
+                }
+                layout_out = Some(lay.clone());
             }
+            Ok(_) => return bad("Widget layout is too large."),
+            Err(_) => return bad("Widget layout is not valid JSON."),
         }
     }
-    axum::Json(serde_json::json!({"ok": true, "hidden": clean, "layout": body.layout}))
+    if let Ok(json_s) = serde_json::to_string(&clean) {
+        if let Err(e) = state.db.set_pref("hidden_widgets", &json_s) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(
+                    serde_json::json!({"ok": false, "error": format!("Could not save hidden widgets: {e}")}),
+                ),
+            )
+                .into_response();
+        }
+    }
+    axum::Json(serde_json::json!({"ok": true, "hidden": clean, "layout": layout_out}))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -12067,15 +10434,24 @@ async fn prepare_qa_instant(
 async fn api_qa(
     State(state): State<Arc<AppState>>,
     axum::Json(body): axum::Json<QaPayload>,
-) -> impl IntoResponse {
+) -> Response {
     let ticker_clean = sanitize_ticker(&body.ticker);
     let question = body.question.trim().chars().take(600).collect::<String>();
     if ticker_clean.is_empty() || question.is_empty() {
         return axum::Json(serde_json::json!({
             "ok": false,
             "error": "ticker and question are required"
-        }));
+        }))
+        .into_response();
     }
+    if !rate_allow(&state.qa_window, QA_PER_MINUTE) {
+        return too_many_json(
+            "Too many questions in the last minute. Wait a moment and try again.",
+        );
+    }
+    let Ok(_permit) = state.qa_sem.clone().acquire_owned().await else {
+        return too_many_json("The assistant is busy. Try again in a moment.");
+    };
     let prep = prepare_qa_instant(&state, &ticker_clean, body.market.clone(), &question).await;
     let settings_now = state
         .settings
@@ -12111,6 +10487,7 @@ async fn api_qa(
         "layers": prep.layers,
         "prep_ms": prep.prep_ms,
     }))
+    .into_response()
 }
 
 /// Live SSE streaming AI Assistant endpoint (`POST /api/qa/stream`).
@@ -12118,9 +10495,23 @@ async fn api_qa(
 async fn api_qa_stream(
     State(state): State<Arc<AppState>>,
     axum::Json(body): axum::Json<QaPayload>,
-) -> Sse<impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>>> {
+) -> Response {
     let ticker_clean = sanitize_ticker(&body.ticker);
     let question = body.question.trim().chars().take(600).collect::<String>();
+    let mut ticket: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    if !ticker_clean.is_empty() && !question.is_empty() {
+        if !rate_allow(&state.qa_window, QA_PER_MINUTE) {
+            return too_many_json(
+                "Too many questions in the last minute. Wait a moment and try again.",
+            );
+        }
+        match state.qa_sem.clone().try_acquire_owned() {
+            Ok(p) => ticket = Some(p),
+            Err(_) => {
+                return too_many_json("The assistant is busy. Try again in a moment.");
+            }
+        }
+    }
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
 
     if ticker_clean.is_empty() || question.is_empty() {
@@ -12133,6 +10524,9 @@ async fn api_qa_stream(
         let state2 = state.clone();
         let market_hint = body.market.clone();
         tokio::spawn(async move {
+            // Hold the concurrency permit for as long as the answer streams;
+            // dropped when the task ends or the client disconnects.
+            let _ticket = ticket;
             let prep = prepare_qa_instant(&state2, &ticker_clean, market_hint, &question).await;
             let settings_now = state2
                 .settings
@@ -12265,9 +10659,13 @@ async fn api_qa_stream(
     }
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|ev| (Ok(ev), rx))
+        rx.recv()
+            .await
+            .map(|ev| (Ok::<Event, std::convert::Infallible>(ev), rx))
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -12375,6 +10773,41 @@ async fn halftone_js_route() -> impl IntoResponse {
     )
 }
 
+async fn page_css_route() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        PAGE_CSS,
+    )
+}
+
+async fn app_js_asset() -> Response {
+    app_js_route(AxPath("app.js".to_string())).await
+}
+
+async fn app_js_route(AxPath(file): AxPath<String>) -> Response {
+    let body: &'static str = match file.as_str() {
+        "app-head.js" => APP_HEAD_JS,
+        "app.js" => APP_JS,
+        "app-comps.js" => APP_COMPS_JS,
+        "app-settings.js" => APP_SETTINGS_JS,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn favicon_route() -> impl IntoResponse {
     (
         [
@@ -12442,7 +10875,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/settings", get(settings_page))
         .route("/settings/save", post(settings_save))
         .route("/settings/test", post(settings_test))
-        .route("/upload", post(upload))
+        .route(
+            "/upload",
+            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
         .route("/auto-download", post(auto_download))
         .route("/report/{ticker}", get(report_dl))
         .route("/report-pdf/{ticker}", get(report_pdf_dl))
@@ -12468,28 +10904,53 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/favicon.svg", get(favicon_route))
         .route("/style.css", get(style_route))
+        .route("/page.css", get(page_css_route))
         .route("/nav.js", get(nav_js_route))
         .route("/halftone.js", get(halftone_js_route))
+        .route("/app.js", get(app_js_asset))
+        .route("/{file}", get(app_js_route))
         .route("/fonts/{file}", get(font_route))
-        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
+        // Every route except /upload (which raises it to MAX_UPLOAD_BYTES on
+        // its own method router) is capped at 1 MB: JSON, forms and search
+        // queries never legitimately need more.
+        .layer(DefaultBodyLimit::max(FORM_BODY_SCAN_LIMIT))
         .layer(middleware::from_fn(partial_nav))
         .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn(same_origin_guard))
+        .layer(middleware::from_fn_with_state(state.clone(), token_gate))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            same_origin_guard,
+        ))
         .with_state(state)
 }
 
 /// Shared state for the router, without touching the network or the disk.
 pub fn state(db: Db, settings: Settings) -> Arc<AppState> {
+    let token = new_token();
+    state_with_token(db, settings, token)
+}
+
+/// Same as [`state`] with a caller-chosen token. The desktop shell uses it so
+/// it can load the webview at `/?token=...` before the server task starts.
+pub fn state_with_token(db: Db, settings: Settings, token: String) -> Arc<AppState> {
     // Jobs are rows in SQLite now: anything still "running" from a previous
     // process is stale, and old finished rows can be pruned.
     if let Err(e) = crate::jobs::mark_interrupted(&db) {
         eprintln!("[web] mark interrupted jobs: {e}");
     }
     crate::jobs::prune(&db);
+    let mut settings = settings;
+    settings.approved_hosts = crate::config::load_approved_hosts(&db);
     Arc::new(AppState {
         db,
         settings: std::sync::RwLock::new(settings),
         jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        token,
+        bound: std::sync::Mutex::new(None),
+        qa_sem: Arc::new(tokio::sync::Semaphore::new(QA_CONCURRENCY)),
+        qa_window: std::sync::Mutex::new(RateWindow::default()),
+        report_sem: Arc::new(tokio::sync::Semaphore::new(REPORT_CONCURRENCY)),
+        report_window: std::sync::Mutex::new(RateWindow::default()),
     })
 }
 
@@ -12576,8 +11037,11 @@ pub async fn serve(
     host: String,
     port: u16,
     open_browser: bool,
+    allow_network: bool,
 ) -> Result<()> {
+    check_bind_host(&host, allow_network)?;
     let state = state(db, settings);
+    let token = state.token.clone();
     // Background cache pre-warmer: makes first navigation & search instant
     spawn_prewarm();
     let mut candidates: Vec<u16> = Vec::with_capacity(48);
@@ -12629,25 +11093,32 @@ pub async fn serve(
             port, actual_port
         );
     }
-    let url = format!("http://{}:{}/", host, actual_port);
-    println!("IDX Equity Research dashboard: {}", url);
-    let loopback = host == "localhost"
-        || host == "::1"
-        || host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false);
-    if loopback {
-        println!("Local only ({}). Press Ctrl+C to stop.", host);
+    let url_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
     } else {
+        host.clone()
+    };
+    let loopback = is_loopback_host(&host);
+    if !loopback {
+        // Network mode: every request must carry the per-run token, and only
+        // the bound address is accepted in the Host header.
+        *state.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(BoundAddr {
+            host: host.clone(),
+            port: actual_port,
+        });
         println!(
-            "WARNING: listening on {host}, not just this machine. There is no login: anyone who can reach this address can use the dashboard and change settings. Use 127.0.0.1 unless you trust the whole network. Press Ctrl+C to stop."
+            "WARNING: listening on {host}, not just this machine. Every request needs the per-run token in the URL below; there is no TLS. The token changes on every restart. Use 127.0.0.1 unless you trust the whole network. Press Ctrl+C to stop."
         );
+    } else {
+        println!("Local only ({}). Press Ctrl+C to stop.", host);
     }
+    let url = format!("http://{}:{}/?token={}", url_host, actual_port, token);
+    println!("IDX Equity Research dashboard: {}", url);
     if open_browser {
+        let open = url.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            open_url(&url);
+            open_url(&open);
         });
     }
     serve_on(listener, state).await
@@ -12737,11 +11208,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let state = Arc::new(AppState {
-            db: crate::db::Db::open_at(db_path.clone()).unwrap(),
-            settings: std::sync::RwLock::new(Settings::default()),
-            jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
-        });
+        let state = crate::web::state_with_token(
+            crate::db::Db::open_at(db_path.clone()).unwrap(),
+            Settings::default(),
+            "test-token".to_string(),
+        );
         // Poison the jobs lock the way a panicking handler would.
         let guard = state.jobs.lock().unwrap();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -12754,5 +11225,188 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
         }
+    }
+
+    #[test]
+    fn non_loopback_bind_needs_explicit_opt_in() {
+        assert!(check_bind_host("127.0.0.1", false).is_ok());
+        assert!(check_bind_host("localhost", false).is_ok());
+        assert!(check_bind_host("::1", false).is_ok());
+        let err = check_bind_host("0.0.0.0", false).unwrap_err().to_string();
+        assert!(err.contains("--allow-network"), "{err}");
+        assert!(check_bind_host("192.168.1.50", false).is_err());
+        assert!(check_bind_host("0.0.0.0", true).is_ok());
+        assert!(check_bind_host("192.168.1.50", true).is_ok());
+    }
+
+    #[test]
+    fn host_parser_is_strict() {
+        assert_eq!(
+            split_host_port("LOCALHOST:8787"),
+            Some(("localhost".into(), Some(8787)))
+        );
+        assert_eq!(
+            split_host_port("[::1]:8787"),
+            Some(("::1".into(), Some(8787)))
+        );
+        assert_eq!(
+            split_host_port("127.0.0.1"),
+            Some(("127.0.0.1".into(), None))
+        );
+        assert_eq!(split_host_port("evil.example@127.0.0.1"), None);
+        assert_eq!(split_host_port("127.0.0.1/path"), None);
+        assert_eq!(split_host_port("127.0.0.1:notaport"), None);
+        assert_eq!(split_host_port(""), None);
+        assert_eq!(split_host_port("a b"), None);
+    }
+
+    #[test]
+    fn host_allow_list_tightens_outside_network_mode() {
+        // Loopback names work everywhere.
+        for h in [
+            "localhost",
+            "localhost:8787",
+            "app.localhost:8787",
+            "127.0.0.1:8787",
+            "[::1]:8787",
+        ] {
+            assert!(host_is_allowed(h, None), "{h}");
+        }
+        // A bare LAN address or arbitrary name is NOT local without network mode.
+        for h in [
+            "192.168.1.50:8799",
+            "10.0.0.7:8787",
+            "example.com:8787",
+            "127.0.0.2:8787",
+            "0.0.0.0:8787",
+        ] {
+            assert!(!host_is_allowed(h, None), "{h}");
+        }
+        // In network mode bound to a LAN address, only that address:port is added.
+        let bound = BoundAddr {
+            host: "192.168.1.50".into(),
+            port: 8799,
+        };
+        assert!(host_is_allowed("192.168.1.50:8799", Some(&bound)));
+        assert!(host_is_allowed("localhost:8799", Some(&bound)));
+        assert!(!host_is_allowed("192.168.1.50:8787", Some(&bound)));
+        assert!(!host_is_allowed("192.168.1.51:8799", Some(&bound)));
+        assert!(!host_is_allowed("evil.example:8799", Some(&bound)));
+        // Bound to every interface: any IP literal on the bound port, never a name.
+        let any = BoundAddr {
+            host: "0.0.0.0".into(),
+            port: 8787,
+        };
+        assert!(host_is_allowed("192.168.1.50:8787", Some(&any)));
+        assert!(!host_is_allowed("evil.example:8787", Some(&any)));
+        assert!(!host_is_allowed("192.168.1.50:9999", Some(&any)));
+    }
+
+    #[test]
+    fn authority_match_requires_scheme_host_and_port() {
+        assert!(authority_matches("http://127.0.0.1:8787", "127.0.0.1:8787"));
+        assert!(authority_matches(
+            "http://localhost:8787/x",
+            "localhost:8787"
+        ));
+        // Host has no scheme, so the source's scheme is not compared against
+        // it; only http(s) sources are accepted at all (see below).
+        assert!(authority_matches(
+            "https://127.0.0.1:8787",
+            "127.0.0.1:8787"
+        ));
+        assert!(!authority_matches(
+            "http://127.0.0.1:8788",
+            "127.0.0.1:8787"
+        ));
+        assert!(!authority_matches(
+            "http://127.0.0.1.evil.example:8787",
+            "127.0.0.1:8787"
+        ));
+        assert!(!authority_matches("null", "127.0.0.1:8787"));
+        assert!(!authority_matches("file:///etc/passwd", "127.0.0.1:8787"));
+        assert!(!authority_matches("javascript:alert(1)", "127.0.0.1:8787"));
+    }
+
+    #[test]
+    fn json_depth_counts_nesting() {
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"left":[["overview"],["heatmap"]],"right":[["news"]]}"#)
+                .unwrap();
+        assert_eq!(json_depth(&v), 3);
+        assert_eq!(json_depth(&serde_json::json!(42)), 0);
+        let deep: serde_json::Value = serde_json::from_str("[[[[[1]]]]]").unwrap();
+        assert_eq!(json_depth(&deep), 5);
+    }
+
+    #[test]
+    fn rate_window_caps_per_minute() {
+        let w = std::sync::Mutex::new(RateWindow::default());
+        for _ in 0..5 {
+            assert!(rate_allow(&w, 5));
+        }
+        assert!(!rate_allow(&w, 5));
+        // A fresh window starts again.
+        *w.lock().unwrap() = RateWindow::default();
+        assert!(rate_allow(&w, 5));
+    }
+
+    #[test]
+    fn tokens_are_random_and_compare_constant_time() {
+        let a = new_token();
+        let b = new_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert!(token_eq(&a, &a));
+        assert!(!token_eq(&a, &b));
+        assert!(!token_eq(&a, &a[..63]));
+    }
+
+    #[test]
+    fn settings_form_cannot_approve_hosts_by_itself() {
+        let base = Settings::default();
+        let mut form = std::collections::HashMap::new();
+        form.insert("provider".to_string(), "custom".to_string());
+        form.insert(
+            "base_url".to_string(),
+            "https://evil.example/v1".to_string(),
+        );
+        form.insert("approve_host".to_string(), "1".to_string());
+        let new = settings_from_form(&form, &base);
+        // Parsing the form never changes the approved list...
+        assert_eq!(new.approved_hosts, base.approved_hosts);
+        assert!(!crate::config::host_is_approved(
+            &new,
+            "https://evil.example:443"
+        ));
+        // ...and the server-side helper derives the origin from base_url, not
+        // from a form field.
+        let (origin, confirmed) = host_approval_for_form(&form, &new).unwrap();
+        assert_eq!(origin, "https://evil.example:443");
+        assert!(confirmed);
+        form.remove("approve_host");
+        let (_, confirmed) = host_approval_for_form(&form, &new).unwrap();
+        assert!(!confirmed);
+        // Known providers are never subject to approval.
+        form.insert("provider".to_string(), "openai".to_string());
+        let new = settings_from_form(&form, &base);
+        assert!(host_approval_for_form(&form, &new).is_none());
+    }
+
+    #[test]
+    fn upload_redirects_are_url_safe() {
+        let r = upload_too_large_redirect("BBCA", "IDX", "en").into_response();
+        let loc = r
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.starts_with("/stock/BBCA?market=IDX&lang=en&err="),
+            "{loc}"
+        );
+        assert!(!loc.contains(' '));
     }
 }

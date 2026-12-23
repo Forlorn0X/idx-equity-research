@@ -1,0 +1,12 @@
+.job-indicator{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 10px;border:1px solid var(--border);border-radius:var(--radius-ctrl);background:var(--surface);color:var(--ink);font:500 11px/1 var(--font-mono,monospace);cursor:default;max-width:260px;overflow:hidden;white-space:nowrap}
+.job-indicator[hidden]{display:none}
+.job-indicator[data-href]{cursor:pointer}
+.job-indicator[data-href]:hover{border-color:var(--border-strong);background:var(--surface-elevated)}
+.job-indicator-dot{width:7px;height:7px;border-radius:50%;background:var(--ice);flex:none}
+.job-indicator[data-state="running"] .job-indicator-dot{animation:job-pulse 1.1s ease-in-out infinite}
+.job-indicator[data-state="done"] .job-indicator-dot{background:var(--up)}
+.job-indicator[data-state="error"] .job-indicator-dot{background:var(--down)}
+.job-indicator-label{overflow:hidden;text-overflow:ellipsis;color:var(--ink-muted)}
+.job-indicator-pct{color:var(--ink);font-variant-numeric:tabular-nums;flex:none}
+@keyframes job-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.75)}}
+@media (max-width:720px){.job-indicator{max-width:120px}}

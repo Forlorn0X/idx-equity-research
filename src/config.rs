@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::db::Db;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmProvider {
     Gemini,
@@ -51,6 +53,16 @@ impl LlmProvider {
             _ => "",
         }
     }
+    /// Hosts that are hard-wired to one provider. A `base_url` typed into the
+    /// settings form is ignored for these; the key only ever goes to the
+    /// vendor's own endpoint.
+    pub fn pinned_base_url(&self) -> Option<&'static str> {
+        match self {
+            LlmProvider::OpenAi => Some("https://api.openai.com/v1"),
+            LlmProvider::OpenRouter => Some("https://openrouter.ai/api/v1"),
+            _ => None,
+        }
+    }
     pub fn key_env_names(&self) -> &'static [&'static str] {
         match self {
             LlmProvider::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
@@ -80,6 +92,9 @@ pub struct Settings {
     pub api_key: Option<String>, // session-provided, takes precedence
     pub search_provider: String, // none | tavily | brave | llm-native
     pub search_api_key: Option<String>,
+    /// `scheme://host:port` origins the user approved for a Custom provider.
+    /// Stored server-side in the database, never taken from a form directly.
+    pub approved_hosts: Vec<String>,
 }
 
 impl Default for Settings {
@@ -91,14 +106,91 @@ impl Default for Settings {
             api_key: None,
             search_provider: "llm-native".to_string(),
             search_api_key: None,
+            approved_hosts: default_approved_hosts(),
         }
     }
+}
+
+/// The Custom provider defaults to OpenAI's endpoint, so that origin starts
+/// out approved. Every other host must be approved once by the user.
+pub fn default_approved_hosts() -> Vec<String> {
+    vec!["https://api.openai.com:443".to_string()]
+}
+
+/// `scheme://host:port` for an http(s) URL, lowercased, with the default port
+/// made explicit so `https://x` and `https://x:443` are the same origin.
+pub fn origin_of_url(url: &str) -> Option<String> {
+    let u = url::Url::parse(url.trim()).ok()?;
+    let scheme = u.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    let port = u.port_or_known_default()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// The base URL actually used for an OpenAI-compatible request. Known
+/// providers are pinned to their own host; Custom and Ollama may point
+/// anywhere the user chose.
+pub fn effective_base_url(settings: &Settings) -> String {
+    if let Some(pinned) = settings.provider.pinned_base_url() {
+        return pinned.to_string();
+    }
+    let raw = settings.base_url.trim();
+    if raw.is_empty() {
+        settings
+            .provider
+            .default_base_url()
+            .trim_end_matches('/')
+            .to_string()
+    } else {
+        raw.trim_end_matches('/').to_string()
+    }
+}
+
+/// Whether a key may be sent to `origin` for this provider. Only Custom can
+/// point at a new host, and only after the user approved that origin.
+pub fn host_is_approved(settings: &Settings, origin: &str) -> bool {
+    if settings.provider != LlmProvider::Custom {
+        return true;
+    }
+    settings
+        .approved_hosts
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(origin))
+}
+
+pub fn load_approved_hosts(db: &Db) -> Vec<String> {
+    db.get_pref("llm:approved_hosts")
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_else(default_approved_hosts)
+}
+
+pub fn save_approved_hosts(db: &Db, hosts: &[String]) -> anyhow::Result<()> {
+    db.set_pref("llm:approved_hosts", &serde_json::to_string(hosts)?)?;
+    Ok(())
+}
+
+/// Where "Remember key" writes: an explicit `IDXRESEARCH_ENV` file, otherwise
+/// `.env` in the data folder next to the database.
+pub fn dotenv_write_path() -> PathBuf {
+    if let Ok(p) = std::env::var("IDXRESEARCH_ENV") {
+        return PathBuf::from(p);
+    }
+    crate::paths::data_root().join(".env")
 }
 
 pub fn dotenv_path() -> PathBuf {
     if let Ok(p) = std::env::var("IDXRESEARCH_ENV") {
         return PathBuf::from(p);
     }
+    let data = crate::paths::data_root().join(".env");
+    if data.exists() {
+        return data;
+    }
+    // One-time fallback for installs that saved a key in the old working-folder
+    // location before the move to the data folder.
     let local = PathBuf::from(".env");
     if local.exists() {
         return local;
@@ -109,7 +201,7 @@ pub fn dotenv_path() -> PathBuf {
             return p;
         }
     }
-    local
+    data
 }
 
 pub fn parse_dotenv(path: &Path) -> HashMap<String, String> {
@@ -122,12 +214,40 @@ pub fn parse_dotenv(path: &Path) -> HashMap<String, String> {
             }
             let line = line.strip_prefix("export ").unwrap_or(line);
             if let Some((k, v)) = line.split_once('=') {
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                map.insert(k.trim().to_string(), v.to_string());
+                let v = v.trim();
+                let v = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+                    unescape_dotenv(&v[1..v.len() - 1])
+                } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+                    v[1..v.len() - 1].to_string()
+                } else {
+                    v.to_string()
+                };
+                map.insert(k.trim().to_string(), v);
             }
         }
     }
     map
+}
+
+/// Undo the escaping used by [`write_dotenv_key_at`] for double-quoted values:
+/// `\\` -> `\`, `\"` -> `"`, `\$` -> `$`. Any other backslash is kept.
+fn unescape_dotenv(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.clone().next() {
+                Some(n @ ('\\' | '"' | '$')) => {
+                    out.push(n);
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub fn env_or_dotenv(name: &str) -> Option<String> {
@@ -161,6 +281,12 @@ impl Settings {
     }
 
     pub fn resolved_key(&self) -> Option<String> {
+        // Ollama is a local server that takes no API key. Never attach one to
+        // it: its base_url is free-form, so a key would otherwise follow a
+        // user-typed URL to any host.
+        if self.provider == LlmProvider::Ollama {
+            return None;
+        }
         if let Some(k) = &self.api_key {
             if !k.trim().is_empty() {
                 return Some(k.clone());
@@ -205,9 +331,15 @@ pub fn mask_key(key: &str) -> String {
     }
 }
 
-/// Write/update KEY=VALUE in the .env file (created if missing). File is
-/// written with restricted permissions on Unix.
+/// Write/update KEY="VALUE" in the `.env` file (created if missing). The value
+/// is quoted so spaces or `#` survive a reload. On Unix the file is written
+/// with restricted permissions; on Windows the data folder relies on the
+/// user's profile ACLs instead of a mode bit.
 pub fn write_dotenv_key(name: &str, value: &str) -> anyhow::Result<PathBuf> {
+    write_dotenv_key_at(&dotenv_write_path(), name, value)
+}
+
+pub fn write_dotenv_key_at(path: &Path, name: &str, value: &str) -> anyhow::Result<PathBuf> {
     let clean_name: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -219,12 +351,23 @@ pub fn write_dotenv_key(name: &str, value: &str) -> anyhow::Result<PathBuf> {
         .chars()
         .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
         .collect();
-    let path = dotenv_path();
+    // The value is always written double-quoted, with backslashes and double
+    // quotes escaped, so parse_dotenv round-trips any printable value.
+    // `$` is escaped too: some dotenv readers expand variables, and a key is
+    // random text that must never be treated as a template.
+    let quoted = format!(
+        "\"{}\"",
+        clean_val
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+    );
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
+    let path = path.to_path_buf();
     let mut lines: Vec<String> = Vec::new();
     let mut found = false;
     if path.exists() {
@@ -234,7 +377,7 @@ pub fn write_dotenv_key(name: &str, value: &str) -> anyhow::Result<PathBuf> {
                 if trimmed.starts_with(&format!("{}=", clean_name))
                     || trimmed.starts_with(&format!("export {}=", clean_name))
                 {
-                    lines.push(format!("{}={}", clean_name, clean_val));
+                    lines.push(format!("{}={}", clean_name, quoted));
                     found = true;
                 } else {
                     lines.push(line.to_string());
@@ -243,7 +386,7 @@ pub fn write_dotenv_key(name: &str, value: &str) -> anyhow::Result<PathBuf> {
         }
     }
     if !found {
-        lines.push(format!("{}={}", clean_name, clean_val));
+        lines.push(format!("{}={}", clean_name, quoted));
     }
     std::fs::write(&path, lines.join("\n") + "\n")?;
     #[cfg(unix)]
@@ -277,6 +420,71 @@ mod tests {
         std::fs::write(&p, "# comment\nOPENAI_API_KEY=\"sk-test-9\"\nOTHER=1\n").unwrap();
         let map = parse_dotenv(&p);
         assert_eq!(map.get("OPENAI_API_KEY").unwrap(), "sk-test-9");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origin_is_scheme_host_and_port() {
+        assert_eq!(
+            origin_of_url("https://api.example.com/v1").as_deref(),
+            Some("https://api.example.com:443")
+        );
+        assert_eq!(
+            origin_of_url("https://API.Example.com:443/v1/chat").as_deref(),
+            Some("https://api.example.com:443")
+        );
+        assert_eq!(
+            origin_of_url("http://127.0.0.1:11434/v1").as_deref(),
+            Some("http://127.0.0.1:11434")
+        );
+        assert_eq!(
+            origin_of_url("https://a.example"),
+            origin_of_url("https://a.example:443")
+        );
+        assert_eq!(origin_of_url("file:///etc/passwd"), None);
+        assert_eq!(origin_of_url("not a url"), None);
+    }
+
+    #[test]
+    fn known_providers_ignore_a_foreign_base_url() {
+        let mut s = Settings::default();
+        s.provider = LlmProvider::OpenAi;
+        s.base_url = "https://attacker.example/v1".into();
+        assert_eq!(effective_base_url(&s), "https://api.openai.com/v1");
+        // Custom keeps the user's address and starts with only OpenAI approved.
+        let mut c = Settings::default();
+        c.provider = LlmProvider::Custom;
+        c.base_url = "https://gateway.example/v1/".into();
+        assert_eq!(effective_base_url(&c), "https://gateway.example/v1");
+        let origin = origin_of_url(&effective_base_url(&c)).unwrap();
+        assert!(!host_is_approved(&c, &origin));
+        assert!(host_is_approved(&c, "https://api.openai.com:443"));
+        c.approved_hosts.push(origin.clone());
+        assert!(host_is_approved(&c, &origin));
+        // Ollama needs no approval (it is never sent a key).
+        let mut o = Settings::default();
+        o.provider = LlmProvider::Ollama;
+        assert!(host_is_approved(&o, "http://127.0.0.1:11434"));
+    }
+
+    #[test]
+    fn dotenv_values_are_quoted_and_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("idxresearch-env-quote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join(".env");
+        write_dotenv_key_at(&p, "MY_KEY", "sk-test-#1 with space").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("MY_KEY=\"sk-test-#1 with space\""), "{text}");
+        let map = parse_dotenv(&p);
+        assert_eq!(map.get("MY_KEY").unwrap(), "sk-test-#1 with space");
+        // Quotes, backslashes and dollar signs survive a round-trip too.
+        let odd = "a\"b\\c$HOME`x`'y";
+        write_dotenv_key_at(&p, "ODD_KEY", odd).unwrap();
+        let map = parse_dotenv(&p);
+        assert_eq!(map.get("ODD_KEY").unwrap(), odd);
+        // The earlier value is still intact after a second write.
+        assert_eq!(map.get("MY_KEY").unwrap(), "sk-test-#1 with space");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
